@@ -10,6 +10,7 @@ import asyncio
 import threading
 import json
 import sys
+import time
 import traceback
 import signal
 from pathlib import Path
@@ -92,6 +93,11 @@ ui_instance = None
 
 def on_wake_word_detected():
     if ui_instance is not None:
+        if hasattr(ui_instance, 'orion') and ui_instance.orion:
+            try:
+                ui_instance.orion.notify_wake()
+            except Exception as e:
+                print(f"[ORION] ⚠️ notify_wake error: {e}")
         ui_instance.wake_signal.emit()
 
 def wake_from_signal(signum, frame):
@@ -713,11 +719,67 @@ class JarvisLive:
         self._turn_complete = True
         self._speaking_lock = threading.Lock()
         self._mic_stream    = None  # Track active sounddevice stream
+        self._last_active_time = time.time()
+        self._intentional_refresh = False
         self.ui.on_text_command = self._on_text_command
+
+    def notify_wake(self):
+        """Called when wake-word is detected or UI popped up."""
+        now = time.time()
+        idle = now - getattr(self, '_last_active_time', 0)
+        ws = getattr(self.session, '_ws', None) if self.session else None
+        ws_closed = (ws is None) or getattr(ws, 'closed', False)
+
+        if ws_closed or idle > 75:
+            print(f"[ORION] 🔄 Woke up (idle: {idle:.1f}s, closed: {ws_closed}). Ensuring fresh Gemini Live connection...")
+            self.force_reconnect()
+        else:
+            self._flush_out_queue()
+            self._last_active_time = now
+
+    def force_reconnect(self):
+        """Forces the current session to close cleanly so the TaskGroup exits and reconnects immediately."""
+        self._intentional_refresh = True
+        self._flush_out_queue()
+        if self._loop and self.session and hasattr(self.session, '_ws') and self.session._ws:
+            try:
+                self._loop.call_soon_threadsafe(
+                    lambda: asyncio.create_task(self._close_session_ws())
+                )
+            except Exception as e:
+                print(f"[ORION] ⚠️ Error forcing reconnect: {e}")
+
+    async def _close_session_ws(self):
+        if self.session and hasattr(self.session, '_ws') and self.session._ws:
+            ws = self.session._ws
+            try:
+                await asyncio.wait_for(self.session.close(), timeout=1.5)
+            except Exception:
+                pass
+            try:
+                if hasattr(ws, 'transport') and ws.transport and not ws.transport.is_closing():
+                    ws.transport.abort()
+            except Exception:
+                pass
+
+    async def _watchdog(self):
+        """Monitors session health and refreshes stale idle connections before network rot."""
+        while True:
+            await asyncio.sleep(15)
+            now = time.time()
+            ui_visible = self.ui._win.isVisible() if hasattr(self.ui, '_win') else True
+            if not ui_visible:
+                idle = now - getattr(self, '_last_active_time', now)
+                if idle > 75:
+                    print(f"[ORION] 💤 Idle while minimized for {idle:.0f}s. Refreshing connection proactively...")
+                    self._intentional_refresh = True
+                    await self._close_session_ws()
+                    raise ConnectionResetError(f"Idle connection refresh after {idle:.0f}s")
 
     def _on_text_command(self, text: str):
         if not self._loop or not self.session:
             return
+        self._last_active_time = time.time()
         self.set_thinking(True)
         asyncio.run_coroutine_threadsafe(
             self.session.send(input=text, end_of_turn=True),
@@ -727,6 +789,7 @@ class JarvisLive:
     def speak(self, text: str):
         if not self._loop or not self.session:
             return
+        self._last_active_time = time.time()
         self.set_thinking(True)
         asyncio.run_coroutine_threadsafe(
             self.session.send(input=text, end_of_turn=True),
@@ -1102,12 +1165,27 @@ class JarvisLive:
     async def _send_realtime(self):
         while True:
             msg = await self.out_queue.get()
-            await self.session.send_realtime_input(
-                audio=types.Blob(
-                    data=msg["data"],
-                    mime_type=msg.get("mime_type", f"audio/pcm;rate={SEND_SAMPLE_RATE}")
+            self._last_active_time = time.time()
+            try:
+                await asyncio.wait_for(
+                    self.session.send_realtime_input(
+                        audio=types.Blob(
+                            data=msg["data"],
+                            mime_type=msg.get("mime_type", f"audio/pcm;rate={SEND_SAMPLE_RATE}")
+                        )
+                    ),
+                    timeout=3.0
                 )
-            )
+            except asyncio.TimeoutError:
+                print("[ORION] ⚠️ Send realtime audio timed out (socket hung/dead). Reconnecting...")
+                self._intentional_refresh = True
+                await self._close_session_ws()
+                raise ConnectionResetError("Realtime send timeout")
+            except Exception as e:
+                print(f"[ORION] ⚠️ Send realtime audio error: {e}")
+                self._intentional_refresh = True
+                await self._close_session_ws()
+                raise
 
     async def _listen_audio(self):
         print("[ORION] 🎤 Mic task ready.")
@@ -1176,6 +1254,7 @@ class JarvisLive:
         try:
             while True:
                 async for response in live_response_guard(self.session):
+                    self._last_active_time = time.time()
 
                     if response.data:
                         self.set_thinking(False)
@@ -1302,6 +1381,7 @@ class JarvisLive:
         except Exception as pe:
             print(f"[FlightPoller] ⚠️ Could not initialize background poller: {pe}")
 
+        reconnect_delay = 0.5
         while True:
             try:
                 print("[ORION] 🔌 Connecting...")
@@ -1315,6 +1395,8 @@ class JarvisLive:
                 ):
                     self.session        = session
                     self._loop          = asyncio.get_event_loop()
+                    self._last_active_time = time.time()
+                    self._intentional_refresh = False
                     self.audio_in_queue = asyncio.Queue()
                     self.out_queue      = asyncio.Queue(maxsize=500)
 
@@ -1327,15 +1409,22 @@ class JarvisLive:
                     tg.create_task(self._receive_audio())
                     tg.create_task(self._play_audio())
                     tg.create_task(self._monitor_job_queue())
-                    
+                    tg.create_task(self._watchdog())
+
             except Exception as e:
-                print(f"[ORION] ⚠️ {e}")
-                traceback.print_exc()
+                if getattr(self, '_intentional_refresh', False):
+                    print("[ORION] 🔄 Connection refresh completed. Reconnecting immediately...")
+                    reconnect_delay = 0.2
+                else:
+                    print(f"[ORION] ⚠️ {e}")
+                    traceback.print_exc()
+                    reconnect_delay = 3.0
+                self._intentional_refresh = False
 
             self.set_speaking(False)
             self.ui.set_state("THINKING")
-            print("[ORION] 🔄 Reconnecting in 3s...")
-            await asyncio.sleep(3)
+            print(f"[ORION] 🔄 Reconnecting in {reconnect_delay:.1f}s...")
+            await asyncio.sleep(reconnect_delay)
 
 def main(minimized: bool = False):
     global ui_instance
