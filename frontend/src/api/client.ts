@@ -1,5 +1,5 @@
 import { getAuthHeaders, getStoredToken } from '../utils/auth';
-import { JobPendingResponse, PipelineStatus, StockData, SearchResult, JobHistoryResponse } from '../types/orion';
+import { JobPendingResponse, PipelineStatus, StockData, SearchResult, JobHistoryResponse, JobContactsResponse } from '../types/orion';
 
 export async function fetchPendingJob(): Promise<JobPendingResponse> {
   const token = getStoredToken();
@@ -45,6 +45,18 @@ export async function skipCandidate(jobKey: string): Promise<{ status: string }>
     body: JSON.stringify({ job_key: jobKey }),
   });
   if (!res.ok) throw new Error(`Failed to skip candidate: ${res.statusText}`);
+  return res.json();
+}
+
+export async function applyCandidate(jobKey: string): Promise<{ status: string; job_key?: string }> {
+  const token = getStoredToken();
+  const url = token ? `/api/job/apply?token=${encodeURIComponent(token)}` : '/api/job/apply';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ job_key: jobKey }),
+  });
+  if (!res.ok) throw new Error(`Failed to mark job applied: ${res.statusText}`);
   return res.json();
 }
 
@@ -279,4 +291,19 @@ export async function importRawAppliedJobs(keys: string[] | string): Promise<{
   });
   if (!res.ok) throw new Error(`Failed to import applied jobs: ${res.statusText}`);
   return res.json();
+}
+
+export async function fetchJobContacts(jobKey: string, forceRefresh = false): Promise<JobContactsResponse> {
+  const token = getStoredToken();
+  const url = token ? `/api/job/contacts?token=${encodeURIComponent(token)}` : '/api/job/contacts';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ job_key: jobKey, force_refresh: forceRefresh }),
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok || payload.ok === false) {
+    throw new Error(payload.error || `Failed to fetch contacts (${res.status})`);
+  }
+  return payload as JobContactsResponse;
 }

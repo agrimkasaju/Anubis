@@ -81,7 +81,12 @@ TAILSCALE_IP = get_tailscale_ip()
 REMOTE_LLM_HOST = str(os.getenv("REMOTE_LLM_HOST") or _config.get("remote_llm_host") or "").strip()
 
 from job_bridge import bridge
-from job_history import get_job_history, remove_from_job_history, record_job_history
+from job_history import get_job_history, remove_from_job_history, record_job_history, save_job_contacts
+from outreach_discovery import discover_contacts_for_job, OutreachDiscoveryError
+
+_CONTACTS_META_LOCK = threading.Lock()
+_CONTACTS_INFLIGHT_LOCKS: dict[str, threading.Lock] = {}
+_CONTACTS_REFRESH_COOLDOWN: dict[str, float] = {}
 import actions.stock_actions
 # Suppress opening desktop browser tabs during dashboard stock calls
 actions.stock_actions.open_dashboard = lambda: None
@@ -2453,6 +2458,30 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"status": "skipped", "job_key": job_key, "success": ok})
             return
 
+        # API: Direct Apply Candidate from Batch (No Tailoring)
+        if path == "/api/job/apply":
+            job_key = body.get("job_key")
+            if not job_key:
+                self._send_json({"error": "Missing job_key."}, status=400)
+                return
+            chosen = bridge.apply_candidate(job_key)
+            if not chosen:
+                self._send_json({"error": f"Candidate '{job_key}' not found or already processed."}, status=404)
+                return
+            record_job_history(
+                {
+                    "job_key": chosen.get("job_key", job_key),
+                    "company": chosen.get("company", ""),
+                    "title": chosen.get("title", ""),
+                    "location": chosen.get("location", ""),
+                    "apply_url": chosen.get("url", ""),
+                    "stage": "direct_apply",
+                },
+                "applied",
+            )
+            self._send_json({"status": "applied", "job_key": chosen.get("job_key", job_key), "candidate": chosen})
+            return
+
         # API: Resolve Job Bridge (Approve / Skip)
         if path == "/api/job/resolve":
             approved = bool(body.get("approved", False))
@@ -2556,6 +2585,93 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     "message": f"Job unlocked from history. Ready for reapplication."
                 })
             return
+
+        # API: Discover / Fetch Cached Contacts & Emails for an Applied Job
+        if path == "/api/job/contacts":
+            job_key = (body.get("job_key") or "").strip()
+            force_refresh = bool(body.get("force_refresh", False))
+            if not job_key:
+                self._send_json({"ok": False, "error": "Missing job_key"}, status=400)
+                return
+
+            clean_key = job_key.lower()
+            with _CONTACTS_META_LOCK:
+                key_lock = _CONTACTS_INFLIGHT_LOCKS.setdefault(clean_key, threading.Lock())
+
+            with key_lock:
+                history = get_job_history()
+                entry = next(
+                    (
+                        item
+                        for item in history.get("applied", [])
+                        if (item.get("job_key") or "").strip().lower() == clean_key
+                    ),
+                    None,
+                )
+                if not entry:
+                    self._send_json({"ok": False, "error": "Applied job not found"}, status=404)
+                    return
+
+                if not force_refresh and entry.get("outreach_cached_at") is not None:
+                    self._send_json({
+                        "ok": True,
+                        "job_key": entry["job_key"],
+                        "company_domain": entry.get("company_domain"),
+                        "outreach_cached_at": entry["outreach_cached_at"],
+                        "outreach_emails": entry.get("outreach_emails") or [],
+                        "contacts": entry.get("contacts") or [],
+                        "cached": True,
+                    })
+                    return
+
+                if force_refresh:
+                    now_mono = time.monotonic()
+                    with _CONTACTS_META_LOCK:
+                        last_ts = _CONTACTS_REFRESH_COOLDOWN.get(clean_key, 0.0)
+                        if now_mono - last_ts < 15.0:
+                            self._send_json(
+                                {"ok": False, "error": "Please wait 15s between forced refreshes."},
+                                status=429,
+                            )
+                            return
+                        _CONTACTS_REFRESH_COOLDOWN[clean_key] = now_mono
+
+                try:
+                    discovered = discover_contacts_for_job(
+                        company=entry.get("company", ""),
+                        title=entry.get("title", ""),
+                        location=entry.get("location", "") or body.get("location", ""),
+                        apply_url=entry.get("apply_url", ""),
+                    )
+                except OutreachDiscoveryError as exc:
+                    self._send_json(
+                        {"ok": False, "error": str(exc), "code": exc.code},
+                        status=exc.status_code,
+                    )
+                    return
+                except Exception as exc:
+                    self._send_json(
+                        {"ok": False, "error": f"Unexpected contact discovery error: {exc}"},
+                        status=500,
+                    )
+                    return
+
+                updated = save_job_contacts(
+                    job_key=entry["job_key"],
+                    company_domain=discovered.get("company_domain"),
+                    contacts=discovered.get("contacts") or [],
+                    outreach_emails=discovered.get("outreach_emails") or [],
+                )
+                self._send_json({
+                    "ok": True,
+                    "job_key": entry["job_key"],
+                    "company_domain": discovered.get("company_domain"),
+                    "outreach_cached_at": (updated or {}).get("outreach_cached_at") or int(time.time()),
+                    "outreach_emails": discovered.get("outreach_emails") or [],
+                    "contacts": discovered.get("contacts") or [],
+                    "cached": False,
+                })
+                return
 
         # API: Sync Job History to Google Calendar (Single Sync Event)
         if path == "/api/job/calendar/sync":
