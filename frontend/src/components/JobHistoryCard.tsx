@@ -24,8 +24,11 @@ import {
   Copy,
   Check,
   Code2,
+  Users,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
-import { JobHistoryItem } from '../types/orion';
+import { JobHistoryItem, JobContactsResponse } from '../types/orion';
 import {
   fetchJobHistory,
   removeJobHistory,
@@ -36,6 +39,7 @@ import {
   pullJobCalendar,
   fetchRawAppliedJobs,
   importRawAppliedJobs,
+  fetchJobContacts,
 } from '../api/client';
 
 interface JobHistoryCardProps {
@@ -70,6 +74,68 @@ export const JobHistoryCard: React.FC<JobHistoryCardProps> = ({ onHistoryChange 
   const [rawJsonText, setRawJsonText] = useState('');
   const [copied, setCopied] = useState(false);
   const [importingJson, setImportingJson] = useState(false);
+  const [expandedJobKey, setExpandedJobKey] = useState<string | null>(null);
+  const [contactsCache, setContactsCache] = useState<Record<string, JobContactsResponse>>({});
+  const [contactsLoadingKey, setContactsLoadingKey] = useState<string | null>(null);
+  const [contactsError, setContactsError] = useState<Record<string, string>>({});
+  const [copiedEmail, setCopiedEmail] = useState<string | null>(null);
+
+  const loadContactsForJob = async (job: JobHistoryItem, forceRefresh = false) => {
+    setContactsLoadingKey(job.job_key);
+    setContactsError((prev) => {
+      const next = { ...prev };
+      delete next[job.job_key];
+      return next;
+    });
+    try {
+      const res = await fetchJobContacts(job.job_key, forceRefresh);
+      setContactsCache((prev) => ({ ...prev, [job.job_key]: res }));
+      setAppliedJobs((prev) =>
+        prev.map((item) =>
+          item.job_key === job.job_key
+            ? {
+                ...item,
+                company_domain: res.company_domain,
+                outreach_cached_at: res.outreach_cached_at,
+                outreach_emails: res.outreach_emails,
+                contacts: res.contacts,
+              }
+            : item
+        )
+      );
+    } catch (err: unknown) {
+      setContactsError((prev) => ({
+        ...prev,
+        [job.job_key]: err instanceof Error ? err.message : 'Failed to fetch contacts',
+      }));
+    } finally {
+      setContactsLoadingKey(null);
+    }
+  };
+
+  const handleToggleExpandJob = (job: JobHistoryItem) => {
+    if (activeTab !== 'applied') return;
+    if (expandedJobKey === job.job_key) {
+      setExpandedJobKey(null);
+      return;
+    }
+    setExpandedJobKey(job.job_key);
+    const hasCached =
+      Boolean(contactsCache[job.job_key]) || job.outreach_cached_at != null;
+    if (!hasCached && contactsLoadingKey !== job.job_key) {
+      loadContactsForJob(job, false);
+    }
+  };
+
+  const handleCopyEmail = async (email: string) => {
+    try {
+      await navigator.clipboard.writeText(email);
+      setCopiedEmail(email);
+      setTimeout(() => setCopiedEmail(null), 1500);
+    } catch {
+      // Ignore clipboard errors
+    }
+  };
 
   const handleCalendarPush = async () => {
     setSyncingCalendar(true);
@@ -390,115 +456,289 @@ export const JobHistoryCard: React.FC<JobHistoryCardProps> = ({ onHistoryChange 
           ) : (
             filteredList.map((job) => {
               const isWorking = actionLoadingKey === job.job_key;
+              const isExpanded = activeTab === 'applied' && expandedJobKey === job.job_key;
+              const isLoadingContacts = contactsLoadingKey === job.job_key;
+              const cachedPayload = contactsCache[job.job_key];
+              const contactsList = cachedPayload?.contacts ?? job.contacts ?? [];
+              const emailsList = cachedPayload?.outreach_emails ?? job.outreach_emails ?? [];
+              const outreachCachedAt = cachedPayload?.outreach_cached_at ?? job.outreach_cached_at;
+              const contactErr = contactsError[job.job_key];
+
               return (
                 <div
                   key={job.job_key}
-                  className="p-3 rounded-xl bg-slate-950/50 border border-sky-950/80 hover:border-sky-800/50 transition flex flex-col sm:flex-row sm:items-center justify-between gap-3 group"
+                  onClick={() => handleToggleExpandJob(job)}
+                  className={`p-3 rounded-xl bg-slate-950/50 border transition group ${
+                    activeTab === 'applied'
+                      ? 'cursor-pointer hover:border-cyan-500/40 ' +
+                        (isExpanded ? 'border-cyan-500/50 bg-slate-950/80' : 'border-sky-950/80')
+                      : 'border-sky-950/80 hover:border-sky-800/50'
+                  }`}
                 >
-                  {/* Left: Job Meta */}
-                  <div className="space-y-1 min-w-0 flex-1">
-                    <div className="flex items-center space-x-2">
-                      {activeTab === 'applied' ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
-                      ) : (
-                        <SkipForward className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
-                      )}
-                      <span className="font-bold text-white text-xs md:text-sm truncate">
-                        {job.company}
-                      </span>
-                      {job.timestamp > 0 && (
-                        <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-900 text-slate-400 border border-slate-800">
-                          {formatJobTime(job.timestamp)}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    {/* Left: Job Meta */}
+                    <div className="space-y-1 min-w-0 flex-1">
+                      <div className="flex items-center space-x-2">
+                        {activeTab === 'applied' ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                        ) : (
+                          <SkipForward className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+                        )}
+                        <span className="font-bold text-white text-xs md:text-sm truncate">
+                          {job.company}
                         </span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center space-x-2 text-xs font-mono text-slate-300">
-                      <span className="truncate">{job.title}</span>
-                      {job.apply_url && job.apply_url !== 'N/A' && (
-                        <a
-                          href={job.apply_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-cyan-400 hover:text-cyan-300 inline-flex items-center space-x-0.5 flex-shrink-0"
-                          title="Open Application Posting"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
-                    </div>
-
-                    {/* PDF Preview Pills (For Applied Jobs) */}
-                    {activeTab === 'applied' && (job.resume_pdf || job.cover_letter_pdf || job.combined_pdf) && (
-                      <div className="flex items-center space-x-1.5 pt-1">
-                        {job.resume_pdf && (
-                          <button
-                            type="button"
-                            onClick={() => openPreview(job.resume_pdf!, job.company, 'Resume')}
-                            className="px-2 py-0.5 rounded-md bg-slate-900/90 hover:bg-sky-950 border border-sky-900/40 hover:border-cyan-500/40 text-[10px] font-mono text-cyan-300 flex items-center space-x-1 transition"
-                            title="Preview Resume"
-                          >
-                            <FileText className="w-2.5 h-2.5 text-cyan-400" />
-                            <span>Resume</span>
-                          </button>
+                        {job.timestamp > 0 && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-900 text-slate-400 border border-slate-800">
+                            {formatJobTime(job.timestamp)}
+                          </span>
                         )}
-                        {job.cover_letter_pdf && (
-                          <button
-                            type="button"
-                            onClick={() => openPreview(job.cover_letter_pdf!, job.company, 'Cover_Letter')}
-                            className="px-2 py-0.5 rounded-md bg-slate-900/90 hover:bg-sky-950 border border-sky-900/40 hover:border-cyan-500/40 text-[10px] font-mono text-cyan-300 flex items-center space-x-1 transition"
-                            title="Preview Cover Letter"
-                          >
-                            <Mail className="w-2.5 h-2.5 text-cyan-400" />
-                            <span>Cover Letter</span>
-                          </button>
-                        )}
-                        {job.combined_pdf && (
-                          <button
-                            type="button"
-                            onClick={() => openPreview(job.combined_pdf!, job.company, 'Combined')}
-                            className="px-2 py-0.5 rounded-md bg-cyan-950/40 hover:bg-cyan-900/40 border border-cyan-500/30 text-[10px] font-mono text-cyan-300 flex items-center space-x-1 transition"
-                            title="Preview Combined"
-                          >
-                            <Files className="w-2.5 h-2.5 text-cyan-300" />
-                            <span>Combined</span>
-                          </button>
+                        {activeTab === 'applied' && (
+                          <span className="inline-flex items-center space-x-1 text-[10px] font-mono px-1.5 py-0.2 rounded bg-cyan-950/50 text-cyan-300/90 border border-cyan-800/40">
+                            <Users className="w-2.5 h-2.5" />
+                            <span>
+                              {outreachCachedAt != null ? `${contactsList.length} People` : 'Find People'}
+                            </span>
+                            {isExpanded ? (
+                              <ChevronUp className="w-2.5 h-2.5" />
+                            ) : (
+                              <ChevronDown className="w-2.5 h-2.5" />
+                            )}
+                          </span>
                         )}
                       </div>
-                    )}
-                  </div>
 
-                  {/* Right Actions */}
-                  <div className="flex items-center space-x-2 flex-shrink-0">
-                    {/* Reapply Action (Always available on skipped jobs, or applied jobs if desired) */}
-                    {activeTab === 'skipped' && (
+                      <div className="flex items-center space-x-2 text-xs font-mono text-slate-300">
+                        <span className="truncate">{job.title}</span>
+                        {job.location && (
+                          <span className="text-[10px] text-slate-400 truncate hidden sm:inline">
+                            · {job.location}
+                          </span>
+                        )}
+                        {job.apply_url && job.apply_url !== 'N/A' && (
+                          <a
+                            href={job.apply_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="text-cyan-400 hover:text-cyan-300 inline-flex items-center space-x-0.5 flex-shrink-0"
+                            title="Open Application Posting"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
+
+                      {/* PDF Preview Pills (For Applied Jobs) */}
+                      {activeTab === 'applied' && (job.resume_pdf || job.cover_letter_pdf || job.combined_pdf) && (
+                        <div className="flex items-center space-x-1.5 pt-1" onClick={(e) => e.stopPropagation()}>
+                          {job.resume_pdf && (
+                            <button
+                              type="button"
+                              onClick={() => openPreview(job.resume_pdf!, job.company, 'Resume')}
+                              className="px-2 py-0.5 rounded-md bg-slate-900/90 hover:bg-sky-950 border border-sky-900/40 hover:border-cyan-500/40 text-[10px] font-mono text-cyan-300 flex items-center space-x-1 transition"
+                              title="Preview Resume"
+                            >
+                              <FileText className="w-2.5 h-2.5 text-cyan-400" />
+                              <span>Resume</span>
+                            </button>
+                          )}
+                          {job.cover_letter_pdf && (
+                            <button
+                              type="button"
+                              onClick={() => openPreview(job.cover_letter_pdf!, job.company, 'Cover_Letter')}
+                              className="px-2 py-0.5 rounded-md bg-slate-900/90 hover:bg-sky-950 border border-sky-900/40 hover:border-cyan-500/40 text-[10px] font-mono text-cyan-300 flex items-center space-x-1 transition"
+                              title="Preview Cover Letter"
+                            >
+                              <Mail className="w-2.5 h-2.5 text-cyan-400" />
+                              <span>Cover Letter</span>
+                            </button>
+                          )}
+                          {job.combined_pdf && (
+                            <button
+                              type="button"
+                              onClick={() => openPreview(job.combined_pdf!, job.company, 'Combined')}
+                              className="px-2 py-0.5 rounded-md bg-cyan-950/40 hover:bg-cyan-900/40 border border-cyan-500/30 text-[10px] font-mono text-cyan-300 flex items-center space-x-1 transition"
+                              title="Preview Combined"
+                            >
+                              <Files className="w-2.5 h-2.5 text-cyan-300" />
+                              <span>Combined</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Right Actions */}
+                    <div className="flex items-center space-x-2 flex-shrink-0" onClick={(e) => e.stopPropagation()}>
+                      {/* Reapply Action (Always available on skipped jobs, or applied jobs if desired) */}
+                      {activeTab === 'skipped' && (
+                        <button
+                          type="button"
+                          onClick={() => handleReapply(job)}
+                          disabled={isWorking}
+                          className="flex items-center space-x-1 px-3 py-1.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 active:scale-95 text-white font-mono font-bold text-xs transition shadow-md shadow-emerald-950/50 disabled:opacity-50"
+                          title="Reapply: Unlocks position & launches tailoring pipeline"
+                        >
+                          <RotateCcw className={`w-3 h-3 ${isWorking ? 'animate-spin' : ''}`} />
+                          <span>REAPPLY</span>
+                        </button>
+                      )}
+
+                      {/* Remove Action */}
                       <button
                         type="button"
-                        onClick={() => handleReapply(job)}
+                        onClick={() => handleRemove(job)}
                         disabled={isWorking}
-                        className="flex items-center space-x-1 px-3 py-1.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 active:scale-95 text-white font-mono font-bold text-xs transition shadow-md shadow-emerald-950/50 disabled:opacity-50"
-                        title="Reapply: Unlocks position & launches tailoring pipeline"
+                        className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-950/50 hover:text-rose-300 active:scale-95 text-slate-500 border border-slate-800 hover:border-rose-800/40 font-mono text-xs transition disabled:opacity-50"
+                        title={
+                          activeTab === 'skipped'
+                            ? 'Remove from skipped list (unlocks for reapplication)'
+                            : 'Remove from applied list (allows re-applying)'
+                        }
                       >
-                        <RotateCcw className={`w-3 h-3 ${isWorking ? 'animate-spin' : ''}`} />
-                        <span>REAPPLY</span>
+                        <Trash2 className="w-3.5 h-3.5" />
                       </button>
-                    )}
-
-                    {/* Remove Action */}
-                    <button
-                      type="button"
-                      onClick={() => handleRemove(job)}
-                      disabled={isWorking}
-                      className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-950/50 hover:text-rose-300 active:scale-95 text-slate-500 border border-slate-800 hover:border-rose-800/40 font-mono text-xs transition disabled:opacity-50"
-                      title={
-                        activeTab === 'skipped'
-                          ? 'Remove from skipped list (unlocks for reapplication)'
-                          : 'Remove from applied list (allows re-applying)'
-                      }
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    </div>
                   </div>
+
+                  {/* Expanded People & Emails Outreach Drawer */}
+                  {isExpanded && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="mt-3 pt-3 border-t border-sky-900/40 space-y-2.5 animate-fade-in"
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center space-x-2 text-[11px] font-mono text-cyan-300">
+                          <Users className="w-3.5 h-3.5 text-cyan-400" />
+                          <span className="font-semibold">
+                            People at {job.company} ({contactsList.length})
+                          </span>
+                          {outreachCachedAt != null && (
+                            <span className="text-[10px] text-slate-500">
+                              · {formatJobTime(outreachCachedAt)}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => loadContactsForJob(job, true)}
+                          disabled={isLoadingContacts}
+                          className="flex items-center space-x-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[10px] font-mono text-slate-300 transition disabled:opacity-50"
+                          title="Refresh contacts via agy"
+                        >
+                          <RefreshCw className={`w-2.5 h-2.5 ${isLoadingContacts ? 'animate-spin' : ''}`} />
+                          <span>Refresh</span>
+                        </button>
+                      </div>
+
+                      {isLoadingContacts && (
+                        <div className="p-3 rounded-lg bg-slate-900/70 border border-sky-900/30 flex items-center space-x-2.5 text-xs font-mono text-cyan-300">
+                          <Loader2 className="w-4 h-4 animate-spin text-cyan-400 flex-shrink-0" />
+                          <span>Finding recruiters, managers & engineers at {job.company}...</span>
+                        </div>
+                      )}
+
+                      {!isLoadingContacts && contactErr && (
+                        <div className="p-2.5 rounded-lg bg-rose-950/30 border border-rose-800/40 flex items-center justify-between text-xs font-mono text-rose-300">
+                          <span className="truncate">{contactErr}</span>
+                          <button
+                            type="button"
+                            onClick={() => loadContactsForJob(job, true)}
+                            className="px-2 py-0.5 rounded bg-rose-900/50 hover:bg-rose-800/60 text-rose-100 text-[10px] ml-2 flex-shrink-0"
+                          >
+                            Retry
+                          </button>
+                        </div>
+                      )}
+
+                      {!isLoadingContacts && !contactErr && emailsList.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {emailsList.slice(0, 2).map((em) => {
+                            const isPublic = em.confidence === 'publicly_listed';
+                            const isCopied = copiedEmail === em.email;
+                            return (
+                              <button
+                                key={em.email}
+                                type="button"
+                                onClick={() => handleCopyEmail(em.email)}
+                                title={em.note || (isPublic ? 'Publicly listed email' : 'Pattern guess (MX valid)')}
+                                className={`inline-flex items-center space-x-1.5 px-2 py-1 rounded-lg border text-[11px] font-mono transition ${
+                                  isPublic
+                                    ? 'bg-emerald-950/40 border-emerald-700/40 text-emerald-300 hover:border-emerald-500/60'
+                                    : 'bg-amber-950/30 border-amber-700/40 text-amber-300 hover:border-amber-500/60'
+                                }`}
+                              >
+                                <Mail className="w-3 h-3 flex-shrink-0" />
+                                <span>{em.email}</span>
+                                <span className="text-[9px] px-1 rounded bg-black/30 uppercase">
+                                  {isPublic ? 'Public' : 'Guess'}
+                                </span>
+                                {isCopied ? (
+                                  <Check className="w-3 h-3 text-emerald-400" />
+                                ) : (
+                                  <Copy className="w-3 h-3 opacity-70" />
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {!isLoadingContacts && !contactErr && contactsList.length === 0 && (
+                        <p className="text-[11px] font-mono text-slate-500 py-1">
+                          No public LinkedIn profiles indexed for {job.company} right now.
+                        </p>
+                      )}
+
+                      {!isLoadingContacts && contactsList.length > 0 && (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                          {contactsList.map((c) => {
+                            const catStyle =
+                              c.category === 'recruiter'
+                                ? 'bg-indigo-950/60 text-indigo-300 border-indigo-700/40'
+                                : c.category === 'hiring_manager'
+                                ? 'bg-purple-950/60 text-purple-300 border-purple-700/40'
+                                : 'bg-cyan-950/60 text-cyan-300 border-cyan-700/40';
+                            const catLabel =
+                              c.category === 'recruiter'
+                                ? 'Recruiter'
+                                : c.category === 'hiring_manager'
+                                ? 'Hiring Mgr'
+                                : 'Engineer';
+                            return (
+                              <div
+                                key={c.linkedin_url}
+                                className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80 flex items-start justify-between gap-2"
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex items-center space-x-1.5 flex-wrap">
+                                    <span className="text-xs font-bold text-white truncate">{c.name}</span>
+                                    <span className={`text-[9px] font-mono px-1.5 py-0.2 rounded border ${catStyle}`}>
+                                      {catLabel}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] font-mono text-slate-300 truncate">{c.role_title}</p>
+                                  {c.match_hook && (
+                                    <p className="text-[10px] text-slate-500 truncate">{c.match_hook}</p>
+                                  )}
+                                </div>
+                                <a
+                                  href={c.linkedin_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center space-x-1 px-2 py-1 rounded-md bg-sky-950/70 hover:bg-sky-900 border border-sky-700/40 text-[10px] font-mono text-cyan-300 flex-shrink-0 transition"
+                                  title="Open LinkedIn Profile"
+                                >
+                                  <span>LinkedIn</span>
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                </a>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })

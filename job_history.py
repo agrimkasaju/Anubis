@@ -4,14 +4,31 @@ Maintains persistent record of applied and skipped jobs, with automatic
 migration from applied_jobs.json and PDF metadata detection.
 """
 
+import fcntl
 import json
+import os
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 
 HISTORY_FILE = Path("/home/grim/Downloads/ai_job_search/ai_job_search/job_history.json")
+LOCK_FILE = HISTORY_FILE.with_suffix(".lock")
 APPLIED_FILE = Path("/home/grim/Downloads/ai_job_search/ai_job_search/applied_jobs.json")
 OUTPUT_DIR = Path("/home/grim/Downloads/ai_job_search/ai_job_search/output")
+
+
+@contextmanager
+def _history_lock():
+    """Exclusive file lock to prevent concurrent corruption of job_history.json."""
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_FILE, "w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def parse_key(k: str) -> tuple[str, str]:
@@ -33,9 +50,51 @@ def _load_json(path: Path, default):
 
 def _save_json(path: Path, data):
     try:
-        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_fh:
+            json.dump(data, tmp_fh, indent=2)
+            tmp_path = Path(tmp_fh.name)
+        os.replace(tmp_path, path)
     except Exception as e:
         print(f"[JobHistory] Error saving {path}: {e}")
+
+
+def save_job_contacts(
+    job_key: str,
+    company_domain: str | None,
+    contacts: list[dict],
+    outreach_emails: list[dict] | None = None,
+) -> dict | None:
+    """Persist discovered contacts and emails on an existing job history entry."""
+    clean_key = (job_key or "").strip().lower()
+    if not clean_key:
+        return None
+
+    now_ts = int(time.time())
+    with _history_lock():
+        history = _load_json(HISTORY_FILE, [])
+        target_entry = None
+        for item in history:
+            if (item.get("job_key") or "").strip().lower() == clean_key:
+                target_entry = item
+                break
+
+        if not target_entry:
+            return None
+
+        target_entry["company_domain"] = company_domain
+        target_entry["outreach_cached_at"] = now_ts
+        target_entry["contacts"] = contacts
+        target_entry["outreach_emails"] = outreach_emails or []
+        _save_json(HISTORY_FILE, history)
+        return target_entry
 
 
 def record_job_history(job_data: dict, status: str = "applied") -> dict:
@@ -46,6 +105,7 @@ def record_job_history(job_data: dict, status: str = "applied") -> dict:
     job_key = (job_data.get("job_key") or "").strip()
     company = (job_data.get("company") or "").strip()
     title = (job_data.get("title") or "").strip()
+    location = (job_data.get("location") or "").strip()
     apply_url = (job_data.get("apply_url") or "").strip()
 
     if not job_key and company and title:
@@ -74,6 +134,8 @@ def record_job_history(job_data: dict, status: str = "applied") -> dict:
             entry["company"] = company
         if title:
             entry["title"] = title
+        if location:
+            entry["location"] = location
         if apply_url and apply_url != "N/A":
             entry["apply_url"] = apply_url
         if job_data.get("resume_pdf"):
@@ -89,6 +151,7 @@ def record_job_history(job_data: dict, status: str = "applied") -> dict:
             "job_key": job_key,
             "company": company or parse_key(job_key)[0],
             "title": title or parse_key(job_key)[1],
+            "location": location,
             "apply_url": apply_url if apply_url != "N/A" else "",
             "status": status,
             "timestamp": now_ts,
