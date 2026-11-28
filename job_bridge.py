@@ -226,6 +226,42 @@ class JobSubmissionBridge:
         _write_atomic(data)
         return True
 
+    def apply_candidate(self, job_key: str) -> Optional[dict]:
+        """
+        Called by Orion Dashboard (POST /api/job/apply) when user applies directly
+        without tailoring. Removes candidate from batch and appends to applied_keys.
+        """
+        data = _read_ipc()
+        if not data or data.get("stage") != "screen_batch":
+            return None
+
+        target_key = job_key.strip().lower()
+        candidates = data.get("candidates") or []
+        chosen = None
+        new_candidates = []
+        for c in candidates:
+            if c.get("job_key", "").lower() == target_key or str(c.get("id", "")).lower() == target_key:
+                chosen = c
+            else:
+                new_candidates.append(c)
+
+        if not chosen:
+            return None
+
+        applied = data.get("applied_keys") or []
+        canon_key = chosen.get("job_key", target_key)
+        if canon_key not in applied:
+            applied.append(canon_key)
+
+        data["candidates"] = new_candidates
+        data["applied_keys"] = applied
+
+        if len(new_candidates) == 0:
+            data["status"] = "skip_all"
+
+        _write_atomic(data)
+        return chosen
+
     def skip_all_candidates(self) -> bool:
         """Skips all remaining candidates in the batch."""
         data = _read_ipc()

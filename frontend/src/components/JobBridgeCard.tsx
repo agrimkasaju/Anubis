@@ -4,6 +4,7 @@ import {
   Briefcase,
   ExternalLink,
   Check,
+  CheckCircle2,
   X,
   FileText,
   Mail,
@@ -20,6 +21,7 @@ import {
   resolveJob,
   selectCandidate,
   skipCandidate,
+  applyCandidate,
   skipAllCandidates,
   getJobPdfUrl,
   downloadPdfFile,
@@ -107,6 +109,26 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
       onRefresh();
     } catch (err: unknown) {
       console.error('Skip candidate error:', err);
+    }
+  };
+
+  const handleApplyCandidate = async (candidate: CandidateJob) => {
+    if (candidate.url) {
+      window.open(candidate.url, '_blank', 'noopener,noreferrer');
+    }
+    setSkippingKeys((prev) => new Set(prev).add(candidate.job_key));
+    try {
+      await applyCandidate(candidate.job_key);
+      setFeedback(`Marked ${candidate.company} as Applied!`);
+      setTimeout(() => setFeedback(null), 1500);
+      onRefresh();
+    } catch (err: unknown) {
+      setSkippingKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(candidate.job_key);
+        return next;
+      });
+      setFeedback(err instanceof Error ? err.message : 'Apply failed');
     }
   };
 
@@ -330,6 +352,16 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
                           <ExternalLink className="w-3 h-3 text-cyan-400" />
                         </a>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => handleApplyCandidate(c)}
+                        disabled={isAnyTailoring}
+                        className="flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-sky-600/80 hover:bg-sky-500 active:scale-95 text-white font-mono font-bold text-xs transition shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
+                        title="Open posting and mark as Applied without tailoring"
+                      >
+                        <CheckCircle2 className="w-3 h-3" />
+                        <span>Apply</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => handleSelectCandidate(c.job_key)}
