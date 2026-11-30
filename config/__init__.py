@@ -15,9 +15,14 @@ if _ENV_PATH.exists():
     except Exception:
         pass
 
-DEFAULT_GEMINI_MODEL          = "gemini-4-neon"
-DEFAULT_GEMINI_LITE_MODEL     = "gemini-4-neon"
+DEFAULT_GEMINI_MODEL          = "gemini-3.5-flash"
+DEFAULT_GEMINI_LITE_MODEL     = "gemini-3.5-flash-lite"
 DEFAULT_GEMINI_THINKING_LEVEL = "low"
+DEFAULT_GEMINI_FALLBACK_MODELS = (
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+)
 
 # Use a dedicated Live API endpoint for bidiGenerateContent:
 DEFAULT_GEMINI_LIVE_MODEL = "gemini-3.8-live"
@@ -46,6 +51,16 @@ def get_gemini_model(default: str | None = None) -> str:
 
 def get_gemini_lite_model(default: str | None = None) -> str:
     return os.getenv("GEMINI_LITE_MODEL") or get_config().get("gemini_lite_model") or default or DEFAULT_GEMINI_LITE_MODEL
+
+
+def get_gemini_fallback_models() -> list[str]:
+    """Return ordered, deduplicated Gemini models for fallback retries."""
+    candidates = [
+        get_gemini_model(),
+        *DEFAULT_GEMINI_FALLBACK_MODELS,
+        get_gemini_lite_model(),
+    ]
+    return list(dict.fromkeys(m for m in candidates if m))
 
 
 def get_gemini_live_model(default: str | None = None) -> str:
