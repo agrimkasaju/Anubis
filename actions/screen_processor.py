@@ -2,7 +2,6 @@ import io
 import json
 import os
 import sys
-import time
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,7 +12,7 @@ from PIL import Image
 from google import genai
 from google.genai import types
 
-from config import get_gemini_model, get_gemini_lite_model
+from config import get_gemini_config, get_gemini_fallback_models
 
 def get_base_dir():
     if getattr(sys, "frozen", False):
@@ -114,11 +113,10 @@ def screen_process(
         print(f"[ScreenProcess] ❌ Capture error: {e}")
         return f"Failed to capture {angle}: {e}"
 
-    models = [get_gemini_model(), get_gemini_lite_model()]
+    models = get_gemini_fallback_models()
     client = genai.Client(api_key=_get_api_key())
     last_err = None
 
-    from config import get_gemini_config
     for model in models:
         try:
             res = client.models.generate_content(
@@ -137,7 +135,6 @@ def screen_process(
         except Exception as e:
             last_err = e
             print(f"[ScreenProcess] ⚠️ {model} failed ({e}), attempting fallback...")
-            time.sleep(0.5)
 
     print(f"[ScreenProcess] ❌ All models failed: {last_err}")
     return f"Error analyzing {angle}: {last_err}"
