@@ -313,3 +313,28 @@ def test_fetch_theorg_contacts_filters_non_na_and_sales():
     assert names == {"Brian Hoang", "Suzie Ng"}
     assert "Rohit Khanna" not in names
     assert "Matthew Mulqueen" not in names
+
+
+def test_run_agy_subprocess_uses_hydrogen_medium_without_conflicting_effort(monkeypatch):
+    monkeypatch.delenv("ANUBIS_OUTREACH_AGY_MODEL", raising=False)
+    monkeypatch.delenv("ANUBIS_OUTREACH_AGY_EFFORT", raising=False)
+    captured = {}
+
+    class FakeProc:
+        returncode = 0
+
+        def communicate(self, timeout=50):
+            return '{"status": "SUCCESS"}', ""
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return FakeProc()
+
+    with patch("outreach_discovery.subprocess.Popen", side_effect=fake_popen):
+        rc, _, _ = od._run_agy_subprocess("/usr/local/bin/agy", "find contacts")
+
+    assert rc == 0
+    assert "--model" in captured["cmd"]
+    idx = captured["cmd"].index("--model")
+    assert captured["cmd"][idx + 1] == "gemini-4-hydrogen-medium"
+    assert "--effort" not in captured["cmd"]
