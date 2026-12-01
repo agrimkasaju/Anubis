@@ -719,14 +719,14 @@ def _run_agy_subprocess(
     conv_id: str | None = None,
 ) -> tuple[int, str, str]:
     """Execute agy CLI in isolated sandbox, optionally resuming a single shared session."""
+    model = os.getenv("ANUBIS_OUTREACH_AGY_MODEL", "gemini-4-hydrogen-medium").strip()
+    effort = os.getenv("ANUBIS_OUTREACH_AGY_EFFORT", "").strip()
     cmd = [
         agy_bin,
         "-p",
         prompt,
         "--model",
-        os.getenv("ANUBIS_OUTREACH_AGY_MODEL", "gemini-3.8-flash"),
-        "--effort",
-        "low",
+        model,
         "--disable-slash-commands",
         "--sandbox",
         "--dangerously-skip-permissions",
@@ -737,6 +737,8 @@ def _run_agy_subprocess(
         "--print-timeout",
         "45s",
     ]
+    if effort and not model.endswith(("-low", "-medium", "-high", "-xhigh", "-max")):
+        cmd.extend(["--effort", effort])
     if conv_id:
         cmd.extend(["--conversation", conv_id])
 
