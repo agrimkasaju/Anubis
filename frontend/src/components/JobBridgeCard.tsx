@@ -15,8 +15,10 @@ import {
   Loader2,
   Sparkles,
   RotateCcw,
+  UploadCloud,
+  AlertTriangle,
 } from 'lucide-react';
-import { JobPendingResponse, CandidateJob } from '../types/orion';
+import { JobPendingResponse, CandidateJob, SimplifyStatus } from '../types/orion';
 import {
   resolveJob,
   selectCandidate,
@@ -25,6 +27,8 @@ import {
   skipAllCandidates,
   getJobPdfUrl,
   downloadPdfFile,
+  fetchSimplifyStatus,
+  triggerSimplifyLogin,
 } from '../api/client';
 
 interface JobBridgeCardProps {
@@ -39,13 +43,34 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
   onRefresh,
 }) => {
   const [resolving, setResolving] = useState(false);
+  const [resolvingApprove, setResolvingApprove] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedbackTone, setFeedbackTone] = useState<'info' | 'warning'>('info');
+  const [simplifyStatus, setSimplifyStatus] = useState<SimplifyStatus | null>(null);
+  const [simplifyNeedsLogin, setSimplifyNeedsLogin] = useState(false);
+  const [startingLogin, setStartingLogin] = useState(false);
   const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
   const [previewPdfFilename, setPreviewPdfFilename] = useState<string>('document.pdf');
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [selectingKey, setSelectingKey] = useState<string | null>(null);
   const [skippingKeys, setSkippingKeys] = useState<Set<string>>(new Set());
   const [skippingAll, setSkippingAll] = useState(false);
+
+  const loadSimplifyStatus = async () => {
+    try {
+      const s = await fetchSimplifyStatus();
+      setSimplifyStatus(s);
+      if (s.configured) {
+        setSimplifyNeedsLogin(false);
+      }
+    } catch {
+      // Ignore status fetch error if unauthed
+    }
+  };
+
+  useEffect(() => {
+    loadSimplifyStatus();
+  }, []);
 
   useEffect(() => {
     if (previewPdfUrl) {
@@ -60,9 +85,12 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
 
   // Automatically reset local selecting state once Stage 2 Review arrives or queue empties
   useEffect(() => {
-    if (pendingBridge?.stage === 'review' || !pendingBridge?.pending) {
+    if (pendingBridge?.stage === 'review') {
       setSelectingKey(null);
       setFeedback(null);
+      setFeedbackTone('info');
+    } else if (!pendingBridge?.pending) {
+      setSelectingKey(null);
     }
   }, [pendingBridge?.stage, pendingBridge?.pending]);
 
@@ -72,20 +100,57 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
     (pendingBridge?.tailoring_status?.running ? pendingBridge?.selected_key : null);
   const isAnyTailoring = Boolean(activeTailoringKey);
 
+  const handleConnectSimplify = async () => {
+    setStartingLogin(true);
+    try {
+      const res = await triggerSimplifyLogin();
+      setFeedbackTone('info');
+      setFeedback(res.message || 'Opened Simplify login window on desktop.');
+      setTimeout(() => {
+        loadSimplifyStatus();
+      }, 4000);
+    } catch (err: unknown) {
+      setFeedbackTone('warning');
+      setFeedback(err instanceof Error ? err.message : 'Failed to start Simplify login');
+    } finally {
+      setStartingLogin(false);
+    }
+  };
+
   const handleResolve = async (approved: boolean) => {
     setResolving(true);
+    setResolvingApprove(approved);
     setFeedback(null);
+    setFeedbackTone('info');
     try {
       const res = await resolveJob(approved);
+      const uploadRes = res.simplify_upload;
+      const uploadFailed = Boolean(approved && uploadRes && !uploadRes.ok && uploadRes.status !== 'disabled');
+      if (uploadRes?.needs_login || uploadRes?.status === 'auth_required') {
+        setSimplifyNeedsLogin(true);
+      }
+      setFeedbackTone(uploadFailed ? 'warning' : 'info');
       setFeedback(res.message || (approved ? 'Application Approved!' : 'Job Skipped.'));
-      setTimeout(() => {
-        setFeedback(null);
-        onRefresh();
-      }, 1200);
+      loadSimplifyStatus();
+      setTimeout(
+        () => {
+          onRefresh();
+        },
+        400
+      );
+      setTimeout(
+        () => {
+          setFeedback(null);
+          setFeedbackTone('info');
+        },
+        uploadFailed ? 6000 : 2500
+      );
     } catch (err: unknown) {
+      setFeedbackTone('warning');
       setFeedback(err instanceof Error ? err.message : 'Action failed');
     } finally {
       setResolving(false);
+      setResolvingApprove(false);
     }
   };
 
@@ -184,40 +249,74 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
               Job Application Bridge
             </h2>
           </div>
-          <span
-            className={`text-[10px] font-mono px-2.5 py-0.5 rounded-full border ${
-              isLoading
-                ? 'bg-slate-900 text-slate-500 border-slate-800'
+          <div className="flex items-center space-x-2">
+            {simplifyStatus && !simplifyStatus.configured && (
+              <button
+                type="button"
+                onClick={handleConnectSimplify}
+                disabled={startingLogin}
+                className="flex items-center space-x-1 px-2 py-0.5 rounded-full bg-amber-950/50 hover:bg-amber-900/50 text-amber-300 border border-amber-500/40 text-[10px] font-mono transition disabled:opacity-50"
+                title="Sign in once to enable automatic Simplify resume uploads"
+              >
+                <UploadCloud className="w-3 h-3" />
+                <span>{startingLogin ? 'Opening...' : 'Connect Simplify'}</span>
+              </button>
+            )}
+            <span
+              className={`text-[10px] font-mono px-2.5 py-0.5 rounded-full border ${
+                isLoading
+                  ? 'bg-slate-900 text-slate-500 border-slate-800'
+                  : isAnyTailoring
+                  ? 'bg-cyan-950/60 text-cyan-300 border-cyan-500/50 animate-pulse font-semibold'
+                  : isScreenBatch
+                  ? 'bg-cyan-950/50 text-cyan-300 border-cyan-500/40 font-semibold'
+                  : pendingBridge?.stage === 'tailoring'
+                  ? 'bg-cyan-950/60 text-cyan-300 border-cyan-500/50 animate-pulse font-semibold'
+                  : pendingJob
+                  ? 'bg-amber-950/40 text-amber-300 border-amber-500/40 animate-pulse font-semibold'
+                  : 'bg-slate-900 text-slate-500 border-slate-800'
+              }`}
+            >
+              {isLoading
+                ? 'POLLING...'
                 : isAnyTailoring
-                ? 'bg-cyan-950/60 text-cyan-300 border-cyan-500/50 animate-pulse font-semibold'
+                ? `● ${(pendingBridge?.tailoring_status?.model || 'GEMINI 3.8 FLASH HIGH').toUpperCase()} TAILORING`
                 : isScreenBatch
-                ? 'bg-cyan-950/50 text-cyan-300 border-cyan-500/40 font-semibold'
+                ? `● ${activeCandidates.length} CANDIDATES READY`
                 : pendingBridge?.stage === 'tailoring'
-                ? 'bg-cyan-950/60 text-cyan-300 border-cyan-500/50 animate-pulse font-semibold'
+                ? '● TAILORING IN PROGRESS'
                 : pendingJob
-                ? 'bg-amber-950/40 text-amber-300 border-amber-500/40 animate-pulse font-semibold'
-                : 'bg-slate-900 text-slate-500 border-slate-800'
-            }`}
-          >
-            {isLoading
-              ? 'POLLING...'
-              : isAnyTailoring
-              ? `● ${(pendingBridge?.tailoring_status?.model || 'GEMINI 3.8 FLASH HIGH').toUpperCase()} TAILORING`
-              : isScreenBatch
-              ? `● ${activeCandidates.length} CANDIDATES READY`
-              : pendingBridge?.stage === 'tailoring'
-              ? '● TAILORING IN PROGRESS'
-              : pendingJob
-              ? 'ACTION REQUIRED'
-              : 'IDLE'}
-          </span>
+                ? 'ACTION REQUIRED'
+                : 'IDLE'}
+            </span>
+          </div>
         </div>
 
         {/* Feedback / Notification Banner */}
         {feedback && (
-          <div className="p-2.5 rounded-xl bg-sky-950/60 border border-cyan-500/30 text-center font-mono text-xs text-cyan-300 animate-fade-in flex items-center justify-center space-x-2">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
-            <span>{feedback}</span>
+          <div
+            className={`p-2.5 rounded-xl border font-mono text-xs animate-fade-in flex flex-wrap items-center justify-center gap-2 ${
+              feedbackTone === 'warning'
+                ? 'bg-amber-950/60 border-amber-500/40 text-amber-200'
+                : 'bg-sky-950/60 border-cyan-500/30 text-cyan-300'
+            }`}
+          >
+            {feedbackTone === 'warning' ? (
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            ) : (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400 shrink-0" />
+            )}
+            <span className="text-center">{feedback}</span>
+            {simplifyNeedsLogin && (
+              <button
+                type="button"
+                onClick={handleConnectSimplify}
+                disabled={startingLogin}
+                className="px-2 py-0.5 rounded-md bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold text-[10px] transition disabled:opacity-50"
+              >
+                {startingLogin ? 'Opening...' : 'Connect Simplify'}
+              </button>
+            )}
           </div>
         )}
 
@@ -513,8 +612,17 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
                 disabled={resolving}
                 className="flex items-center justify-center space-x-2 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-mono font-bold text-xs md:text-sm transition shadow-lg shadow-emerald-950/50 disabled:opacity-50"
               >
-                <Check className="w-4 h-4" />
-                <span>APPROVE & OPEN</span>
+                {resolving && resolvingApprove ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>UPLOADING TO SIMPLIFY...</span>
+                  </>
+                ) : (
+                  <>
+                    <Check className="w-4 h-4" />
+                    <span>APPROVE & OPEN</span>
+                  </>
+                )}
               </button>
               <button
                 type="button"

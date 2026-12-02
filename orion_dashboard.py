@@ -82,6 +82,12 @@ REMOTE_LLM_HOST = str(os.getenv("REMOTE_LLM_HOST") or _config.get("remote_llm_ho
 
 from job_bridge import bridge
 from job_history import get_job_history, remove_from_job_history, record_job_history, save_job_contacts
+from job_approval import (
+    finalize_tailored_approval,
+    get_simplify_status,
+    retry_simplify_upload,
+    start_simplify_login_async,
+)
 from outreach_discovery import (
     discover_contacts_for_job,
     reprocess_cached_contacts,
@@ -2107,6 +2113,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(history)
             return
 
+        # API: Query Simplify Persistent Session Status
+        if path == "/api/simplify/status":
+            self._send_json(get_simplify_status())
+            return
+
         # API: Get Raw applied_jobs.json payload for copy-pasting
         if path == "/api/job/applied_raw":
             from job_history import APPLIED_FILE, _load_json
@@ -2492,31 +2503,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             job = bridge.get_pending_job()
 
             if approved and job:
-                # If in URL screening stage, just proceed with tailoring without opening desktop windows yet
-                if job.get("stage") == "screen":
-                    bridge.resolve_approval(True)
-                    self._send_json({"status": "resolved", "approved": True, "message": "Proceeding to scrape and tailor application."})
-                    return
-
-                # If in final review stage, open posting and output folder on desktop
-                apply_url = job.get("apply_url", "").strip()
-                if not apply_url or apply_url == "N/A":
-                    query = f"{job.get('company', '')} {job.get('title', '')} careers application"
-                    apply_url = f"https://duckduckgo.com/?q={query.replace(' ', '+')}"
-
-                # 1. Open job posting on Desktop
-                webbrowser.open(apply_url)
-
-                # 2. Open PDF output directory on Desktop
-                output_dir = os.path.abspath("/home/grim/Downloads/ai_job_search/ai_job_search/output")
-                if os.path.exists(output_dir):
-                    subprocess.Popen(["xdg-open", output_dir])
-
-                # 3. Record in persistent history as applied
-                record_job_history(job, "applied")
-
-                bridge.resolve_approval(True)
-                self._send_json({"status": "resolved", "approved": True, "message": "Job approved and opened on desktop."})
+                result = finalize_tailored_approval(job, open_desktop=True, bridge_obj=bridge)
+                self._send_json(result)
             else:
                 if job:
                     # Record in persistent history as skipped
@@ -2524,6 +2512,20 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
                 bridge.resolve_approval(False)
                 self._send_json({"status": "resolved", "approved": False, "message": "Job skipped."})
+            return
+
+        # API: Launch One-Time Interactive Simplify Login Window
+        if path == "/api/simplify/login":
+            _, status_code, payload = start_simplify_login_async()
+            self._send_json(payload, status=status_code)
+            return
+
+        # API: Manually Retry Tailored Resume Upload to Simplify
+        if path == "/api/simplify/upload":
+            job_key = (body.get("job_key") or "").strip()
+            resume_pdf = (body.get("resume_pdf") or "").strip()
+            status_code, payload = retry_simplify_upload(job_key=job_key, resume_pdf=resume_pdf)
+            self._send_json(payload, status=status_code)
             return
 
         # API: Start Headless Job Search Pipeline (No Terminal)
