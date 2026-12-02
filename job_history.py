@@ -71,6 +71,8 @@ def save_job_contacts(
     company_domain: str | None,
     contacts: list[dict],
     outreach_emails: list[dict] | None = None,
+    outreach_schema_version: int = 2,
+    preserve_cached_at: bool = False,
 ) -> dict | None:
     """Persist discovered contacts and emails on an existing job history entry."""
     clean_key = (job_key or "").strip().lower()
@@ -90,9 +92,11 @@ def save_job_contacts(
             return None
 
         target_entry["company_domain"] = company_domain
-        target_entry["outreach_cached_at"] = now_ts
+        if not preserve_cached_at or target_entry.get("outreach_cached_at") is None:
+            target_entry["outreach_cached_at"] = now_ts
         target_entry["contacts"] = contacts
         target_entry["outreach_emails"] = outreach_emails or []
+        target_entry["outreach_schema_version"] = int(outreach_schema_version)
         _save_json(HISTORY_FILE, history)
         return target_entry
 
@@ -107,6 +111,8 @@ def record_job_history(job_data: dict, status: str = "applied") -> dict:
     title = (job_data.get("title") or "").strip()
     location = (job_data.get("location") or "").strip()
     apply_url = (job_data.get("apply_url") or "").strip()
+    team_keywords = [str(k).strip() for k in (job_data.get("team_keywords") or []) if str(k).strip()][:5]
+    description_excerpt = (job_data.get("description_excerpt") or "").strip()[:500]
 
     if not job_key and company and title:
         job_key = f"{company}_{title}".replace(" ", "_").lower()
@@ -138,6 +144,10 @@ def record_job_history(job_data: dict, status: str = "applied") -> dict:
             entry["location"] = location
         if apply_url and apply_url != "N/A":
             entry["apply_url"] = apply_url
+        if team_keywords:
+            entry["team_keywords"] = team_keywords
+        if description_excerpt:
+            entry["description_excerpt"] = description_excerpt
         if job_data.get("resume_pdf"):
             entry["resume_pdf"] = job_data["resume_pdf"]
         if job_data.get("cover_letter_pdf"):
@@ -161,6 +171,10 @@ def record_job_history(job_data: dict, status: str = "applied") -> dict:
             "cover_letter_pdf": job_data.get("cover_letter_pdf") or job_data.get("cl_pdf"),
             "combined_pdf": job_data.get("combined_pdf"),
         }
+        if team_keywords:
+            entry["team_keywords"] = team_keywords
+        if description_excerpt:
+            entry["description_excerpt"] = description_excerpt
         history.insert(0, entry)
 
     _save_json(HISTORY_FILE, history)

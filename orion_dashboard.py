@@ -82,7 +82,11 @@ REMOTE_LLM_HOST = str(os.getenv("REMOTE_LLM_HOST") or _config.get("remote_llm_ho
 
 from job_bridge import bridge
 from job_history import get_job_history, remove_from_job_history, record_job_history, save_job_contacts
-from outreach_discovery import discover_contacts_for_job, OutreachDiscoveryError
+from outreach_discovery import (
+    discover_contacts_for_job,
+    reprocess_cached_contacts,
+    OutreachDiscoveryError,
+)
 
 _CONTACTS_META_LOCK = threading.Lock()
 _CONTACTS_INFLIGHT_LOCKS: dict[str, threading.Lock] = {}
@@ -2613,6 +2617,29 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     return
 
                 if not force_refresh and entry.get("outreach_cached_at") is not None:
+                    schema_ver = int(entry.get("outreach_schema_version") or 1)
+                    if schema_ver < 2:
+                        migrated = reprocess_cached_contacts(entry)
+                        save_job_contacts(
+                            job_key=entry["job_key"],
+                            company_domain=migrated.get("company_domain"),
+                            contacts=migrated.get("contacts") or [],
+                            outreach_emails=migrated.get("outreach_emails") or [],
+                            outreach_schema_version=int(migrated.get("outreach_schema_version") or 2),
+                            preserve_cached_at=True,
+                        )
+                        self._send_json({
+                            "ok": True,
+                            "job_key": entry["job_key"],
+                            "company_domain": migrated.get("company_domain"),
+                            "outreach_cached_at": entry["outreach_cached_at"],
+                            "outreach_emails": migrated.get("outreach_emails") or [],
+                            "contacts": migrated.get("contacts") or [],
+                            "outreach_schema_version": int(migrated.get("outreach_schema_version") or 2),
+                            "cached": True,
+                        })
+                        return
+
                     self._send_json({
                         "ok": True,
                         "job_key": entry["job_key"],
@@ -2620,6 +2647,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         "outreach_cached_at": entry["outreach_cached_at"],
                         "outreach_emails": entry.get("outreach_emails") or [],
                         "contacts": entry.get("contacts") or [],
+                        "outreach_schema_version": schema_ver,
                         "cached": True,
                     })
                     return
@@ -2642,6 +2670,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         title=entry.get("title", ""),
                         location=entry.get("location", "") or body.get("location", ""),
                         apply_url=entry.get("apply_url", ""),
+                        team_keywords=entry.get("team_keywords") or [],
                     )
                 except OutreachDiscoveryError as exc:
                     self._send_json(
@@ -2656,11 +2685,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     )
                     return
 
+                schema_ver = int(discovered.get("outreach_schema_version") or 2)
                 updated = save_job_contacts(
                     job_key=entry["job_key"],
                     company_domain=discovered.get("company_domain"),
                     contacts=discovered.get("contacts") or [],
                     outreach_emails=discovered.get("outreach_emails") or [],
+                    outreach_schema_version=schema_ver,
                 )
                 self._send_json({
                     "ok": True,
@@ -2669,6 +2700,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     "outreach_cached_at": (updated or {}).get("outreach_cached_at") or int(time.time()),
                     "outreach_emails": discovered.get("outreach_emails") or [],
                     "contacts": discovered.get("contacts") or [],
+                    "outreach_schema_version": schema_ver,
                     "cached": False,
                 })
                 return
