@@ -596,7 +596,7 @@ export const JobHistoryCard: React.FC<JobHistoryCardProps> = ({ onHistoryChange 
                               <span>Simplify</span>
                             </span>
                           )}
-                          {job.resume_pdf && (!job.simplify_upload || !job.simplify_upload.ok) && (
+                          {job.resume_pdf && (!job.simplify_upload || !job.simplify_upload.ok) && job.resume_exists !== false && (
                             <button
                               type="button"
                               onClick={() => handleRetrySimplify(job)}
@@ -620,6 +620,15 @@ export const JobHistoryCard: React.FC<JobHistoryCardProps> = ({ onHistoryChange 
                                   : 'Sync Simplify'}
                               </span>
                             </button>
+                          )}
+                          {job.resume_pdf && (!job.simplify_upload || !job.simplify_upload.ok) && job.resume_exists === false && (
+                            <span
+                              className="px-2 py-0.5 rounded-md bg-slate-900/70 border border-slate-800 text-[10px] font-mono text-slate-500 flex items-center space-x-1"
+                              title={`PDF not present on this host (${job.resume_pdf})`}
+                            >
+                              <Upload className="w-2.5 h-2.5 text-slate-600" />
+                              <span>No Local PDF</span>
+                            </span>
                           )}
                         </div>
                       )}
