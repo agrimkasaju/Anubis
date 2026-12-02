@@ -67,6 +67,7 @@ TOOL SELECTION:
   * Exact one-way: set trip_type="one_way" and date (leave return_date empty).
   * One-way date window (e.g. "one-way between Sep 1 and Sep 5" or "one-way in September"): set trip_type="one_way", mode="range", and date+date_end (or search_month). NEVER put a one-way window end date into return_date.
   * Flexible month / multi-month cheapest range (e.g. "cheapest flights in September" or "from Jan to Mar"): if the user has NOT specified one-way or trip length (1 week, 2 weeks, 3 weeks, 1 month, etc.), ask concisely first before calling the tool (or honor [CLARIFICATION_NEEDED] if returned). Once known, pass mode="range", search_month/end_month (or date/date_end), and trip_days (e.g. "7", "14", "21", "30", or "7,14,21").
+  * Upcoming month rule: when the user names a month without a year (e.g. "in May" when it is currently December 2026), ALWAYS pass the next upcoming year (e.g. search_month="May 2027"), never a past month.
   * Only set carry_on or checked_bags if explicitly requested by user (e.g. "with carry-on" -> carry_on: 1, checked_bags: 0). Always announce exact stops and duration—NEVER claim non-stop unless verified.
   * If user says "show me that one", "open that flight", or "go to that option": call flight_finder with open_browser=true (and trip_type="one_way" if they asked for the one-way option). NEVER call browser_control action="search" for flight queries.
 - reminder → Manages personal Google Calendar events, Google Tasks, and timed desktop reminders.
