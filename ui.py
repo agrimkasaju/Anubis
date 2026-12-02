@@ -550,12 +550,21 @@ class FileDropZone(QWidget):
         self._dash_offset = 0.0
         self._anim_tmr = QTimer(self)
         self._anim_tmr.timeout.connect(self._animate)
-        self._anim_tmr.start(40)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self._canvas = _DropCanvas(self)
         layout.addWidget(self._canvas)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._anim_tmr.isActive():
+            self._anim_tmr.start(40)
+
+    def hideEvent(self, event):
+        if self._anim_tmr.isActive():
+            self._anim_tmr.stop()
+        super().hideEvent(event)
 
     def _animate(self):
         self._dash_offset = (self._dash_offset + 0.8) % 20
@@ -975,11 +984,12 @@ class MainWindow(QMainWindow):
 
         self._root_layout.addLayout(self._body_layout, stretch=1)
 
-        # Clock timer for header
+        # Clock timer for header (active only while visible & expanded)
         self._clock_tmr = QTimer(self)
         self._clock_tmr.timeout.connect(self._header.tick)
-        self._clock_tmr.start(1000)
         self._header.tick()
+
+        self.on_audio_state_changed = None
 
         self._log_sig.connect(self._log.append_log)
         self._state_sig.connect(self._apply_state)
@@ -1022,6 +1032,37 @@ class MainWindow(QMainWindow):
             elif hasattr(self, '_input'):
                 self._input.setFocus()
 
+    def _sync_idle_state(self):
+        """Pause clock/animation timers and notify audio controller based on window visibility."""
+        visible_active = self.isVisible() and not self.isMinimized()
+        if visible_active and self._hud_expanded:
+            if not self._clock_tmr.isActive():
+                self._header.tick()
+                self._clock_tmr.start(1000)
+        elif self._clock_tmr.isActive():
+            self._clock_tmr.stop()
+
+        if visible_active:
+            if not self.hud._timer.isActive():
+                self.hud._timer.start(16)
+        elif self.hud._timer.isActive():
+            self.hud._timer.stop()
+
+        cb = getattr(self, 'on_audio_state_changed', None)
+        if cb:
+            try:
+                cb(visible_active and not self._muted)
+            except Exception:
+                pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_idle_state()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._sync_idle_state()
+
     def set_hud_expanded(self, expanded: bool):
         self._hud_expanded = expanded
         if expanded:
@@ -1046,6 +1087,7 @@ class MainWindow(QMainWindow):
             if not self.isMaximized() and not self.isFullScreen():
                 self.resize(820, 540)
             QTimer.singleShot(60, lambda: self.setMinimumSize(700, 480) if self._hud_expanded else None)
+            self._sync_idle_state()
         else:
             was_max = self.isMaximized() or self.isFullScreen()
             if was_max:
@@ -1060,6 +1102,7 @@ class MainWindow(QMainWindow):
                 self.show()
             QTimer.singleShot(20, self._apply_compact_orb_geometry)
             QTimer.singleShot(80, self._apply_compact_orb_geometry)
+            self._sync_idle_state()
 
     def _apply_compact_orb_geometry(self):
         self._pending_collapse_to_orb = False
@@ -1226,6 +1269,7 @@ class MainWindow(QMainWindow):
                         self._right_panel.show()
                         QTimer.singleShot(50, lambda: self.resize(820, 540) if self._hud_expanded and not self.isMaximized() and not self.isFullScreen() else None)
                         QTimer.singleShot(120, lambda: self.setMinimumSize(700, 480) if self._hud_expanded else None)
+            self._sync_idle_state()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1413,6 +1457,7 @@ class MainWindow(QMainWindow):
         else:
             self._apply_state("LISTENING")
             self._log.append_log("SYS: Microphone active.")
+        self._sync_idle_state()
 
     def _style_mute_btn(self):
         if self._muted:

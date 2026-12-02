@@ -1,6 +1,11 @@
 from __future__ import annotations
 import os
 os.environ["PYTHONWARNINGS"] = "ignore"
+# Keep ONNX Runtime / OpenBLAS single-threaded to avoid spawning ~22 idle worker threads
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
 import warnings
 warnings.filterwarnings("ignore")
@@ -718,10 +723,27 @@ class JarvisLive:
         self._is_thinking   = False
         self._turn_complete = True
         self._speaking_lock = threading.Lock()
-        self._mic_stream    = None  # Track active sounddevice stream
+        self._mic_stream    = None  # Track active sounddevice input stream
+        self._out_stream    = None  # Track active sounddevice output stream
+        self._capture_desired = False
+        self._capture_wakeup  = None  # asyncio.Event created on event loop
+        self._session_ready   = None  # asyncio.Event created on event loop
         self._last_active_time = time.time()
         self._intentional_refresh = False
         self.ui.on_text_command = self._on_text_command
+        if hasattr(self.ui, "_win"):
+            win = self.ui._win
+            self._capture_desired = bool(win.isVisible() and not win.isMinimized() and not self.ui.muted)
+            win.on_audio_state_changed = self._set_audio_capture_enabled
+
+    def _set_audio_capture_enabled(self, enabled: bool):
+        """Called from Qt thread when UI visibility or mute changes."""
+        self._capture_desired = bool(enabled)
+        if self._loop and self._capture_wakeup is not None:
+            try:
+                self._loop.call_soon_threadsafe(self._capture_wakeup.set)
+            except Exception:
+                pass
 
     def notify_wake(self):
         """Called when wake-word is detected or UI popped up."""
@@ -763,10 +785,26 @@ class JarvisLive:
                 pass
 
     async def _watchdog(self):
-        """Monitors session health and refreshes stale idle connections before network rot."""
+        """Monitors session health (ping + idle refresh) before network rot."""
         while True:
             await asyncio.sleep(15)
             now = time.time()
+            ws = getattr(self.session, '_ws', None) if self.session else None
+            if ws is not None:
+                if getattr(ws, 'closed', False):
+                    raise ConnectionResetError("Gemini Live WebSocket closed")
+                ping_fn = getattr(ws, 'ping', None)
+                if callable(ping_fn):
+                    try:
+                        pong = ping_fn()
+                        if asyncio.iscoroutine(pong):
+                            await asyncio.wait_for(pong, timeout=3.0)
+                    except Exception as pe:
+                        print(f"[ORION] ⚠️ WebSocket keepalive ping failed: {pe}. Reconnecting...")
+                        self._intentional_refresh = True
+                        await self._close_session_ws()
+                        raise ConnectionResetError(f"WebSocket ping failed: {pe}")
+
             ui_visible = self.ui._win.isVisible() if hasattr(self.ui, '_win') else True
             if not ui_visible:
                 idle = now - getattr(self, '_last_active_time', now)
@@ -776,23 +814,45 @@ class JarvisLive:
                     await self._close_session_ws()
                     raise ConnectionResetError(f"Idle connection refresh after {idle:.0f}s")
 
+    async def _send_text_reliable(self, text: str):
+        """Send text/prompt to Gemini Live, waiting cleanly or retrying once if reconnecting."""
+        for attempt in range(2):
+            try:
+                if self._session_ready is not None:
+                    await asyncio.wait_for(self._session_ready.wait(), timeout=5.0)
+                if not self.session:
+                    raise ConnectionError("No active Gemini Live session")
+                await asyncio.wait_for(
+                    self.session.send(input=text, end_of_turn=True),
+                    timeout=5.0,
+                )
+                self._last_active_time = time.time()
+                return
+            except Exception as e:
+                print(f"[ORION] ⚠️ Send attempt {attempt + 1} failed: {e}")
+                if attempt == 0:
+                    self.force_reconnect()
+                    await asyncio.sleep(0.4)
+                else:
+                    self.set_thinking(False)
+
     def _on_text_command(self, text: str):
-        if not self._loop or not self.session:
+        if not self._loop:
             return
         self._last_active_time = time.time()
         self.set_thinking(True)
         asyncio.run_coroutine_threadsafe(
-            self.session.send(input=text, end_of_turn=True),
+            self._send_text_reliable(text),
             self._loop
         )
 
     def speak(self, text: str):
-        if not self._loop or not self.session:
+        if not self._loop:
             return
         self._last_active_time = time.time()
         self.set_thinking(True)
         asyncio.run_coroutine_threadsafe(
-            self.session.send(input=text, end_of_turn=True),
+            self._send_text_reliable(text),
             self._loop
         )
 
@@ -1189,7 +1249,7 @@ class JarvisLive:
 
     async def _listen_audio(self):
         print("[ORION] 🎤 Mic task ready.")
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         # 50 Hz high-pass Butterworth filter to remove hardware DC offset (+5940) and low-frequency rumble
         hp_b, hp_a = dsp.butter(2, 50, btype="highpass", fs=SEND_SAMPLE_RATE)
@@ -1197,7 +1257,7 @@ class JarvisLive:
 
         def _enqueue(item):
             try:
-                if self.out_queue:
+                if self.out_queue and self._session_ready and self._session_ready.is_set():
                     self.out_queue.put_nowait(item)
             except asyncio.QueueFull:
                 pass
@@ -1223,28 +1283,47 @@ class JarvisLive:
                     {"data": data, "mime_type": f"audio/pcm;rate={SEND_SAMPLE_RATE}"}
                 )
 
+        def _should_capture() -> bool:
+            if hasattr(self.ui, '_win'):
+                w = self.ui._win
+                return bool(w.isVisible() and not w.isMinimized() and not self.ui.muted)
+            return bool(not self.ui.muted)
+
         try:
-            self._mic_stream = sd.InputStream(
-                samplerate=SEND_SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype="int16",
-                blocksize=CHUNK_SIZE,
-                callback=callback,
-            )
-            self._mic_stream.start()
-            print("[ORION] 🎤 Mic stream ACTIVE.")
             while True:
-                await asyncio.sleep(1)
+                want_active = _should_capture()
+                if want_active:
+                    if self._mic_stream is None:
+                        self._mic_stream = sd.InputStream(
+                            samplerate=SEND_SAMPLE_RATE,
+                            channels=CHANNELS,
+                            dtype="int16",
+                            blocksize=CHUNK_SIZE,
+                            callback=callback,
+                        )
+                    if not self._mic_stream.active:
+                        hp_zi = dsp.lfilter_zi(hp_b, hp_a) * 5940.0
+                        self._mic_stream.start()
+                        print("[ORION] 🎤 Mic stream ACTIVE.")
+                else:
+                    if self._mic_stream is not None and self._mic_stream.active:
+                        self._mic_stream.stop()
+                        print("[ORION] 🎤 Mic stream PAUSED (UI hidden/muted).")
+
+                if self._capture_wakeup is not None:
+                    self._capture_wakeup.clear()
+                    if _should_capture() != want_active:
+                        continue
+                    try:
+                        await asyncio.wait_for(self._capture_wakeup.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             print(f"[ORION] ❌ Mic stream error: {e}")
-        finally:
-            if self._mic_stream:
-                try:
-                    self._mic_stream.stop()
-                    self._mic_stream.close()
-                except Exception:
-                    pass
-                self._mic_stream = None
 
     async def _receive_audio(self):
         print("[ORION] 👂 Recv started")
@@ -1333,40 +1412,60 @@ class JarvisLive:
                             self.set_thinking(False)
 
         except Exception as e:
-            print(f"[ORION] ❌ Recv: {e}")
-            traceback.print_exc()
+            if not getattr(self, '_intentional_refresh', False):
+                print(f"[ORION] ❌ Recv: {e}")
+                traceback.print_exc()
             raise
 
     async def _play_audio(self):
-        print("[ORION] 🔊 Play started")
-        loop = asyncio.get_event_loop()
+        print("[ORION] 🔊 Play task ready (lazy stream).")
 
         try:
-            stream = sd.RawOutputStream(
-                samplerate=RECEIVE_SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype="int16",
-                blocksize=CHUNK_SIZE,
-            )
-            stream.start()
-            try:
-                while True:
-                    chunk = await self.audio_in_queue.get()
-                    self.set_speaking(True)
-                    await asyncio.to_thread(stream.write, chunk)
-                    
-                    if self.audio_in_queue.empty() and self._turn_complete:
-                        self.set_speaking(False)
-                        self.set_thinking(False)
-            except (asyncio.CancelledError, Exception):
-                pass
-            finally:
-                self.set_speaking(False)
-                self.set_thinking(False)
-                stream.stop()
-                stream.close()
+            while True:
+                try:
+                    if self._out_stream is not None and self._out_stream.active and self._turn_complete:
+                        chunk = await asyncio.wait_for(self.audio_in_queue.get(), timeout=1.5)
+                    else:
+                        chunk = await self.audio_in_queue.get()
+                except asyncio.TimeoutError:
+                    if self._out_stream is not None and self._out_stream.active:
+                        self._out_stream.stop()
+                    continue
+
+                if self._out_stream is None:
+                    self._out_stream = sd.RawOutputStream(
+                        samplerate=RECEIVE_SAMPLE_RATE,
+                        channels=CHANNELS,
+                        dtype="int16",
+                        blocksize=CHUNK_SIZE,
+                    )
+                if not self._out_stream.active:
+                    self._out_stream.start()
+
+                self.set_speaking(True)
+                await asyncio.to_thread(self._out_stream.write, chunk)
+
+                if self.audio_in_queue.empty() and self._turn_complete:
+                    self.set_speaking(False)
+                    self.set_thinking(False)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             print(f"[ORION] ❌ Play stream error: {e}")
+        finally:
+            self.set_speaking(False)
+            self.set_thinking(False)
+
+    def _close_audio_streams(self):
+        for attr in ("_mic_stream", "_out_stream"):
+            stream = getattr(self, attr, None)
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
 
     async def run(self):
         client = genai.Client(
@@ -1374,57 +1473,95 @@ class JarvisLive:
             http_options={"api_version": "v1beta"}
         )
 
+        self._loop = asyncio.get_running_loop()
+        self._capture_wakeup = asyncio.Event()
+        self._session_ready = asyncio.Event()
+        self.audio_in_queue = asyncio.Queue()
+        self.out_queue = asyncio.Queue(maxsize=500)
+
         # Launch persistent background services independent of Gemini Live reconnect cycles
+        bg_tasks = [
+            asyncio.create_task(self._listen_audio()),
+            asyncio.create_task(self._play_audio()),
+            asyncio.create_task(self._monitor_job_queue()),
+        ]
         try:
             from services.flight_poller import get_poller_daemon
-            asyncio.create_task(get_poller_daemon().start())
+            bg_tasks.append(asyncio.create_task(get_poller_daemon().start()))
         except Exception as pe:
             print(f"[FlightPoller] ⚠️ Could not initialize background poller: {pe}")
 
         reconnect_delay = 0.5
-        while True:
-            try:
-                print("[ORION] 🔌 Connecting...")
-                self.ui.set_state("THINKING")
-                config = self._build_config()
-                model_name = LIVE_MODEL.replace("models/", "")
+        try:
+            while True:
+                try:
+                    print("[ORION] 🔌 Connecting...")
+                    self.ui.set_state("THINKING")
+                    config = self._build_config()
+                    model_name = LIVE_MODEL.replace("models/", "")
 
-                async with (
-                    client.aio.live.connect(model=model_name, config=config) as session,
-                    asyncio.TaskGroup() as tg,
-                ):
-                    self.session        = session
-                    self._loop          = asyncio.get_event_loop()
-                    self._last_active_time = time.time()
+                    async with (
+                        client.aio.live.connect(model=model_name, config=config) as session,
+                        asyncio.TaskGroup() as tg,
+                    ):
+                        self.session = session
+                        self._last_active_time = time.time()
+                        self._intentional_refresh = False
+                        self._flush_out_queue()
+                        self._session_ready.set()
+
+                        print("[ORION] ✅ Connected.")
+                        self.ui.set_state("LISTENING")
+                        self.ui.write_log("SYS: ORION online.")
+
+                        tg.create_task(self._send_realtime())
+                        tg.create_task(self._receive_audio())
+                        tg.create_task(self._watchdog())
+
+                except Exception as e:
+                    if getattr(self, '_intentional_refresh', False):
+                        print("[ORION] 🔄 Connection refresh completed. Reconnecting immediately...")
+                        reconnect_delay = 0.2
+                    else:
+                        print(f"[ORION] ⚠️ {e}")
+                        traceback.print_exc()
+                        reconnect_delay = 3.0
                     self._intentional_refresh = False
-                    self.audio_in_queue = asyncio.Queue()
-                    self.out_queue      = asyncio.Queue(maxsize=500)
+                finally:
+                    self._session_ready.clear()
+                    self.session = None
 
-                    print("[ORION] ✅ Connected.")
-                    self.ui.set_state("LISTENING")
-                    self.ui.write_log("SYS: ORION online.")
+                self.set_speaking(False)
+                self.ui.set_state("THINKING")
+                print(f"[ORION] 🔄 Reconnecting in {reconnect_delay:.1f}s...")
+                await asyncio.sleep(reconnect_delay)
+        finally:
+            for t in bg_tasks:
+                t.cancel()
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+            self._close_audio_streams()
 
-                    tg.create_task(self._send_realtime())
-                    tg.create_task(self._listen_audio())
-                    tg.create_task(self._receive_audio())
-                    tg.create_task(self._play_audio())
-                    tg.create_task(self._monitor_job_queue())
-                    tg.create_task(self._watchdog())
+def _install_qt_signal_wakeup(app):
+    """Wake QApplication.exec() immediately on POSIX signals without timer polling."""
+    import socket
+    from PyQt6.QtCore import QSocketNotifier
 
-            except Exception as e:
-                if getattr(self, '_intentional_refresh', False):
-                    print("[ORION] 🔄 Connection refresh completed. Reconnecting immediately...")
-                    reconnect_delay = 0.2
-                else:
-                    print(f"[ORION] ⚠️ {e}")
-                    traceback.print_exc()
-                    reconnect_delay = 3.0
-                self._intentional_refresh = False
+    sock_r, sock_w = socket.socketpair()
+    sock_r.setblocking(False)
+    sock_w.setblocking(False)
+    signal.set_wakeup_fd(sock_w.fileno(), warn_on_full_buffer=False)
 
-            self.set_speaking(False)
-            self.ui.set_state("THINKING")
-            print(f"[ORION] 🔄 Reconnecting in {reconnect_delay:.1f}s...")
-            await asyncio.sleep(reconnect_delay)
+    notifier = QSocketNotifier(sock_r.fileno(), QSocketNotifier.Type.Read, app)
+
+    def _drain():
+        try:
+            sock_r.recv(1024)
+        except BlockingIOError:
+            pass
+
+    notifier.activated.connect(_drain)
+    app._signal_wakeup_refs = (sock_r, sock_w, notifier)
+
 
 def main(minimized: bool = False):
     global ui_instance
@@ -1439,6 +1576,7 @@ def main(minimized: bool = False):
     # ------------------------------
 
     signal.signal(signal.SIGUSR1, wake_from_signal)
+    _install_qt_signal_wakeup(ui._app)
 
     def runner():
         # Only block and ask for input if the key is not found or empty

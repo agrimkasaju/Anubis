@@ -625,10 +625,20 @@ class OrionParticleCanvas(QWidget):
         else:
             self._renderer = _SoftwareVisageWidget(self._points, self)
 
-        # 60 FPS animation timer
+        # 60 FPS animation timer (started only when widget is visible)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
-        self._timer.start(16)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._timer.isActive():
+            self._timer.start(16)
+        self._renderer.update()
+
+    def hideEvent(self, event):
+        if self._timer.isActive():
+            self._timer.stop()
+        super().hideEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
