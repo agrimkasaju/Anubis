@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+OUTREACH_SCHEMA_VERSION = 2
 SANDBOX_DIR = Path("/tmp/anubis_outreach_sandbox")
 SCHEMA_FILE = Path("/tmp/anubis_contact_schema.json")
 CONV_ID_FILE = Path.home() / ".anubis_outreach_conversation_id"
@@ -50,15 +52,13 @@ _CONTACT_SCHEMA = {
                 "properties": {
                     "name": {"type": "string"},
                     "role_title": {"type": "string"},
-                    "category": {
-                        "type": "string",
-                        "enum": ["recruiter", "hiring_manager", "engineer"],
-                    },
+                    "team": {"type": "string"},
                     "location": {"type": "string"},
                     "linkedin_url": {"type": "string"},
+                    "source_url": {"type": "string"},
                     "match_hook": {"type": "string"},
                 },
-                "required": ["name", "role_title", "category"],
+                "required": ["name", "role_title"],
             },
         },
     },
@@ -352,7 +352,7 @@ _SALES_GTM_PATTERNS = (
     r"\bsales\b", r"\baccount executive\b", r"\bae\b", r"\bsdr\b", r"\bbdr\b",
     r"\bcro\b", r"\bchief revenue\b", r"\brevenue\b", r"\bgtm\b", r"\bgo-to-market\b",
     r"\bbusiness development\b", r"\bpartnerships\b", r"\bpre-sales\b", r"\bpost-sales\b",
-    r"\bfield engineer\b", r"\bsolutions? engineering\b", r"\bsales engineering\b",
+    r"\bfield engineer\b", r"\bfield applications\b", r"\bsolutions? engineering\b", r"\bsales engineering\b",
     r"\bmarketing\b", r"\bcustomer success\b", r"\bsolutions consultant\b",
 )
 _FINANCE_LEGAL_PATTERNS = (
@@ -373,9 +373,198 @@ _ALWAYS_EXCLUDED_PATTERNS = (
 _RELEVANT_DIRECTOR_WORDS = (
     "people", "talent", "recruiting", "recruitment", "human resources", "hr",
     "engineering", "software", "ai", "ml", "data", "research", "platform",
-    "infrastructure", "security", "robotics", "hardware", "product",
+    "infrastructure", "security", "robotics", "hardware",
     "university", "campus", "early career",
 )
+
+_LEADERSHIP_HR_PATTERNS = (
+    r"\bchief people officer\b",
+    r"\bcpo\b",
+    r"\bvp(?:,|\s+of)?\s+people\b",
+    r"\bvice president(?:,|\s+of)?\s+people\b",
+    r"\bhead of people\b",
+    r"\bdirector of people\b",
+)
+_RECRUITER_PATTERNS = (
+    r"\brecruiter\b",
+    r"\brecruiting\b",
+    r"\btalent acquisition\b",
+    r"\btalent partner\b",
+    r"\btalent lead\b",
+    r"\bsourcer\b",
+    r"\buniversity relations\b",
+    r"\bcampus relations\b",
+    r"\bearly career\b",
+)
+_LEADERSHIP_EXEC_PATTERNS = (
+    r"\bceo\b",
+    r"\bchief executive officer\b",
+    r"\bpresident\b",
+    r"\bcto\b",
+    r"\bcso\b",
+    r"\bcio\b",
+    r"\bchief\s+(?:[a-z]+\s+){1,2}officer\b",
+    r"\bchief scientist\b",
+    r"\bchief technology\b",
+    r"\bfounder\b",
+    r"\bco-?founder\b",
+    r"\bsvp\b",
+    r"\bsenior vice president\b",
+    r"\bevp\b",
+    r"\bvice president\b",
+    r"\bvp\b",
+)
+_HIRING_MANAGER_PATTERNS = (
+    r"\bengineering manager\b",
+    r"\bsoftware development manager\b",
+    r"\bengineering development manager\b",
+    r"\bdevelopment manager\b",
+    r"\bdev manager\b",
+    r"\btech lead manager\b",
+    r"\bengineering team lead\b",
+    r"\btlm\b",
+    r"\bhead of engineering\b",
+    r"\bdirector of engineering\b",
+    r"\bengineering director\b",
+    r"\bengineering dev director\b",
+)
+_TEAM_ENGINEER_PATTERNS = (
+    r"\bmember of technical staff\b",
+    r"\bmts\b",
+    r"\bsoftware (?:development )?engineer\b",
+    r"\bswe\b",
+    r"\bsde\b",
+    r"\b(?:applied )?(?:ai|ml|machine learning|deep learning|research) (?:engineer|scientist)\b",
+    r"\b(?:systems|platform|infrastructure|backend|front.?end|full.?stack|data|robotics|embedded|firmware|hardware|security|cloud|optics|battery|compiler|founding) engineer\b",
+    r"\b(?:staff|principal|senior|sr\.?|lead|distinguished|fellow)\s+(?:[a-z]+\s+){0,2}(?:engineer|scientist|developer|architect)\b",
+    r"\bsoftware developer\b",
+    r"\bresearch engineer\b",
+    r"\bresearch scientist\b",
+)
+
+_STOP_TEAM_TERMS = {
+    "software", "engineer", "engineering", "developer", "development", "intern",
+    "internship", "co-op", "coop", "student", "new", "grad", "summer", "fall",
+    "winter", "spring", "remote", "hybrid", "onsite", "on-site", "full", "time",
+    "associate", "junior", "senior", "staff", "general", "technical",
+}
+
+_PERSONA_PRIORITY = {
+    "engineer": 3,
+    "hiring_manager": 2,
+    "recruiter": 1,
+    "leadership": 0,
+}
+
+_BADGE_LABELS = {
+    "recruiter": "Recruiter (HR)",
+    "hiring_manager": "Hiring Manager",
+    "engineer": "Team Engineer",
+    "leadership": "Leadership",
+}
+
+
+@dataclass(frozen=True)
+class RoleQuery:
+    """Normalized role metadata stripped of intern/season noise for search and ranking."""
+
+    core_role: str
+    team_terms: tuple[str, ...]
+    domain_terms: tuple[str, ...]
+    level: str
+
+
+def normalize_search_role(
+    title: str,
+    team_keywords: list[str] | tuple[str, ...] | None = None,
+) -> RoleQuery:
+    """Strip intern/co-op/season/year noise while preserving core role and team focus."""
+    raw = (title or "").strip()
+    t_low = raw.lower()
+    is_early_career = any(
+        re.search(rf"\b{pat}\b", t_low)
+        for pat in (r"intern", r"internship", r"co-?op", r"student", r"new\s+grad", r"early\s+career")
+    )
+    level = "early_career" if is_early_career else "experienced"
+
+    cleaned = re.sub(r"\[[^\]]*\]", " ", raw)
+    cleaned = re.sub(
+        r"\((?:[^)]*(?:summer|fall|winter|spring|20\d\d|co-?op|intern|remote|hybrid|canada|usa?|toronto|seattle|sf)[^)]*)\)",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\b(?:interns?|internships?|co-?ops?|students?|new\s+grads?|early\s+career|summer|fall|winter|spring|20\d\d)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -–|,:;/")
+
+    segments = [seg.strip(" -–|,:;/") for seg in re.split(r"\s+[-–|:]\s+", cleaned) if seg.strip(" -–|,:;/")]
+    core_role = segments[0] if segments else "Software Engineer"
+    core_role = re.sub(r"\s+", " ", core_role).strip() or "Software Engineer"
+
+    team_terms: list[str] = []
+    seen_terms: set[str] = set()
+
+    def _add_term(term: str) -> None:
+        t = re.sub(r"\s+", " ", (term or "").strip(" -–|,:;/()"))
+        if len(t) < 2:
+            return
+        words = [w.lower() for w in re.findall(r"[A-Za-z0-9+#-]+", t)]
+        if not words or all(w in _STOP_TEAM_TERMS for w in words):
+            return
+        low = t.lower()
+        if low not in seen_terms:
+            seen_terms.add(low)
+            team_terms.append(t)
+
+    for seg in segments[1:]:
+        for sub in re.split(r"[,/&]", seg):
+            _add_term(sub)
+        if "artificial general intelligence" in seg.lower():
+            _add_term("AGI")
+
+    for kw in (team_keywords or []):
+        _add_term(str(kw))
+        if len(team_terms) >= 6:
+            break
+
+    domain_keywords = [
+        ("ai", "AI"),
+        ("ml", "Machine Learning"),
+        ("machine learning", "Machine Learning"),
+        ("deep learning", "Deep Learning"),
+        ("embedded", "Embedded"),
+        ("firmware", "Firmware"),
+        ("systems", "Systems"),
+        ("database", "Database"),
+        ("backend", "Backend"),
+        ("security", "Security"),
+        ("cloud", "Cloud"),
+        ("data", "Data"),
+        ("networking", "Networking"),
+        ("robotics", "Robotics"),
+        ("quantum", "Quantum"),
+        ("platform", "Platform"),
+        ("infrastructure", "Infrastructure"),
+    ]
+    matched_domains: list[str] = []
+    search_blob = f"{t_low} {' '.join(t.lower() for t in team_terms)}"
+    for needle, label in domain_keywords:
+        if re.search(rf"\b{re.escape(needle)}\b", search_blob) and label not in matched_domains:
+            matched_domains.append(label)
+        if len(matched_domains) >= 3:
+            break
+
+    return RoleQuery(
+        core_role=core_role,
+        team_terms=tuple(team_terms[:6]),
+        domain_terms=tuple(matched_domains) if matched_domains else ("Software",),
+        level=level,
+    )
 
 
 def _is_unrelated_role(role_title: str, target_title: str = "") -> bool:
@@ -387,7 +576,10 @@ def _is_unrelated_role(role_title: str, target_title: str = "") -> bool:
         return True
 
     target_low = (target_title or "").lower()
-    if "field" not in target_low and not any(w in target_low for w in ("sales", "gtm", "account", "revenue", "business development", "partnerships", "customer success", "marketing", "solutions")):
+    if "field" not in target_low and not any(
+        w in target_low
+        for w in ("sales", "gtm", "account", "revenue", "business development", "partnerships", "customer success", "marketing", "solutions")
+    ):
         if any(re.search(pat, role_low) for pat in _SALES_GTM_PATTERNS):
             return True
 
@@ -399,13 +591,57 @@ def _is_unrelated_role(role_title: str, target_title: str = "") -> bool:
         if any(re.search(pat, role_low) for pat in _SUPPORT_PATTERNS):
             return True
 
-    if re.search(r"\bdirector\b", role_low) and not any(w in role_low for w in _RELEVANT_DIRECTOR_WORDS):
-        return True
-
-    if re.search(r"\b(ceo|chief executive officer)\b", role_low) and not any(w in role_low for w in ("cto", "engineering", "technical")):
+    if re.search(r"\bdirector\b", role_low) and not any(
+        re.search(rf"\b{re.escape(w)}\b", role_low) for w in _RELEVANT_DIRECTOR_WORDS
+    ):
         return True
 
     return False
+
+
+def classify_persona(
+    role_title: str,
+    target_title: str = "",
+    is_startup: bool = False,
+) -> tuple[str, str] | None:
+    """Deterministically map a role title to `(category, badge_label)` or None if excluded."""
+    if _is_unrelated_role(role_title, target_title):
+        return None
+    r = (role_title or "").strip().lower()
+
+    has_recruiting_scope = any(re.search(pat, r) for pat in _RECRUITER_PATTERNS)
+    if any(re.search(pat, r) for pat in _LEADERSHIP_HR_PATTERNS) and not has_recruiting_scope:
+        return ("leadership", "HR Leadership")
+
+    if has_recruiting_scope or (
+        re.search(r"\btalent\b", r)
+        and any(re.search(rf"\b{w}\b", r) for w in ("people", "hr", "university", "campus", "hiring", "tech", "engineering"))
+    ):
+        return ("recruiter", "Recruiter (HR)")
+
+    if any(re.search(pat, r) for pat in _LEADERSHIP_EXEC_PATTERNS):
+        is_founder = bool(re.search(r"\b(?:co-?founder|founder)\b", r))
+        if is_founder and is_startup:
+            return ("leadership", "Founder")
+        return ("leadership", "Leadership")
+
+    if any(re.search(pat, r) for pat in _HIRING_MANAGER_PATTERNS):
+        return ("hiring_manager", "Hiring Manager")
+
+    if re.search(r"\b(?:manager|head of|director)\b", r) and re.search(
+        r"\b(?:engineering|software|ai|ml|data|research|platform|infrastructure|robotics|security|hardware|systems)\b",
+        r,
+    ) and not re.search(r"\b(?:people|hr|recruiting|talent|product manager|program manager|project manager)\b", r):
+        return ("hiring_manager", "Hiring Manager")
+
+    if any(re.search(pat, r) for pat in _TEAM_ENGINEER_PATTERNS):
+        return ("engineer", "Team Engineer")
+
+    # Hybrid title fallback: e.g. 'Team Lead, Infrastructure'
+    if re.search(r"\btech lead\b", r) and not re.search(r"\b(?:sales|marketing|finance)\b", r):
+        return ("engineer", "Team Engineer")
+
+    return None
 
 
 _METRO_CLUSTERS = {
@@ -420,16 +656,34 @@ _METRO_CLUSTERS = {
     "boston": ("boston", "cambridge", "somerville", "waltham"),
     "los angeles": ("los angeles", "santa monica", "pasadena", "culver city", "burbank", "irvine"),
     "austin": ("austin", "round rock"),
+    "toronto": (
+        "toronto", "north york", "markham", "mississauga", "scarborough",
+        "etobicoke", "oakville", "waterloo", "kitchener", "ontario",
+    ),
+    "ottawa": ("ottawa", "kanata", "nepean", "gatineau"),
+    "vancouver": ("vancouver", "burnaby", "richmond", "surrey"),
+    "montreal": ("montreal", "montréal", "laval", "quebec"),
+    "calgary": ("calgary", "edmonton"),
 }
 
 _US_STATE_NAMES = (
     "california", "washington", "new york", "texas", "massachusetts", "illinois",
     "colorado", "georgia", "virginia", "north carolina", "oregon", "arizona",
     "pennsylvania", "florida", "michigan", "utah", "new jersey", "maryland",
-    "united states", "usa",
+    "idaho", "united states", "usa",
 )
-_CANADA_MARKERS = ("canada", "toronto", "vancouver", "ottawa", "montreal", "waterloo", "calgary")
+_CANADA_MARKERS = (
+    "canada", "toronto", "vancouver", "ottawa", "kanata", "montreal",
+    "waterloo", "kitchener", "markham", "mississauga", "calgary", "ontario",
+)
 _UNVERIFIED_LOC_VALUES = {"unknown", "unverified", "n/a", "none", "global", "anywhere"}
+
+
+def _is_canada_target(target_location: str) -> bool:
+    low = (target_location or "").lower()
+    return any(re.search(rf"\b{re.escape(m)}\b", low) for m in _CANADA_MARKERS) or bool(
+        re.search(r",\s*(?:on|bc|qc|ab)\b", low)
+    )
 
 
 def _expand_target_metro(target_location: str) -> tuple[str, tuple[str, ...]]:
@@ -441,6 +695,7 @@ def _expand_target_metro(target_location: str) -> tuple[str, tuple[str, ...]]:
         "bay area": "san francisco",
         "nyc": "new york",
         "la": "los angeles",
+        "gta": "toronto",
     }
     canon = alias_map.get(first, first)
     for hub, members in _METRO_CLUSTERS.items():
@@ -450,17 +705,28 @@ def _expand_target_metro(target_location: str) -> tuple[str, tuple[str, ...]]:
 
 
 def _location_score(contact_loc: str, role_title: str, hook: str, target_location: str) -> int:
-    """Score geographic alignment: target metro > same state/US > Canada/NA > unspecified."""
+    """Score geographic alignment: target metro > same country/state > cross-border."""
     combined = f"{contact_loc} {role_title} {hook}".lower()
     target_city, metro_terms = _expand_target_metro(target_location)
     if metro_terms and any(term and re.search(rf"\b{re.escape(term)}\b", combined) for term in metro_terms):
         return 100
 
-    is_canada = any(re.search(rf"\b{re.escape(m)}\b", combined) for m in _CANADA_MARKERS)
-    if is_canada:
+    canada_target = _is_canada_target(target_location)
+    is_canada_contact = any(re.search(rf"\b{re.escape(m)}\b", combined) for m in _CANADA_MARKERS) or bool(
+        re.search(r",\s*(?:on|bc|qc|ab)\b", combined)
+    )
+    if canada_target:
+        if is_canada_contact:
+            return 65
+        if any(re.search(rf"\b{re.escape(m)}\b", combined) for m in _US_STATE_NAMES) or re.search(
+            r",\s*[a-z]{2}\b", contact_loc.lower()
+        ):
+            return 15
+        return 0
+
+    if is_canada_contact:
         return 15
 
-    # Check state match if target includes ', CA' / 'California' etc.
     t_low = (target_location or "").lower()
     if (", ca" in t_low or "california" in t_low or target_city == "san francisco") and (
         "california" in combined or re.search(r",\s*ca\b", combined)
@@ -476,32 +742,47 @@ def _score_candidate(
     item: dict[str, Any],
     target_title: str,
     target_location: str,
+    team_terms: tuple[str, ...] = (),
+    is_startup: bool = False,
 ) -> int:
-    """Compute ranking score combining location, persona tier, and domain alignment."""
+    """Compute relatability-first ranking score combining location, persona, and team match."""
     role = str(item.get("role_title") or "").lower()
     hook = str(item.get("match_hook") or "").lower()
+    team_field = str(item.get("team") or "").lower()
     loc = str(item.get("location") or "").lower()
     cat = str(item.get("category") or "engineer").lower()
 
     score = _location_score(loc, role, hook, target_location)
 
-    if cat == "recruiter":
-        if any(k in role for k in ("university", "campus", "early career", "emerging talent", "technical recruiter")):
-            score += 55
+    if cat == "engineer":
+        if any(re.search(rf"\b{w}\b", role) for w in ("principal", "distinguished", "fellow")):
+            score += 50 if is_startup else 45
         else:
-            score += 42
+            score += 60
     elif cat == "hiring_manager":
-        if any(k in role for k in ("engineering manager", "software development manager", "head of engineering", "vp of engineering", "vp engineering", "cto", "chief technology", "engineering director", "director of engineering")):
-            score += 50
-        else:
-            score += 40
+        score += 40
+    elif cat == "recruiter":
+        score += 30 if is_startup else 38
+        if any(k in role for k in ("university", "campus", "early career", "emerging talent")):
+            score += 5
     else:
-        if any(k in role for k in ("principal", "staff", "lead", "founding")):
-            score += 40
-        elif "senior" in role or "sr." in role:
+        is_founder = bool(re.search(r"\b(?:co-?founder|founder)\b", role))
+        if is_startup and is_founder:
             score += 35
         else:
-            score += 25
+            score += 5
+            if not is_startup and re.search(
+                r"\b(?:ceo|chief executive|cfo|coo|cro|cpo|cto|svp|senior vice president|president|chief people|chief technology)\b",
+                role,
+            ):
+                score -= 30
+
+    match_blob = f"{role} {team_field} {hook}"
+    if team_terms and any(re.search(rf"\b{re.escape(t.lower())}\b", match_blob) for t in team_terms):
+        score += 25
+
+    if any(k in match_blob for k in ("carleton", "canada", "new grad", "former intern", "ex-intern", "early career")):
+        score += 10
 
     t_low = (target_title or "").lower()
     is_sw_target = any(k in t_low for k in ("software", "swe", "sde", "data", "ai", "ml", "backend", "full stack", "frontend", "platform", "infrastructure", "cloud", "robotics", "compiler"))
@@ -520,14 +801,121 @@ def _score_candidate(
     return score
 
 
+def _infer_is_startup(raw_data: dict[str, Any], candidates: list[dict[str, Any]]) -> bool:
+    explicit = raw_data.get("_is_startup")
+    if explicit is not None:
+        return bool(explicit)
+    theorg_size = int(raw_data.get("_theorg_size") or 0)
+    if theorg_size >= 50:
+        return False
+    if 1 <= theorg_size < 50:
+        return True
+    roles_blob = " | ".join(str(c.get("role_title") or "").lower() for c in candidates)
+    has_big_co_markers = bool(
+        re.search(r"\b(?:svp|senior vice president|president|chief people|university recruiter|campus recruiter)\b", roles_blob)
+    )
+    has_founder = bool(re.search(r"\b(?:co-?founder|founder)\b", roles_blob))
+    return has_founder and not has_big_co_markers
+
+
+def _build_best_target_reason(contact: dict[str, Any], team_terms: tuple[str, ...]) -> str:
+    cat = contact.get("category", "engineer")
+    role = (contact.get("role_title") or "").strip()
+    loc = (contact.get("location") or "").split(",")[0].strip()
+    matched_team = next(
+        (t for t in team_terms if re.search(rf"\b{re.escape(t.lower())}\b", f"{role} {contact.get('match_hook') or ''}".lower())),
+        None,
+    )
+    if cat == "engineer":
+        prefix = f"Relatable engineer on {matched_team}" if matched_team else f"Relatable {role or 'engineer'}"
+    elif cat == "hiring_manager":
+        prefix = "Hiring manager (no team engineer indexed)"
+    elif cat == "recruiter":
+        prefix = "Recruiter (no engineer or manager indexed)"
+    else:
+        label = contact.get("persona_label") or "Leadership"
+        prefix = f"{label} (fallback contact)"
+    return f"{prefix} — {loc}" if loc and loc.lower() not in _UNVERIFIED_LOC_VALUES else prefix
+
+
+def _select_contact_slots(
+    scored_items: list[tuple[tuple[int, int, int, int, str], dict[str, Any]]],
+    is_startup: bool,
+    team_terms: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    """Select up to 4 contacts prioritizing 1-2 team engineers, 1 hiring_manager, 1 recruiter."""
+    ordered = [dict(item) for _, item in sorted(scored_items, key=lambda pair: pair[0], reverse=True)]
+    if not ordered:
+        return []
+
+    chosen_idx: list[int] = []
+    used: set[int] = set()
+
+    def _pick_first(cat: str, max_add: int = 1) -> int:
+        added = 0
+        for i, item in enumerate(ordered):
+            if i in used or item.get("category") != cat:
+                continue
+            chosen_idx.append(i)
+            used.add(i)
+            added += 1
+            if added >= max_add:
+                break
+        return added
+
+    # Target mix: up to 2 relatable engineers first, plus 1 hiring manager and 1 HR recruiter
+    _pick_first("engineer", max_add=2)
+    _pick_first("hiring_manager", max_add=1)
+    _pick_first("recruiter", max_add=1)
+
+    leadership_used = sum(1 for i in chosen_idx if ordered[i].get("category") == "leadership")
+    if len(chosen_idx) < 4:
+        for i, item in enumerate(ordered):
+            if len(chosen_idx) >= 4:
+                break
+            if i in used:
+                continue
+            if item.get("category") == "leadership":
+                if not is_startup and (leadership_used >= 1 or len(chosen_idx) >= 2):
+                    continue
+                if not is_startup and re.search(
+                    r"\b(?:ceo|chief executive|cfo|coo|cro|cpo|cto|svp|senior vice president|president|chief people)\b",
+                    str(item.get("role_title") or "").lower(),
+                ) and chosen_idx:
+                    continue
+            chosen_idx.append(i)
+            used.add(i)
+            if item.get("category") == "leadership":
+                leadership_used += 1
+
+    # Display order: relatable engineers on top, then hiring manager, then recruiter, then fallback leadership
+    display_rank = {"engineer": 0, "hiring_manager": 1, "recruiter": 2, "leadership": 3}
+    selected = [ordered[i] for i in chosen_idx]
+    selected_with_pos = list(enumerate(selected))
+    selected_with_pos.sort(key=lambda pair: (display_rank.get(pair[1].get("category", "leadership"), 4), pair[0]))
+    final_contacts = [item for _, item in selected_with_pos]
+
+    for idx, c in enumerate(final_contacts):
+        c["best_target"] = idx == 0
+        if idx == 0:
+            c["why"] = _build_best_target_reason(c, team_terms)
+    return final_contacts
+
+
 def _post_process_payload(
     raw_data: dict[str, Any],
     company: str = "",
     location: str = "",
     apply_url: str = "",
+    skip_mx: bool = False,
 ) -> dict[str, Any]:
-    """Validate names, roles, locations, LinkedIn URLs, rank by fit, and verify emails."""
+    """Validate names, roles, locations, LinkedIn URLs, classify & rank by relatability, and verify emails."""
     from urllib.parse import quote_plus
+
+    target_title = str(raw_data.get("_target_title") or "")
+    team_keywords = tuple(raw_data.get("_team_keywords") or ())
+    role_query = normalize_search_role(target_title, team_keywords=team_keywords)
+    is_startup = _infer_is_startup(raw_data, [c for c in (raw_data.get("contacts") or []) if isinstance(c, dict)])
 
     domain = _normalize_domain(str(raw_data.get("company_domain") or ""), apply_url=apply_url)
     enforce_na = _is_north_america_target(location)
@@ -535,15 +923,20 @@ def _post_process_payload(
         "n/a", "remote / specified", "anywhere", "all",
     )
 
-    candidates: list[tuple[int, int, dict[str, Any]]] = []
+    candidates: list[tuple[tuple[int, int, int, int, str], dict[str, Any]]] = []
     seen_keys: set[str] = set()
     for idx, item in enumerate(raw_data.get("contacts") or []):
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or "").strip()
         role_title = str(item.get("role_title") or "").strip()
-        if not _is_valid_person_name(name) or _is_unrelated_role(role_title, raw_data.get("_target_title") or ""):
+        if not _is_valid_person_name(name):
             continue
+
+        persona = classify_persona(role_title, target_title=target_title, is_startup=is_startup)
+        if not persona:
+            continue
+        cat, badge_label = persona
 
         contact_loc = str(item.get("location") or "").strip()
         if has_target_loc and contact_loc.lower() in _UNVERIFIED_LOC_VALUES:
@@ -562,51 +955,87 @@ def _post_process_payload(
         canon_url = canonicalize_linkedin_url(str(item.get("linkedin_url") or ""))
         if canon_url:
             dedupe_key = canon_url.rsplit("/", 1)[-1].lower()
+            has_in_url = 1
         else:
             dedupe_key = re.sub(r"\s+", " ", name.lower())
             loc_kw = location.split(",")[0].strip() if location else ""
             kw = quote_plus(f"{name} {company} {loc_kw}".strip())
             canon_url = f"https://www.linkedin.com/search/results/people/?keywords={kw}"
+            has_in_url = 0
 
         if dedupe_key in seen_keys:
             continue
         seen_keys.add(dedupe_key)
 
-        cat = str(item.get("category") or "recruiter").strip().lower()
-        if cat not in ("recruiter", "hiring_manager", "engineer"):
-            cat = "recruiter"
-
-        cleaned = {
+        cleaned: dict[str, Any] = {
             "name": name,
             "role_title": role_title,
             "category": cat,
+            "persona_label": badge_label,
             "linkedin_url": canon_url,
             "match_hook": hook or None,
         }
+        if item.get("team"):
+            cleaned["team"] = str(item["team"]).strip()[:60]
         if contact_loc:
             cleaned["location"] = contact_loc
+        if item.get("email"):
+            cleaned["email"] = item["email"]
+        if item.get("email_confidence"):
+            cleaned["email_confidence"] = item["email_confidence"]
 
         score = _score_candidate(
-            {**cleaned, "location": contact_loc},
-            target_title=str(raw_data.get("_target_title") or ""),
+            {**cleaned, "location": contact_loc, "team": item.get("team") or ""},
+            target_title=target_title,
             target_location=location,
+            team_terms=role_query.team_terms,
+            is_startup=is_startup,
         )
-        candidates.append((score, -idx, cleaned))
+        sort_key = (
+            score,
+            _PERSONA_PRIORITY.get(cat, 0),
+            has_in_url + (1 if contact_loc else 0),
+            -idx,
+            name.lower(),
+        )
+        candidates.append((sort_key, cleaned))
 
-    candidates.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
-    valid_contacts = [c for _, _, c in candidates[:4]]
+    valid_contacts = _select_contact_slots(candidates, is_startup=is_startup, team_terms=role_query.team_terms)
 
-    outreach_emails = _build_emails(
-        company_domain=domain,
-        raw_public_emails=[str(e) for e in (raw_data.get("public_emails") or [])],
-        contacts=valid_contacts,
-    )
+    if skip_mx:
+        outreach_emails = list(raw_data.get("_cached_emails") or [])[:2]
+    else:
+        outreach_emails = _build_emails(
+            company_domain=domain,
+            raw_public_emails=[str(e) for e in (raw_data.get("public_emails") or [])],
+            contacts=valid_contacts,
+        )
 
     return {
         "company_domain": domain,
         "contacts": valid_contacts,
         "outreach_emails": outreach_emails,
+        "outreach_schema_version": OUTREACH_SCHEMA_VERSION,
     }
+
+
+def reprocess_cached_contacts(entry: dict[str, Any]) -> dict[str, Any]:
+    """Re-classify and re-rank cached schema-v1 contacts locally with zero network calls."""
+    raw = {
+        "_target_title": entry.get("title") or "",
+        "_team_keywords": entry.get("team_keywords") or [],
+        "company_domain": entry.get("company_domain") or "",
+        "public_emails": [],
+        "_cached_emails": entry.get("outreach_emails") or [],
+        "contacts": entry.get("contacts") or [],
+    }
+    return _post_process_payload(
+        raw,
+        company=entry.get("company") or "",
+        location=entry.get("location") or "",
+        apply_url=entry.get("apply_url") or "",
+        skip_mx=True,
+    )
 
 
 _NON_NA_MARKERS = (
@@ -644,42 +1073,19 @@ def _is_north_america_target(location: str) -> bool:
     return not any(m in low for m in _NON_NA_MARKERS)
 
 
-def _extract_role_and_location_hints(title: str, location: str) -> tuple[str, str, str]:
+def _extract_role_and_location_hints(
+    title: str,
+    location: str,
+    team_keywords: list[str] | tuple[str, ...] | None = None,
+) -> tuple[str, str, str]:
     """Derive targeted recruiter level, engineering domain, and location hints."""
-    t_lower = (title or "").lower()
-    is_early_career = any(k in t_lower for k in ("intern", "co-op", "coop", "student", "new grad", "early career"))
+    nq = normalize_search_role(title, team_keywords=team_keywords)
     recruiter_hint = (
         '"University Recruiter" OR "Campus Recruiter" OR "Early Career"'
-        if is_early_career
+        if nq.level == "early_career"
         else '"Technical Recruiter" OR "Talent Acquisition"'
     )
-
-    domain_keywords = [
-        ("ai", "AI"),
-        ("ml", "Machine Learning"),
-        ("machine learning", "Machine Learning"),
-        ("deep learning", "Deep Learning"),
-        ("embedded", "Embedded"),
-        ("firmware", "Firmware"),
-        ("systems", "Systems"),
-        ("database", "Database"),
-        ("backend", "Backend"),
-        ("security", "Security"),
-        ("cloud", "Cloud"),
-        ("data", "Data"),
-        ("networking", "Networking"),
-        ("robotics", "Robotics"),
-        ("quantum", "Quantum"),
-        ("platform", "Platform"),
-        ("infrastructure", "Infrastructure"),
-    ]
-    matched_domains: list[str] = []
-    for needle, label in domain_keywords:
-        if re.search(rf"\b{re.escape(needle)}\b", t_lower) and label not in matched_domains:
-            matched_domains.append(label)
-        if len(matched_domains) >= 3:
-            break
-    domain_hint = " ".join(matched_domains) if matched_domains else "Software"
+    domain_hint = " ".join(nq.domain_terms) if nq.domain_terms else "Software"
 
     clean_loc = (location or "").strip()
     if clean_loc.lower() in ("", "n/a", "remote / specified", "anywhere", "all"):
@@ -692,6 +1098,7 @@ def _extract_role_and_location_hints(title: str, location: str) -> tuple[str, st
             "la": "Los Angeles",
             "dc": "Washington DC",
             "slc": "Salt Lake City",
+            "gta": "Toronto",
         }
         loc_hint = city_aliases.get(first_part.lower(), first_part)
         if len(loc_hint) < 2:
@@ -827,71 +1234,179 @@ def _resolve_theorg_slug(company: str) -> tuple[str | None, dict[str, Any]]:
     return None, {}
 
 
-def _classify_theorg_role(role: str) -> str | None:
-    """Classify a TheOrg role title into recruiter, hiring_manager, or engineer."""
-    r = (role or "").lower()
-    if any(k in r for k in ("recruit", "talent", "university", "campus", "early career", "people")):
-        return "recruiter"
-    if any(k in r for k in ("engineering manager", "development manager", "head of engineering", "vp of engineering", "vp engineering", "engineering director", "director of engineering", "cto", "chief technology", "engineering dev director")):
-        return "hiring_manager"
-    if any(k in r for k in ("software", "applied ai", "machine learning", "data scien", "platform", "infrastructure", "developer experience", "research scientist", "research engineer", "robotics", "systems engineer", "backend", "full stack", "frontend", "founding engineer")):
-        return "engineer"
-    if any(k in r for k in ("manager", "director", "staff", "principal")) and "engineer" in r:
-        return "hiring_manager" if "manager" in r or "director" in r else "engineer"
-    return None
+def _classify_theorg_role(
+    role: str,
+    target_title: str = "",
+    is_startup: bool = False,
+) -> str | None:
+    """Classify a TheOrg role title via shared deterministic word-boundary persona rules."""
+    res = classify_persona(role, target_title=target_title, is_startup=is_startup)
+    return res[0] if res else None
 
 
-def _fetch_theorg_contacts(
+def _parse_theorg_hit_title(title: str) -> tuple[str, str]:
+    """Extract `(name, role)` from a search snippet like `'Jake Harwood - Senior Staff Software Architect at Nvidia | The Org'`."""
+    clean = re.sub(r"\s*\|\s*The\s+Org.*$", "", (title or "").strip(), flags=re.IGNORECASE)
+    if " - " not in clean:
+        return "", ""
+    name_part, rest = clean.split(" - ", 1)
+    role_part = re.split(r"\s+(?:at|@)\s+", rest, maxsplit=1, flags=re.IGNORECASE)[0]
+    return name_part.strip(), role_part.strip()
+
+
+def _theorg_city_search_candidates(
+    slug: str,
+    target_location: str,
+    domain_hint: str,
+) -> list[dict[str, Any]]:
+    """Find city-specific TheOrg profile slugs via DDG when `/org/{slug}` only embeds HQ executives."""
+    canon_city, _ = _expand_target_metro(target_location)
+    loc_word = target_location.split(",")[0].strip() if target_location else ""
+    if not loc_word or loc_word.lower() in ("n/a", "remote / specified", "anywhere", "all"):
+        return []
+    search_city = canon_city.title() if canon_city and len(canon_city) > len(loc_word) else loc_word
+
+    candidates: list[dict[str, Any]] = []
+    seen_slugs: set[str] = set()
+    try:
+        from actions.web_search import _ddg_search
+    except Exception:
+        return []
+
+    queries = [f"site:theorg.com/org/{slug} {search_city}"]
+    if domain_hint and domain_hint != "Software":
+        first_domain = domain_hint.split()[0]
+        queries.append(f'site:theorg.com/org/{slug} {search_city} ({first_domain} OR Engineer OR Recruiter OR Manager)')
+    else:
+        queries.append(f"site:theorg.com/org/{slug} {search_city} (Engineer OR Recruiter OR Manager)")
+
+    pat = re.compile(
+        rf"^https?://(?:www\.)?theorg\.com/org/{re.escape(slug)}/(?:org-chart|person)/([a-z0-9-]+)(?:/|\?|$)",
+        re.IGNORECASE,
+    )
+    for q_idx, query in enumerate(queries):
+        if q_idx == 1 and len(candidates) >= 4:
+            break
+        try:
+            hits = _ddg_search(query, max_results=6)
+        except Exception:
+            continue
+        for hit in hits:
+            url = str(hit.get("url") or "")
+            m = pat.match(url)
+            if not m:
+                continue
+            person_slug = m.group(1).lower()
+            if person_slug in seen_slugs:
+                continue
+            seen_slugs.add(person_slug)
+            parsed_name, parsed_role = _parse_theorg_hit_title(str(hit.get("title") or ""))
+            snippet_blob = f"{hit.get('title') or ''} {hit.get('snippet') or ''} {hit.get('body') or ''}".lower()
+            candidates.append({
+                "fullName": parsed_name,
+                "role": parsed_role,
+                "slug": person_slug,
+                "theorg_path": url.split("theorg.com", 1)[-1].split("?", 1)[0],
+                "_from_city_search": True,
+                "_snippet_blob": snippet_blob,
+            })
+    return candidates
+
+
+def _fetch_theorg_bundle(
     company: str,
     target_title: str = "",
     target_location: str = "",
-) -> list[dict[str, Any]]:
-    """Fetch role-relevant, location-verified contacts directly from TheOrg org chart."""
+    team_keywords: list[str] | tuple[str, ...] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Fetch role-relevant, location-verified contacts from TheOrg plus org position count."""
     slug, page_props = _resolve_theorg_slug(company)
     if not slug or not page_props:
-        return []
+        return [], 0
 
     apollo = page_props.get("__APOLLO_STATE__") or {}
-    pre_filtered: list[tuple[int, dict[str, Any], str]] = []
-    for key, pos in apollo.items():
-        if not (key.startswith("LightPosition:") or key.startswith("FlatPosition:")):
+    all_positions = [
+        pos
+        for key, pos in apollo.items()
+        if (key.startswith("LightPosition:") or key.startswith("FlatPosition:")) and isinstance(pos, dict)
+    ]
+    org_size = len(all_positions)
+    is_startup = 0 < org_size < 50
+    nq = normalize_search_role(target_title, team_keywords=team_keywords)
+    domain_hint = " ".join(nq.domain_terms) if nq.domain_terms else "Software"
+
+    city_hits = _theorg_city_search_candidates(slug, target_location, domain_hint)
+    pre_filtered: list[tuple[tuple[int, int, int], dict[str, Any], str | None]] = []
+    seen_person_slugs: set[str] = set()
+
+    for pos in city_hits:
+        person_slug = str(pos.get("slug") or "").strip().lower()
+        if not person_slug or person_slug in seen_person_slugs:
             continue
-        if not isinstance(pos, dict):
-            continue
+        role = str(pos.get("role") or "").strip()
+        if role:
+            category = _classify_theorg_role(role, target_title=target_title, is_startup=is_startup)
+            if not category:
+                continue
+        else:
+            category = None
+        seen_person_slugs.add(person_slug)
+        pre_filtered.append(((1, 100, _PERSONA_PRIORITY.get(category or "engineer", 2)), pos, category))
+
+    for pos in all_positions:
         name = str(pos.get("fullName") or "").strip()
         role = str(pos.get("role") or "").strip()
         person_slug = str(pos.get("slug") or "").strip()
-        if not person_slug or not _is_valid_person_name(name) or _is_unrelated_role(role, target_title):
+        if not person_slug or person_slug.lower() in seen_person_slugs or not _is_valid_person_name(name):
             continue
-        category = _classify_theorg_role(role)
+        category = _classify_theorg_role(role, target_title=target_title, is_startup=is_startup)
         if not category:
             continue
+        seen_person_slugs.add(person_slug.lower())
         pre_score = _score_candidate(
             {"name": name, "role_title": role, "category": category, "location": ""},
             target_title=target_title,
             target_location=target_location,
+            team_terms=nq.team_terms,
+            is_startup=is_startup,
         )
-        pre_filtered.append((pre_score, pos, category))
+        # Prioritize city hits first, then relatable engineers/managers/recruiters
+        pre_filtered.append(((0, pre_score, _PERSONA_PRIORITY.get(category, 0)), pos, category))
 
     if not pre_filtered:
-        return []
+        return [], org_size
 
     pre_filtered.sort(key=lambda pair: pair[0], reverse=True)
-    top_candidates = pre_filtered[:8]
+    max_hydrate = 16 if (city_hits or _is_canada_target(target_location)) else 12
+    top_candidates = pre_filtered[:max_hydrate]
     enforce_na = _is_north_america_target(target_location)
+    canada_target = _is_canada_target(target_location)
 
-    def _hydrate(entry: tuple[int, dict[str, Any], str]) -> dict[str, Any] | None:
-        _, pos, category = entry
+    def _hydrate(entry: tuple[tuple[int, int, int], dict[str, Any], str | None]) -> tuple[str, dict[str, Any]] | None:
+        _, pos, preset_cat = entry
         person_slug = pos["slug"]
+        url_path = pos.get("theorg_path") or f"/org/{slug}/org-chart/{person_slug}"
+        pdata: dict[str, Any] = {}
         try:
-            pdata = _fetch_theorg_next_data(
-                f"https://theorg.com/org/{slug}/org-chart/{person_slug}",
-                timeout=3.5,
-            )
+            pdata = _fetch_theorg_next_data(f"https://theorg.com{url_path}", timeout=3.5)
         except Exception:
-            return None
+            # Retry alternate `/person/` vs `/org-chart/` route once if needed
+            alt_path = url_path.replace("/person/", "/org-chart/") if "/person/" in url_path else f"/org/{slug}/person/{person_slug}"
+            try:
+                pdata = _fetch_theorg_next_data(f"https://theorg.com{alt_path}", timeout=3.5)
+            except Exception:
+                return None
 
         init_pos = pdata.get("initialPosition") or {}
+        name = str(init_pos.get("fullName") or pos.get("fullName") or "").strip()
+        role = str(init_pos.get("currentRole") or pos.get("role") or "").strip()
+        if not _is_valid_person_name(name) or not role:
+            return None
+
+        category = _classify_theorg_role(role, target_title=target_title, is_startup=is_startup) or preset_cat
+        if not category:
+            return None
+
         loc_obj = init_pos.get("locationV2") or {}
         country_iso = str(loc_obj.get("countryIso") or "").upper()
         loc_str = str(loc_obj.get("locationString") or "").strip()
@@ -902,8 +1417,15 @@ def _fetch_theorg_contacts(
             loc_str = ", ".join(p for p in (city, state, country) if p)
 
         if not loc_str:
-            return None
-        if enforce_na and country_iso not in ("US", "CA"):
+            _, metro_terms = _expand_target_metro(target_location)
+            snippet_blob = str(pos.get("_snippet_blob") or "")
+            if pos.get("_from_city_search") and target_location.strip() and (
+                not metro_terms or any(re.search(rf"\b{re.escape(m)}\b", snippet_blob) for m in metro_terms)
+            ):
+                loc_str = target_location.strip()
+            else:
+                return None
+        if enforce_na and country_iso and country_iso not in ("US", "CA"):
             return None
         if not enforce_na and target_location.strip():
             loc_tokens = [t.strip().lower() for t in target_location.split(",") if t.strip()]
@@ -912,21 +1434,42 @@ def _fetch_theorg_contacts(
 
         teams = [t.get("name") for t in (init_pos.get("teams") or []) if isinstance(t, dict) and t.get("name")]
         team_note = f"{teams[0]} — " if teams else ""
-        return {
-            "name": str(pos.get("fullName") or "").strip(),
-            "role_title": str(pos.get("role") or "").strip(),
+        return country_iso, {
+            "name": name,
+            "role_title": role,
             "category": category,
+            "team": teams[0] if teams else "",
             "location": loc_str,
             "linkedin_url": "",
-            "match_hook": f"{team_note}{pos.get('role')} ({loc_str})",
+            "match_hook": f"{team_note}{role} ({loc_str})",
         }
 
-    verified: list[dict[str, Any]] = []
+    verified_all: list[tuple[str, dict[str, Any]]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         for res in pool.map(_hydrate, top_candidates):
             if res:
-                verified.append(res)
-    return verified
+                verified_all.append(res)
+
+    if canada_target:
+        ca_only = [
+            item
+            for iso, item in verified_all
+            if iso == "CA" or _is_canada_target(item.get("location") or "")
+        ]
+        if ca_only:
+            return ca_only, org_size
+
+    return [item for _, item in verified_all], org_size
+
+
+def _fetch_theorg_contacts(
+    company: str,
+    target_title: str = "",
+    target_location: str = "",
+) -> list[dict[str, Any]]:
+    """Fetch role-relevant, location-verified contacts directly from TheOrg org chart."""
+    contacts, _ = _fetch_theorg_bundle(company, target_title=target_title, target_location=target_location)
+    return contacts
 
 
 def discover_contacts_for_job(
@@ -934,11 +1477,11 @@ def discover_contacts_for_job(
     title: str,
     location: str = "",
     apply_url: str = "",
+    team_keywords: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """
-    Discover 3-4 LinkedIn contacts and 1-2 corporate emails for an applied job
-    via `agy` CLI in an isolated empty sandbox directory, reusing one shared
-    conversation ID so lookups do not clutter `/resume`.
+    Discover up to 4 LinkedIn contacts (relatable engineers first, plus hiring manager and HR backup)
+    and 1-2 corporate emails via `agy` CLI in an isolated empty sandbox directory.
     """
     clean_company = (company or "").strip()
     clean_title = (title or "").strip()
@@ -962,7 +1505,14 @@ def discover_contacts_for_job(
 
     try:
         _ensure_sandbox_and_schema()
-        recruiter_hint, domain_hint, loc_hint = _extract_role_and_location_hints(clean_title, location)
+        nq = normalize_search_role(clean_title, team_keywords=team_keywords)
+        recruiter_hint, domain_hint, loc_hint = _extract_role_and_location_hints(
+            clean_title,
+            location,
+            team_keywords=team_keywords,
+        )
+        domain_first = nq.domain_terms[0] if nq.domain_terms else "Software"
+        team_phrase = f'"{nq.team_terms[0]}"' if nq.team_terms else domain_first
         loc_clause = f' in or near "{loc_hint}"'
         region_rule = (
             "STRICTLY EXCLUDE anyone based outside North America (e.g., India, Bangalore, Hyderabad, EMEA, UK, APAC, LATAM)"
@@ -971,19 +1521,20 @@ def discover_contacts_for_job(
         )
 
         prompt = (
-            f'Find up to 4 real, named people at "{clean_company}"{loc_clause} relevant to '
-            f'"{clean_title or "Software Engineer"}" (prefer {recruiter_hint}, {domain_hint} Engineering Managers, '
-            f"or Staff/Senior {domain_hint} Engineers; {region_rule}). "
-            "Run at most 3 search_web calls: "
-            f'(1) query="{clean_company} ({recruiter_hint} OR Talent OR People OR Engineering OR {domain_hint}) -open-roles -jobs" with domain="theorg.com"; '
-            f'(2) query="{clean_company} ({recruiter_hint} OR Engineering Manager OR Staff Engineer OR {domain_hint} Engineer) {loc_hint} team -jobs -hiring -salary -ashbyhq -greenhouse -lever"; '
+            f'Find up to 6 real, named people at "{clean_company}"{loc_clause} relevant to '
+            f'"{nq.core_role}" (team/focus: {team_phrase}; {region_rule}). '
+            "Prefer: (1) Staff/Senior/Software/ML/Research Engineers on this team, "
+            "(2) Engineering Manager / Research Manager / SDM, and (3) University/Technical Recruiter. "
+            "Run at most 3 search_web calls (keep queries simple without `-exclusions` or parentheses): "
+            f'(1) query="{clean_company} {loc_hint} Engineer OR Manager" with domain="theorg.com"; '
+            f'(2) query="{clean_company} {loc_hint} {domain_first} Recruiter OR Manager"; '
             f'(3) query="{clean_company} careers recruiting email". '
+            "Populate each contact's `team`, `source_url`, `location`, `linkedin_url`, and `match_hook`. "
             "STRICT RULES: "
             "(a) Do NOT use shell or file tools. "
-            "(b) ONLY include real people with a full first and last name verbatim in search results—NEVER use placeholders like 'Talent Team' or 'Engineering Manager', and NEVER use initial-only last names like 'David A.'. "
-            "(c) STRICTLY EXCLUDE Sales, Account Executives, GTM, CRO, CFO, Finance, Customer Success, Technical Support, Marketing, Legal, Board Directors, and current Interns. "
-            "(d) Populate each contact's `location` with their verified city/state/country (or 'Unknown' if unverified); exclude unverified or out-of-region people. "
-            "(e) Do NOT pad—if fewer than 3 verified, role-relevant people are found, return only the verified ones."
+            "(b) ONLY include real people with a full first and last name verbatim in search results—NEVER use placeholders like 'Talent Team' or initial-only last names like 'David A.'. "
+            "(c) STRICTLY EXCLUDE Sales, Field Applications, Account Executives, GTM, CRO, CFO, Finance, Customer Success, Support, Marketing, Legal, Board Directors, and current Interns. "
+            "(d) Populate each contact's `location` with their verified city/state/country (or 'Unknown' if unverified); exclude out-of-region people."
         )
 
         saved_conv_id = CONV_ID_FILE.read_text(encoding="utf-8").strip() if CONV_ID_FILE.exists() else None
@@ -1014,10 +1565,18 @@ def discover_contacts_for_job(
                 pass
 
         raw_payload = unwrap_agy_json(stdout)
-        theorg_contacts = _fetch_theorg_contacts(clean_company, clean_title, location)
-        merged_contacts = list(theorg_contacts) + list(raw_payload.get("contacts") or [])
+        theorg_contacts, org_size = _fetch_theorg_bundle(
+            clean_company,
+            clean_title,
+            location,
+            team_keywords=team_keywords,
+        )
+        merged_contacts = list(raw_payload.get("contacts") or []) + list(theorg_contacts)
         raw_payload["contacts"] = merged_contacts
         raw_payload["_target_title"] = clean_title
+        raw_payload["_team_keywords"] = list(nq.team_terms)
+        if org_size:
+            raw_payload["_theorg_size"] = org_size
         return _post_process_payload(
             raw_payload,
             company=clean_company,

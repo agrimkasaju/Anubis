@@ -97,6 +97,7 @@ export const JobHistoryCard: React.FC<JobHistoryCardProps> = ({ onHistoryChange 
                 ...item,
                 company_domain: res.company_domain,
                 outreach_cached_at: res.outreach_cached_at,
+                outreach_schema_version: res.outreach_schema_version ?? 2,
                 outreach_emails: res.outreach_emails,
                 contacts: res.contacts,
               }
@@ -120,9 +121,10 @@ export const JobHistoryCard: React.FC<JobHistoryCardProps> = ({ onHistoryChange 
       return;
     }
     setExpandedJobKey(job.job_key);
-    const hasCached =
-      Boolean(contactsCache[job.job_key]) || job.outreach_cached_at != null;
-    if (!hasCached && contactsLoadingKey !== job.job_key) {
+    const hasFreshCache =
+      (contactsCache[job.job_key]?.outreach_schema_version ?? 1) >= 2 ||
+      (job.outreach_cached_at != null && (job.outreach_schema_version ?? 1) >= 2);
+    if (!hasFreshCache && contactsLoadingKey !== job.job_key) {
       loadContactsForJob(job, false);
     }
   };
@@ -698,17 +700,26 @@ export const JobHistoryCard: React.FC<JobHistoryCardProps> = ({ onHistoryChange 
                                 ? 'bg-indigo-950/60 text-indigo-300 border-indigo-700/40'
                                 : c.category === 'hiring_manager'
                                 ? 'bg-purple-950/60 text-purple-300 border-purple-700/40'
+                                : c.category === 'leadership'
+                                ? 'bg-amber-950/60 text-amber-300 border-amber-700/40'
                                 : 'bg-cyan-950/60 text-cyan-300 border-cyan-700/40';
                             const catLabel =
-                              c.category === 'recruiter'
-                                ? 'Recruiter'
+                              c.persona_label ||
+                              (c.category === 'recruiter'
+                                ? 'Recruiter (HR)'
                                 : c.category === 'hiring_manager'
-                                ? 'Hiring Mgr'
-                                : 'Engineer';
+                                ? 'Hiring Manager'
+                                : c.category === 'leadership'
+                                ? 'Leadership'
+                                : 'Team Engineer');
                             return (
                               <div
                                 key={c.linkedin_url}
-                                className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800/80 flex items-start justify-between gap-2"
+                                className={`p-2.5 rounded-lg bg-slate-900/70 flex items-start justify-between gap-2 ${
+                                  c.best_target
+                                    ? 'border border-emerald-500/50 ring-1 ring-emerald-500/20'
+                                    : 'border border-slate-800/80'
+                                }`}
                               >
                                 <div className="min-w-0 space-y-0.5">
                                   <div className="flex items-center space-x-1.5 flex-wrap">
@@ -716,10 +727,19 @@ export const JobHistoryCard: React.FC<JobHistoryCardProps> = ({ onHistoryChange 
                                     <span className={`text-[9px] font-mono px-1.5 py-0.2 rounded border ${catStyle}`}>
                                       {catLabel}
                                     </span>
+                                    {c.best_target && (
+                                      <span className="text-[9px] font-mono px-1.5 py-0.2 rounded border bg-emerald-950/70 text-emerald-300 border-emerald-700/50">
+                                        Best first contact
+                                      </span>
+                                    )}
                                   </div>
                                   <p className="text-[11px] font-mono text-slate-300 truncate">{c.role_title}</p>
-                                  {c.match_hook && (
-                                    <p className="text-[10px] text-slate-500 truncate">{c.match_hook}</p>
+                                  {c.why ? (
+                                    <p className="text-[10px] text-emerald-300/90 truncate">{c.why}</p>
+                                  ) : (
+                                    c.match_hook && (
+                                      <p className="text-[10px] text-slate-500 truncate">{c.match_hook}</p>
+                                    )
                                   )}
                                 </div>
                                 <a
