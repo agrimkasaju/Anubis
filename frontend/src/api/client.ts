@@ -1,5 +1,14 @@
 import { getAuthHeaders, getStoredToken } from '../utils/auth';
-import { JobPendingResponse, PipelineStatus, StockData, SearchResult, JobHistoryResponse, JobContactsResponse } from '../types/orion';
+import {
+  JobPendingResponse,
+  PipelineStatus,
+  StockData,
+  SearchResult,
+  JobHistoryResponse,
+  JobContactsResponse,
+  SimplifyUploadResult,
+  SimplifyStatus,
+} from '../types/orion';
 
 export async function fetchPendingJob(): Promise<JobPendingResponse> {
   const token = getStoredToken();
@@ -12,7 +21,12 @@ export async function fetchPendingJob(): Promise<JobPendingResponse> {
   return res.json();
 }
 
-export async function resolveJob(approved: boolean): Promise<{ status: string; approved: boolean; message: string }> {
+export async function resolveJob(approved: boolean): Promise<{
+  status: string;
+  approved: boolean;
+  message: string;
+  simplify_upload?: SimplifyUploadResult;
+}> {
   const token = getStoredToken();
   const url = token ? `/api/job/resolve?token=${encodeURIComponent(token)}` : '/api/job/resolve';
   const res = await fetch(url, {
@@ -306,4 +320,52 @@ export async function fetchJobContacts(jobKey: string, forceRefresh = false): Pr
     throw new Error(payload.error || `Failed to fetch contacts (${res.status})`);
   }
   return payload as JobContactsResponse;
+}
+
+export async function fetchSimplifyStatus(): Promise<SimplifyStatus> {
+  const token = getStoredToken();
+  const url = token ? `/api/simplify/status?token=${encodeURIComponent(token)}` : '/api/simplify/status';
+  const res = await fetch(url, { headers: getAuthHeaders() });
+  if (!res.ok) throw new Error(`Failed to fetch Simplify status: ${res.statusText}`);
+  return res.json();
+}
+
+export async function triggerSimplifyLogin(): Promise<{
+  ok: boolean;
+  status?: string;
+  login_in_progress?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  const token = getStoredToken();
+  const url = token ? `/api/simplify/login?token=${encodeURIComponent(token)}` : '/api/simplify/login';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({}),
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(payload.error || `Failed to start Simplify login (${res.status})`);
+  return payload;
+}
+
+export async function retrySimplifyUpload(reqBody: {
+  job_key?: string;
+  resume_pdf?: string;
+}): Promise<{
+  ok: boolean;
+  simplify_upload?: SimplifyUploadResult;
+  message?: string;
+  error?: string;
+}> {
+  const token = getStoredToken();
+  const url = token ? `/api/simplify/upload?token=${encodeURIComponent(token)}` : '/api/simplify/upload';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify(reqBody),
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(payload.error || `Failed to upload to Simplify (${res.status})`);
+  return payload;
 }

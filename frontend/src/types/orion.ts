@@ -117,6 +117,25 @@ export interface OutreachContact {
   email_confidence?: EmailConfidence | null;
 }
 
+export interface SimplifyUploadResult {
+  status: string;
+  ok: boolean;
+  source_pdf?: string;
+  uploaded_filename?: string;
+  sha256?: string;
+  duration_ms?: number;
+  message?: string;
+  needs_login?: boolean;
+  timestamp?: number;
+}
+
+export interface SimplifyStatus {
+  configured: boolean;
+  auto_upload: boolean;
+  upload_filename: string;
+  login_in_progress: boolean;
+}
+
 export interface JobHistoryItem {
   job_key: string;
   company: string;
@@ -130,6 +149,7 @@ export interface JobHistoryItem {
   resume_pdf?: string;
   cover_letter_pdf?: string;
   combined_pdf?: string;
+  simplify_upload?: SimplifyUploadResult | null;
   company_domain?: string | null;
   outreach_cached_at?: number | null;
   outreach_schema_version?: number;
