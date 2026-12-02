@@ -88,3 +88,62 @@ async def test_watchdog_triggers_proactive_refresh():
             raise ConnectionResetError(f"Idle connection refresh after {idle:.0f}s")
 
     assert live._intentional_refresh
+
+
+@pytest.mark.asyncio
+async def test_send_text_reliable_retries_after_reconnect():
+    ui = FakeUI()
+    live = JarvisLive(ui)
+    live._loop = asyncio.get_running_loop()
+    live._session_ready = asyncio.Event()
+    live._session_ready.set()
+
+    bad_session = MagicMock()
+    bad_session._ws = MagicMock()
+    bad_session._ws.transport = MagicMock()
+    bad_session._ws.transport.is_closing.return_value = False
+    bad_session.close = AsyncMock()
+    bad_session.send = AsyncMock(side_effect=RuntimeError("socket closed"))
+
+    good_session = MagicMock()
+    good_session.send = AsyncMock()
+    live.session = bad_session
+
+    orig_force = live.force_reconnect
+
+    def swap_session():
+        orig_force()
+        live.session = good_session
+
+    live.force_reconnect = swap_session
+
+    await live._send_text_reliable("Hello Orion")
+    bad_session.send.assert_awaited_once()
+    good_session.send.assert_awaited_once_with(input="Hello Orion", end_of_turn=True)
+
+
+def test_install_qt_signal_wakeup_fires_immediately():
+    import os
+    import signal
+    import threading
+    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtCore import QTimer
+    from main import _install_qt_signal_wakeup
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    hits = []
+    prev_handler = signal.getsignal(signal.SIGUSR1)
+    prev_fd = signal.set_wakeup_fd(-1)
+    try:
+        signal.signal(signal.SIGUSR1, lambda *_: (hits.append(True), app.quit()))
+        _install_qt_signal_wakeup(app)
+        t = threading.Timer(0.05, lambda: os.kill(os.getpid(), signal.SIGUSR1))
+        t.start()
+        QTimer.singleShot(1500, app.quit)
+        app.exec()
+        t.join(timeout=1.0)
+        assert hits == [True]
+    finally:
+        signal.set_wakeup_fd(prev_fd)
+        signal.signal(signal.SIGUSR1, prev_handler)
