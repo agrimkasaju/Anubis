@@ -40,6 +40,7 @@ import {
   fetchRawAppliedJobs,
   importRawAppliedJobs,
   fetchJobContacts,
+  retrySimplifyUpload,
 } from '../api/client';
 
 interface JobHistoryCardProps {
@@ -79,6 +80,26 @@ export const JobHistoryCard: React.FC<JobHistoryCardProps> = ({ onHistoryChange 
   const [contactsLoadingKey, setContactsLoadingKey] = useState<string | null>(null);
   const [contactsError, setContactsError] = useState<Record<string, string>>({});
   const [copiedEmail, setCopiedEmail] = useState<string | null>(null);
+  const [retryingSimplifyKey, setRetryingSimplifyKey] = useState<string | null>(null);
+
+  const handleRetrySimplify = async (job: JobHistoryItem) => {
+    if (!job.resume_pdf) return;
+    setRetryingSimplifyKey(job.job_key);
+    try {
+      const res = await retrySimplifyUpload({
+        job_key: job.job_key,
+        resume_pdf: job.resume_pdf,
+      });
+      setFeedback(res.message || (res.ok ? `Uploaded ${job.company} resume to Simplify.` : 'Simplify upload failed.'));
+      await loadHistory();
+      setTimeout(() => setFeedback(null), 4000);
+    } catch (err: unknown) {
+      setFeedback(err instanceof Error ? err.message : 'Simplify upload failed');
+      setTimeout(() => setFeedback(null), 4000);
+    } finally {
+      setRetryingSimplifyKey(null);
+    }
+  };
 
   const loadContactsForJob = async (job: JobHistoryItem, forceRefresh = false) => {
     setContactsLoadingKey(job.job_key);
@@ -564,6 +585,40 @@ export const JobHistoryCard: React.FC<JobHistoryCardProps> = ({ onHistoryChange 
                             >
                               <Files className="w-2.5 h-2.5 text-cyan-300" />
                               <span>Combined</span>
+                            </button>
+                          )}
+                          {job.resume_pdf && job.simplify_upload?.ok && (
+                            <span
+                              className="px-2 py-0.5 rounded-md bg-emerald-950/50 border border-emerald-500/30 text-[10px] font-mono text-emerald-300 flex items-center space-x-1"
+                              title={`Synced ${job.simplify_upload.uploaded_filename || 'resume'} to Simplify`}
+                            >
+                              <Check className="w-2.5 h-2.5 text-emerald-400" />
+                              <span>Simplify</span>
+                            </span>
+                          )}
+                          {job.resume_pdf && (!job.simplify_upload || !job.simplify_upload.ok) && (
+                            <button
+                              type="button"
+                              onClick={() => handleRetrySimplify(job)}
+                              disabled={retryingSimplifyKey === job.job_key}
+                              className="px-2 py-0.5 rounded-md bg-slate-900/90 hover:bg-amber-950/60 border border-amber-500/30 hover:border-amber-400/50 text-[10px] font-mono text-amber-300 flex items-center space-x-1 transition disabled:opacity-50"
+                              title={
+                                job.simplify_upload?.message ||
+                                'Upload this tailored resume to Simplify'
+                              }
+                            >
+                              {retryingSimplifyKey === job.job_key ? (
+                                <Loader2 className="w-2.5 h-2.5 animate-spin text-amber-300" />
+                              ) : (
+                                <Upload className="w-2.5 h-2.5 text-amber-400" />
+                              )}
+                              <span>
+                                {retryingSimplifyKey === job.job_key
+                                  ? 'Uploading...'
+                                  : job.simplify_upload
+                                  ? 'Retry Simplify'
+                                  : 'Sync Simplify'}
+                              </span>
                             </button>
                           )}
                         </div>

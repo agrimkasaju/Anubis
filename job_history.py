@@ -122,76 +122,98 @@ def record_job_history(job_data: dict, status: str = "applied") -> dict:
 
     now_ts = int(time.time())
     iso_str = datetime.now(timezone.utc).isoformat()
+    simplify_upload = job_data.get("simplify_upload")
 
-    history = _load_json(HISTORY_FILE, [])
+    with _history_lock():
+        history = _load_json(HISTORY_FILE, [])
 
-    # Check if entry already exists
-    entry = None
-    for item in history:
-        if item.get("job_key") == job_key:
-            entry = item
-            break
+        # Check if entry already exists
+        entry = None
+        for item in history:
+            if item.get("job_key") == job_key:
+                entry = item
+                break
 
-    if entry:
-        entry["status"] = status
-        entry["timestamp"] = now_ts
-        entry["iso_date"] = iso_str
-        if company:
-            entry["company"] = company
-        if title:
-            entry["title"] = title
-        if location:
-            entry["location"] = location
-        if apply_url and apply_url != "N/A":
-            entry["apply_url"] = apply_url
-        if team_keywords:
-            entry["team_keywords"] = team_keywords
-        if description_excerpt:
-            entry["description_excerpt"] = description_excerpt
-        if job_data.get("resume_pdf"):
-            entry["resume_pdf"] = job_data["resume_pdf"]
-        if job_data.get("cover_letter_pdf"):
-            entry["cover_letter_pdf"] = job_data["cover_letter_pdf"]
-        if job_data.get("combined_pdf"):
-            entry["combined_pdf"] = job_data["combined_pdf"]
-        if job_data.get("stage"):
-            entry["stage"] = job_data["stage"]
-    else:
-        entry = {
-            "job_key": job_key,
-            "company": company or parse_key(job_key)[0],
-            "title": title or parse_key(job_key)[1],
-            "location": location,
-            "apply_url": apply_url if apply_url != "N/A" else "",
-            "status": status,
-            "timestamp": now_ts,
-            "iso_date": iso_str,
-            "stage": job_data.get("stage", ""),
-            "resume_pdf": job_data.get("resume_pdf") or job_data.get("cv_pdf"),
-            "cover_letter_pdf": job_data.get("cover_letter_pdf") or job_data.get("cl_pdf"),
-            "combined_pdf": job_data.get("combined_pdf"),
-        }
-        if team_keywords:
-            entry["team_keywords"] = team_keywords
-        if description_excerpt:
-            entry["description_excerpt"] = description_excerpt
-        history.insert(0, entry)
+        if entry:
+            entry["status"] = status
+            entry["timestamp"] = now_ts
+            entry["iso_date"] = iso_str
+            if company:
+                entry["company"] = company
+            if title:
+                entry["title"] = title
+            if location:
+                entry["location"] = location
+            if apply_url and apply_url != "N/A":
+                entry["apply_url"] = apply_url
+            if team_keywords:
+                entry["team_keywords"] = team_keywords
+            if description_excerpt:
+                entry["description_excerpt"] = description_excerpt
+            if job_data.get("resume_pdf"):
+                entry["resume_pdf"] = job_data["resume_pdf"]
+            if job_data.get("cover_letter_pdf"):
+                entry["cover_letter_pdf"] = job_data["cover_letter_pdf"]
+            if job_data.get("combined_pdf"):
+                entry["combined_pdf"] = job_data["combined_pdf"]
+            if job_data.get("stage"):
+                entry["stage"] = job_data["stage"]
+            if isinstance(simplify_upload, dict) and simplify_upload:
+                entry["simplify_upload"] = simplify_upload
+        else:
+            entry = {
+                "job_key": job_key,
+                "company": company or parse_key(job_key)[0],
+                "title": title or parse_key(job_key)[1],
+                "location": location,
+                "apply_url": apply_url if apply_url != "N/A" else "",
+                "status": status,
+                "timestamp": now_ts,
+                "iso_date": iso_str,
+                "stage": job_data.get("stage", ""),
+                "resume_pdf": job_data.get("resume_pdf") or job_data.get("cv_pdf"),
+                "cover_letter_pdf": job_data.get("cover_letter_pdf") or job_data.get("cl_pdf"),
+                "combined_pdf": job_data.get("combined_pdf"),
+            }
+            if team_keywords:
+                entry["team_keywords"] = team_keywords
+            if description_excerpt:
+                entry["description_excerpt"] = description_excerpt
+            if isinstance(simplify_upload, dict) and simplify_upload:
+                entry["simplify_upload"] = simplify_upload
+            history.insert(0, entry)
 
-    _save_json(HISTORY_FILE, history)
+        _save_json(HISTORY_FILE, history)
 
-    # Sync into applied_jobs.json so scraper won't re-prompt
-    applied_list = _load_json(APPLIED_FILE, [])
-    normalized_keys = set()
-    for k in applied_list:
-        k_str = k if isinstance(k, str) else k.get("job_key")
-        if k_str:
-            normalized_keys.add(k_str)
+        # Sync into applied_jobs.json so scraper won't re-prompt
+        applied_list = _load_json(APPLIED_FILE, [])
+        normalized_keys = set()
+        for k in applied_list:
+            k_str = k if isinstance(k, str) else k.get("job_key")
+            if k_str:
+                normalized_keys.add(k_str)
 
-    if job_key not in normalized_keys:
-        applied_list.append(job_key)
-        _save_json(APPLIED_FILE, applied_list)
+        if job_key not in normalized_keys:
+            applied_list.append(job_key)
+            _save_json(APPLIED_FILE, applied_list)
 
-    return entry
+        return entry
+
+
+def update_simplify_upload_status(job_key: str, upload_result: dict) -> dict | None:
+    """Persist Simplify upload outcome metadata onto an existing job history entry."""
+    clean_key = (job_key or "").strip().lower()
+    if not clean_key or not isinstance(upload_result, dict):
+        return None
+
+    with _history_lock():
+        history = _load_json(HISTORY_FILE, [])
+        for item in history:
+            if (item.get("job_key") or "").strip().lower() == clean_key:
+                item["simplify_upload"] = upload_result
+                _save_json(HISTORY_FILE, history)
+                return item
+    return None
 
 
 def remove_from_job_history(job_key: str) -> bool:
@@ -204,23 +226,24 @@ def remove_from_job_history(job_key: str) -> bool:
 
     clean_target = job_key.strip().lower()
 
-    # 1. Remove from job_history.json
-    history = _load_json(HISTORY_FILE, [])
-    orig_len = len(history)
-    history = [item for item in history if item.get("job_key", "").strip().lower() != clean_target]
-    if len(history) != orig_len:
-        _save_json(HISTORY_FILE, history)
+    with _history_lock():
+        # 1. Remove from job_history.json
+        history = _load_json(HISTORY_FILE, [])
+        orig_len = len(history)
+        history = [item for item in history if item.get("job_key", "").strip().lower() != clean_target]
+        if len(history) != orig_len:
+            _save_json(HISTORY_FILE, history)
 
-    # 2. Remove from applied_jobs.json
-    applied_list = _load_json(APPLIED_FILE, [])
-    new_applied = []
-    for k in applied_list:
-        k_str = (k if isinstance(k, str) else k.get("job_key", "")).strip().lower()
-        if k_str and k_str != clean_target:
-            new_applied.append(k)
+        # 2. Remove from applied_jobs.json
+        applied_list = _load_json(APPLIED_FILE, [])
+        new_applied = []
+        for k in applied_list:
+            k_str = (k if isinstance(k, str) else k.get("job_key", "")).strip().lower()
+            if k_str and k_str != clean_target:
+                new_applied.append(k)
 
-    if len(new_applied) != len(applied_list):
-        _save_json(APPLIED_FILE, new_applied)
+        if len(new_applied) != len(applied_list):
+            _save_json(APPLIED_FILE, new_applied)
 
     return True
 

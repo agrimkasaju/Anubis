@@ -1128,20 +1128,17 @@ class JarvisLive:
                             bridge.resolve_approval(True)
                             result = f"Understood, sir. Starting to scrape and tailor your application for {comp}. I will notify you once the documents are compiled."
                         else:
-                            apply_url = job.get("apply_url", "").strip()
+                            from job_approval import finalize_tailored_approval
 
-                            if not apply_url or apply_url == "N/A":
-                                query = f"{job.get('company', '')} {job.get('title', '')} careers application"
-                                apply_url = f"https://duckduckgo.com/?q={query.replace(' ', '+')}"
-
-                            webbrowser.open(apply_url)
-
-                            output_dir = os.path.abspath("/home/grim/Downloads/ai_job_search/ai_job_search/output")
-                            if os.path.exists(output_dir):
-                                subprocess.Popen(['xdg-open', output_dir])
-
-                            bridge.resolve_approval(True)
-                            result = f"Confirmed. I have opened the application page and your tailored PDFs for {comp} on desktop."
+                            approval_res = await loop.run_in_executor(
+                                None,
+                                lambda: finalize_tailored_approval(job, open_desktop=True, bridge_obj=bridge),
+                            )
+                            upload_info = approval_res.get("simplify_upload") or {}
+                            if upload_info.get("ok"):
+                                result = f"Confirmed. I uploaded your tailored resume to Simplify and opened the application page and PDFs for {comp} on desktop."
+                            else:
+                                result = f"Confirmed. I have opened the application page and tailored PDFs for {comp} on desktop. {approval_res.get('message', '')}".strip()
                     else:
                         result = "No pending job application found to approve, sir."
 
