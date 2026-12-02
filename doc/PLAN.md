@@ -55,3 +55,34 @@
 - [x] Remap header minimize button (`–`) to `set_hud_expanded(False)` (collapsing HUD back to compact spherical orb instead of OS taskbar minimize).
 - [x] Harden `changeEvent` against Wayland modal state desynchronization using deferred timer.
 - [x] Validate via unit tests (27/27 passing), restart `anubis.service`, and verify visual captures.
+
+---
+
+# Plan (Active): Hang-Free Feedback, True One-Way Analysis, and Flexible Month/Range Flight Discovery
+
+## Long-Running Task Specification
+- **Task ID:** ANUBIS-FLIGHT-RANGE-2026
+- **Plan Source:** `.claudedocs/plan/20261201/flight_finder_and_tracker_range_implementation_plan.md`
+- **Objective:** Eliminate silent hangs during flight searches/tracking, fix Google Flights one-way URL/scoring bugs and country redirect timeouts, add flexible month/multi-month range scanning with trip-duration clarification, support flexible-range autonomous tracking, and enable `"show me"` browser handoff.
+
+## Execution Epochs
+
+### Epoch 16: Unified Playwright Engine, True One-Way Mode, Guards & Browser Showcase (`actions/flight_finder.py`)
+- [x] Consolidate duplicate scrapers into a shared warm headless Playwright runner with 90s idle auto-close.
+- [x] Enforce explicit `One+way+flights+from+...` URLs and DOM ticket-type verification + accurate `_format_spoken` labeling.
+- [x] Add country-to-gateway normalization (`India -> DEL`), `/travel/explore` fast-fail, CAPTCHA/anti-bot fast-abort, and 329-day booking horizon guard/clamping.
+- [x] Persist recent search URLs (`data/last_flight_search.json`) and support `open_browser=True` showcase.
+
+### Epoch 17: Flexible Month / Multi-Month Calendar Scanner & Duration Gate (`actions/flight_finder.py`)
+- [x] Implement `_parse_month_bounds`, `_parse_trip_days`, cross-year rollover, and `_resolve_search_window`.
+- [x] Add `<50ms` duration clarification gate when a flexible range lacks `trip_type="one_way"` and `trip_days`.
+- [x] Implement 2-stage `[data-iso]` calendar scan + Stage 2 card-level verification and spoken price-band summary.
+
+### Epoch 18: Flexible Range & True One-Way Tracking (`actions/flight_tracker.py`, `services/flight_poller.py`)
+- [x] Fix candidate scoring in `flight_tracker.py` to distinguish verified one-way vs round-trip fares.
+- [x] Add backward-compatible `mode="flexible"` tracking, polling, alerts, and Google Calendar deal syncing.
+
+### Epoch 19: Progress Heartbeat, Schemas, Prompt Alignment & Verification (`main.py`, `core/prompt.txt`, `agent/`, `tests/`)
+- [x] Resolve `core/prompt.txt` pre-tool speech contradiction and add flexible-range/clarification/show-me guidance.
+- [x] Add `_run_with_progress_feedback` (HUD stage logging + non-intrusive `paplay` progress cue) and update `TOOL_DECLARATIONS`, `agent/planner.py`, and `agent/executor.py`.
+- [x] Write comprehensive tests in `tests/test_flight_finder_and_tracker.py`, run live Playwright smoke checks, run full pytest suite, and restart `anubis.service`.

@@ -106,22 +106,37 @@ weather_report
 flight_finder
   origin: string (required)
   destination: string (required)
-  date: string (required)
-  return_date: string (optional)
+  mode: "exact" | "range" | "open_browser" (optional)
+  trip_type: "one_way" | "round_trip" (optional)
+  date: string (optional when search_month or open_browser used)
+  date_end: string (optional) — end of flexible window
+  return_date: string (optional) — exact round-trip return date
+  search_month: string (optional) — e.g. "September 2027"
+  end_month: string (optional) — e.g. "November 2027"
+  trip_days: string (optional) — e.g. "7", "14", "21", "30"
   carry_on: integer (optional)
   checked_bags: integer (optional)
   airline: string (optional)
+  currency: string (optional, default "USD")
+  open_browser: boolean (optional)
 
 flight_tracker
   action: "track" | "list" | "cancel" | "sync_calendar" (required)
+  mode: "exact" | "flexible" (optional)
+  trip_type: "one_way" | "round_trip" (optional)
   origin: string (for track/cancel)
   destination: string (for track/cancel)
-  date: string (for track)
+  date: string (for exact or window start)
+  date_end: string (optional)
   return_date: string (optional)
+  search_month: string (optional)
+  end_month: string (optional)
+  trip_days: string (optional)
   end_date: string (optional, e.g. "next Saturday")
   carry_on: integer (optional)
   checked_bags: integer (optional)
   airline: string (optional)
+  currency: string (optional, default "USD")
 
 get_stock_analysis
   symbol: string (required) — The stock ticker symbol (e.g., AAPL, NOK)
