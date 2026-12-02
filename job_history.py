@@ -248,6 +248,42 @@ def remove_from_job_history(job_key: str) -> bool:
     return True
 
 
+def _resume_pdf_exists(resume_pdf: str | None) -> bool:
+    """Return True if `resume_pdf` resolves to a readable file inside `OUTPUT_DIR`."""
+    raw = (resume_pdf or "").strip()
+    if not raw or not OUTPUT_DIR.is_dir():
+        return False
+    raw_path = Path(raw)
+    if ".." in raw_path.parts:
+        return False
+    output_dir = OUTPUT_DIR.resolve()
+    candidates = []
+    if raw_path.is_absolute():
+        resolved_abs = raw_path.resolve()
+        if resolved_abs.is_relative_to(output_dir):
+            candidates.append(resolved_abs)
+        else:
+            return False
+    else:
+        rel_cand = (OUTPUT_DIR.parent / raw_path).resolve()
+        if rel_cand.is_relative_to(output_dir):
+            candidates.append(rel_cand)
+        name_cand = (output_dir / raw_path.name).resolve()
+        if name_cand.is_relative_to(output_dir) and name_cand not in candidates:
+            candidates.append(name_cand)
+    for cand in candidates:
+        if cand.is_file():
+            return True
+    target_norm = raw_path.name.lower().replace(" ", "_")
+    if not target_norm.endswith(".pdf"):
+        target_norm += ".pdf"
+    for entry in output_dir.iterdir():
+        if entry.is_file() and entry.name.lower().replace(" ", "_") == target_norm:
+            if entry.resolve().is_relative_to(output_dir):
+                return True
+    return False
+
+
 def get_job_history() -> dict:
     """
     Returns {'applied': [...], 'skipped': [...]}, sorted with most recent first.
@@ -304,8 +340,16 @@ def get_job_history() -> dict:
     if dirty:
         _save_json(HISTORY_FILE, history)
 
-    applied = [h for h in history if h.get("status") == "applied"]
-    skipped = [h for h in history if h.get("status") == "skipped"]
+    applied = [
+        {**h, "resume_exists": _resume_pdf_exists(h.get("resume_pdf") or h.get("cv_pdf"))}
+        for h in history
+        if h.get("status") == "applied"
+    ]
+    skipped = [
+        {**h, "resume_exists": _resume_pdf_exists(h.get("resume_pdf") or h.get("cv_pdf"))}
+        for h in history
+        if h.get("status") == "skipped"
+    ]
 
     applied.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
     skipped.sort(key=lambda x: x.get("timestamp", 0), reverse=True)

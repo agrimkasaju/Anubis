@@ -6,6 +6,7 @@ export interface PendingJob {
   apply_url: string;
   stage?: 'screen' | 'review' | string;
   resume_pdf?: string;
+  resume_exists?: boolean;
   cover_letter_pdf?: string;
   combined_pdf?: string;
   cv_pdf?: string;
@@ -147,6 +148,7 @@ export interface JobHistoryItem {
   iso_date?: string;
   stage?: string;
   resume_pdf?: string;
+  resume_exists?: boolean;
   cover_letter_pdf?: string;
   combined_pdf?: string;
   simplify_upload?: SimplifyUploadResult | null;

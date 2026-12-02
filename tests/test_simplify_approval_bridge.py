@@ -291,6 +291,34 @@ def test_simplify_status_and_retry_endpoints(tmp_path: Path, monkeypatch: pytest
     assert updated_calls[0][1]["status"] == "uploaded"
 
 
+def test_get_job_history_annotates_resume_exists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import job_history
+
+    out_dir = tmp_path / "output"
+    _make_pdf(out_dir / "NVIDIA_Resume.pdf")
+    hist_file = tmp_path / "job_history.json"
+    app_file = tmp_path / "applied_jobs.json"
+    hist_file.write_text(
+        json.dumps(
+            [
+                {"job_key": "nv", "status": "applied", "resume_pdf": "output/Nvidia_Resume.pdf", "timestamp": 2},
+                {"job_key": "miss", "status": "applied", "resume_pdf": "output/Missing_Resume.pdf", "timestamp": 1},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    app_file.write_text("[]", encoding="utf-8")
+
+    monkeypatch.setattr(job_history, "OUTPUT_DIR", out_dir)
+    monkeypatch.setattr(job_history, "HISTORY_FILE", hist_file)
+    monkeypatch.setattr(job_history, "APPLIED_FILE", app_file)
+
+    res = job_history.get_job_history()
+    by_key = {item["job_key"]: item for item in res["applied"]}
+    assert by_key["nv"]["resume_exists"] is True
+    assert by_key["miss"]["resume_exists"] is False
+
+
 def test_simplify_login_surfaces_immediate_launch_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(job_approval, "_LOGIN_IN_PROGRESS", False)
     monkeypatch.setattr(job_approval, "_LAST_LOGIN_ERROR", "")
