@@ -289,3 +289,65 @@ def test_simplify_status_and_retry_endpoints(tmp_path: Path, monkeypatch: pytest
     assert retry_payload["ok"] is True
     assert updated_calls[0][0] == "meta_intern"
     assert updated_calls[0][1]["status"] == "uploaded"
+
+
+def test_simplify_login_surfaces_immediate_launch_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(job_approval, "_LOGIN_IN_PROGRESS", False)
+    monkeypatch.setattr(job_approval, "_LAST_LOGIN_ERROR", "")
+    monkeypatch.setattr(job_approval, "_LOGIN_STARTUP_GRACE_SEC", 0.2)
+    monkeypatch.setattr(job_approval, "is_session_configured", lambda: False)
+    monkeypatch.setattr(
+        job_approval,
+        "interactive_login",
+        lambda timeout_sec=300.0: (_ for _ in ()).throw(ModuleNotFoundError("No module named 'playwright'")),
+    )
+
+    st, payload = _invoke_post("/api/simplify/login", {})
+    assert st == 500
+    assert payload["ok"] is False
+    assert payload["login_in_progress"] is False
+    assert "No module named 'playwright'" in payload["error"]
+
+    st_status, status_payload = _invoke_get("/api/simplify/status")
+    assert st_status == 200
+    assert status_payload["login_in_progress"] is False
+    assert "No module named 'playwright'" in (status_payload["last_error"] or "")
+
+
+def test_simplify_login_starts_async_and_guards_concurrent_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_interactive_login(timeout_sec: float = 300.0):
+        entered.set()
+        release.wait(timeout=2.0)
+        return {"ok": True, "configured": True, "message": "Simplify session authenticated and saved."}
+
+    monkeypatch.setattr(job_approval, "_LOGIN_IN_PROGRESS", False)
+    monkeypatch.setattr(job_approval, "_LAST_LOGIN_ERROR", "")
+    monkeypatch.setattr(job_approval, "_LOGIN_STARTUP_GRACE_SEC", 0.05)
+    monkeypatch.setattr(job_approval, "interactive_login", fake_interactive_login)
+
+    try:
+        st, payload = _invoke_post("/api/simplify/login", {})
+        assert st == 200
+        assert payload["ok"] is True
+        assert payload["status"] == "login_started"
+        assert payload["login_in_progress"] is True
+        assert entered.is_set()
+
+        st_dup, dup_payload = _invoke_post("/api/simplify/login", {})
+        assert st_dup == 409
+        assert dup_payload["ok"] is False
+        assert dup_payload["login_in_progress"] is True
+    finally:
+        release.set()
+        # Give background worker a brief moment to clear _LOGIN_IN_PROGRESS
+        deadline = 50
+        while job_approval.get_simplify_status()["login_in_progress"] and deadline > 0:
+            threading.Event().wait(0.01)
+            deadline -= 1
+
+    assert job_approval.get_simplify_status()["login_in_progress"] is False

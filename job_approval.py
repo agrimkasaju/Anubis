@@ -49,6 +49,8 @@ upload_resume_to_simplify = _su.upload_resume_to_simplify
 
 _LOGIN_LOCK = threading.Lock()
 _LOGIN_IN_PROGRESS = False
+_LAST_LOGIN_ERROR = ""
+_LOGIN_STARTUP_GRACE_SEC = 1.0
 
 
 def _format_approval_message(upload_result: SimplifyUploadResult) -> str:
@@ -141,17 +143,19 @@ def get_simplify_status() -> dict[str, Any]:
     """Return current Simplify persistent session configuration status."""
     with _LOGIN_LOCK:
         login_active = _LOGIN_IN_PROGRESS
+        last_error = _LAST_LOGIN_ERROR
     return {
         "configured": is_session_configured(),
         "auto_upload": is_auto_upload_enabled(),
         "upload_filename": get_upload_filename(),
         "login_in_progress": login_active,
+        "last_error": last_error or None,
     }
 
 
 def start_simplify_login_async() -> tuple[bool, int, dict[str, Any]]:
     """Start interactive visible Chromium login on desktop in a guarded background thread."""
-    global _LOGIN_IN_PROGRESS
+    global _LOGIN_IN_PROGRESS, _LAST_LOGIN_ERROR
     with _LOGIN_LOCK:
         if _LOGIN_IN_PROGRESS:
             return (
@@ -164,12 +168,25 @@ def start_simplify_login_async() -> tuple[bool, int, dict[str, Any]]:
                 },
             )
         _LOGIN_IN_PROGRESS = True
+        _LAST_LOGIN_ERROR = ""
+
+    worker_state: dict[str, Any] = {"error": "", "result": None}
 
     def _worker() -> None:
-        global _LOGIN_IN_PROGRESS
+        global _LOGIN_IN_PROGRESS, _LAST_LOGIN_ERROR
         try:
-            interactive_login(timeout_sec=300.0)
+            res = interactive_login(timeout_sec=300.0)
+            worker_state["result"] = res
+            if isinstance(res, dict) and not res.get("ok"):
+                err_msg = str(res.get("message") or "Simplify login did not complete.")
+                worker_state["error"] = err_msg
+                with _LOGIN_LOCK:
+                    _LAST_LOGIN_ERROR = err_msg
         except Exception as exc:
+            err_msg = str(exc) or type(exc).__name__
+            worker_state["error"] = err_msg
+            with _LOGIN_LOCK:
+                _LAST_LOGIN_ERROR = err_msg
             print(f"[SimplifyLogin] Error during interactive login: {exc}")
         finally:
             with _LOGIN_LOCK:
@@ -177,6 +194,32 @@ def start_simplify_login_async() -> tuple[bool, int, dict[str, Any]]:
 
     thread = threading.Thread(target=_worker, name="simplify-login", daemon=True)
     thread.start()
+    thread.join(timeout=_LOGIN_STARTUP_GRACE_SEC)
+
+    if not thread.is_alive():
+        err_msg = worker_state["error"]
+        if err_msg:
+            return (
+                False,
+                500,
+                {
+                    "ok": False,
+                    "error": f"Failed to open Simplify sign-in window: {err_msg}",
+                    "login_in_progress": False,
+                },
+            )
+        res_dict = worker_state["result"] if isinstance(worker_state["result"], dict) else {}
+        return (
+            True,
+            200,
+            {
+                "ok": True,
+                "status": "login_finished",
+                "login_in_progress": False,
+                "message": res_dict.get("message") or "Simplify login finished.",
+            },
+        )
+
     return (
         True,
         200,
