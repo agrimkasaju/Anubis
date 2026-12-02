@@ -1,0 +1,352 @@
+import asyncio
+import json
+from datetime import datetime, timedelta
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from actions import flight_finder as ff
+from actions import flight_tracker as ft
+from main import JarvisLive
+
+
+def test_build_google_flights_url_explicit_one_way_vs_round_trip():
+    one_way_url = ff._build_google_flights_url("YOW", "DEL", "2027-09-01", trip_type="one_way")
+    assert "One+way+flights+from+YOW+to+DEL+on+2027-09-01" in one_way_url
+    assert "returning+" not in one_way_url
+    assert "curr=USD" in one_way_url
+
+    rt_url = ff._build_google_flights_url(
+        "YOW", "DEL", "2027-09-01", return_date="2027-09-15", trip_type="round_trip", currency="CAD"
+    )
+    assert "Flights+from+YOW+to+DEL+on+2027-09-01+returning+2027-09-15" in rt_url
+    assert "One+way" not in rt_url
+    assert "curr=CAD" in rt_url
+
+
+def test_normalize_location_and_date_year_rollover():
+    code, note = ff._normalize_location("India")
+    assert code == "DEL"
+    assert "DEL" in note
+
+    same, note2 = ff._normalize_location("YOW")
+    assert same == "YOW"
+    assert note2 is None
+
+    dec1 = datetime(2026, 12, 1)
+    assert ff._parse_date("January 5", today=dec1) == "2027-01-05"
+
+
+def test_booking_horizon_fast_fail_and_partial_clamp():
+    today = datetime(2026, 12, 1)
+
+    # 394 days out (e.g. 2027-09-01 + 120 days) -> return date beyond 329d fast-fails
+    res_ret = ff._resolve_search_window(
+        {"origin": "Ottawa", "destination": "India", "date": "2027-09-01", "return_date": "2027-12-30"},
+        today=today,
+    )
+    assert res_ret["kind"] == "error"
+    assert "329-day" in res_ret["message"]
+
+    # Range spanning Sep–Dec 2027 clamps window_end to max bookable date (2027-10-26)
+    res_range = ff._resolve_search_window(
+        {
+            "origin": "Ottawa",
+            "destination": "India",
+            "mode": "range",
+            "search_month": "September 2027",
+            "end_month": "December 2027",
+            "trip_days": "14",
+        },
+        today=today,
+    )
+    assert res_range["kind"] == "range"
+    assert res_range["window_start"] == "2027-09-01"
+    assert res_range["window_end"] == "2027-10-26"
+    assert res_range["horizon_note"] is not None
+
+
+def test_clarification_gate_and_one_way_window_guard():
+    today = datetime(2026, 12, 1)
+
+    # Ambiguous month query without trip_days or one_way asks first (<50ms, no browser)
+    res_ambig = ff._resolve_search_window(
+        {"origin": "Ottawa", "destination": "India", "mode": "range", "search_month": "September 2027"},
+        today=today,
+    )
+    assert res_ambig["kind"] == "clarification_needed"
+    assert "CLARIFICATION_NEEDED" in res_ambig["message"]
+
+    # One-way range where return_date was mistakenly populated gets auto-repaired to one_way window
+    res_ow_win = ff._resolve_search_window(
+        {
+            "origin": "Ottawa",
+            "destination": "DEL",
+            "trip_type": "one_way",
+            "date": "2027-09-01",
+            "return_date": "2027-09-05",
+        },
+        today=today,
+    )
+    assert res_ow_win["kind"] == "range"
+    assert res_ow_win["trip_type"] == "one_way"
+    assert res_ow_win["window_start"] == "2027-09-01"
+    assert res_ow_win["window_end"] == "2027-09-05"
+    assert res_ow_win["durations"] == [None]
+
+    # Cross-year month span Dec -> Feb
+    res_cross = ff._resolve_search_window(
+        {
+            "origin": "YOW",
+            "destination": "DEL",
+            "mode": "range",
+            "search_month": "December 2026",
+            "end_month": "February",
+            "trip_days": "2 weeks",
+        },
+        today=today,
+    )
+    assert res_cross["kind"] == "range"
+    assert res_cross["window_start"] == "2026-12-01"
+    assert res_cross["window_end"] == "2027-02-28"
+    assert res_cross["durations"] == [14]
+    assert ff._parse_trip_days("1 week, 2 weeks, 1 month") == [7, 14, 30]
+
+
+def test_format_spoken_never_mislabels_round_trip_as_one_way():
+    outbound = [{"airline": "United", "departure": "6:00 PM", "arrival": "8:00 PM", "duration": "20h", "stops": 1, "price": "$1511", "currency": "USD"}]
+    msg = ff._format_spoken(
+        outbound,
+        returning=[],
+        origin="YOW",
+        destination="DEL",
+        date="2027-09-01",
+        return_date="2027-09-05",
+        trip_type="round_trip",
+    )
+    assert "one-way" not in msg.lower()
+    assert "round-trip" in msg.lower() or "round trip" in msg.lower()
+
+
+def test_open_browser_uses_cached_urls_safely(tmp_path, monkeypatch):
+    cache_path = tmp_path / "last_flight_search.json"
+    monkeypatch.setattr(ff, "LAST_SEARCH_CACHE_PATH", cache_path)
+
+    ff._save_search_cache({
+        "origin": "YOW",
+        "destination": "DEL",
+        "date": "2027-09-01",
+        "return_date": None,
+        "trip_type": "one_way",
+        "price": "$610",
+        "currency": "USD",
+        "airline": "Porter Airlines",
+        "page_url": "https://www.google.com/travel/flights?q=One+way+flights+from+YOW+to+DEL+on+2027-09-01",
+    })
+    ff._save_search_cache({
+        "origin": "YOW",
+        "destination": "DEL",
+        "date": "2027-09-01",
+        "return_date": "2027-09-15",
+        "trip_type": "round_trip",
+        "price": "$1232",
+        "currency": "USD",
+        "airline": "United",
+        "page_url": "https://www.google.com/travel/flights?q=Flights+from+YOW+to+DEL+on+2027-09-01+returning+2027-09-15",
+    })
+
+    opened = []
+    monkeypatch.setattr(ff.webbrowser, "open", lambda u: opened.append(u) or True)
+
+    msg = ff.flight_finder({"origin": "YOW", "destination": "DEL", "open_browser": True, "trip_type": "one_way"})
+    assert "one-way" in msg.lower()
+    assert "One+way" in opened[0]
+    assert ff._open_url_in_browser("https://evil.example.com/") is False
+
+
+def test_flight_finder_range_mocked_formats_price_band_and_caches(tmp_path, monkeypatch):
+    cache_path = tmp_path / "last_flight_search.json"
+    monkeypatch.setattr(ff, "LAST_SEARCH_CACHE_PATH", cache_path)
+
+    fake_scan = {
+        "status": "success",
+        "origin": "YOW",
+        "destination": "DEL",
+        "trip_type": "round_trip",
+        "window_start": "2027-05-01",
+        "window_end": "2027-06-30",
+        "currency": "USD",
+        "durations": [
+            {
+                "trip_days": 14,
+                "daily_fares": {"2027-05-05": 1180, "2027-05-12": 1220, "2027-06-01": 1590},
+                "price_min": 1180,
+                "price_low_ceiling": 1220,
+                "price_median": 1220,
+                "price_max": 1590,
+                "top_dates": [
+                    {"date": "2027-05-05", "return_date": "2027-05-19", "grid_price": 1180},
+                    {"date": "2027-05-12", "return_date": "2027-05-26", "grid_price": 1220},
+                ],
+                "verified_best": {
+                    "date": "2027-05-05",
+                    "return_date": "2027-05-19",
+                    "price": "$1180",
+                    "price_int": 1180,
+                    "airline": "United",
+                    "stops": 1,
+                    "duration": "21h 10m",
+                    "separate_tickets": False,
+                    "outbound": [],
+                    "returning": [],
+                    "page_url": "https://www.google.com/travel/flights?q=Flights+from+YOW+to+DEL+on+2027-05-05+returning+2027-05-19",
+                },
+            }
+        ],
+    }
+
+    monkeypatch.setattr(ff, "scan_flexible_range_headless", lambda **kwargs: fake_scan)
+    stages = []
+    out = ff.flight_finder(
+        {
+            "origin": "Ottawa",
+            "destination": "India",
+            "mode": "range",
+            "search_month": "May 2027",
+            "end_month": "June 2027",
+            "trip_days": "2 weeks",
+        },
+        on_progress=stages.append,
+    )
+
+    assert "DEL" in out
+    assert "$1180 to $1220 USD" in out
+    assert "2027-05-05" in out and "2027-05-19" in out
+    assert "United" in out
+    assert len(stages) == 1
+    saved = json.loads(cache_path.read_text())
+    assert saved["latest"]["price"] == "$1180"
+
+
+def test_flexible_and_legacy_flight_tracker_lifecycle(tmp_path, monkeypatch):
+    trackers_path = tmp_path / "flight_trackers.json"
+    monkeypatch.setattr(ft, "TRACKERS_FILE", trackers_path)
+    monkeypatch.setattr(ft, "sync_price_drop_to_calendar", lambda **kwargs: (True, "http://cal"))
+    monkeypatch.setattr(ft, "_send_desktop_notification", lambda title, body: None)
+
+    future_exp = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%dT23:59:59")
+    # Seed a legacy exact tracker (missing mode/trip_type) to prove backward compatibility
+    legacy_data = {
+        "trackers": [
+            {
+                "id": "ft_legacy1",
+                "status": "ACTIVE",
+                "created_at": "2026-12-01T10:00:00",
+                "expires_at": future_exp,
+                "origin": "Ottawa",
+                "destination": "Calgary",
+                "date": (datetime.now() + timedelta(days=20)).strftime("%Y-%m-%d"),
+                "return_date": None,
+                "baseline_price": 450,
+                "lowest_seen_price": 450,
+                "currency": "USD",
+                "best_airline": "WestJet",
+                "history": [],
+            }
+        ]
+    }
+    trackers_path.write_text(json.dumps(legacy_data))
+
+    assert "Calgary" in ft.list_flight_trackers()
+
+    # Poll legacy one-way tracker -> verifies trip_type="one_way" is passed
+    called_types = []
+
+    def fake_scrape(**kwargs):
+        called_types.append(kwargs.get("trip_type"))
+        return ([{"airline": "Porter", "price": "$390", "stops": 0}], [], "https://www.google.com/travel/flights?q=One+way")
+
+    monkeypatch.setattr(ft, "scrape_flights_headless", fake_scrape)
+    alert = ft.poll_tracker(ft.get_active_trackers()[0])
+    assert called_types == ["one_way"]
+    assert alert is not None and alert["new_price"] == 390
+
+    # Flexible tracker missing duration -> clarification_needed
+    clar = ft.add_flight_tracker(origin="YOW", destination="India", mode="flexible", search_month="May 2027")
+    assert clar["status"] == "clarification_needed"
+
+    # Flexible tracker creation + poll price drop
+    scan_calls = [0]
+
+    def fake_scan(**kwargs):
+        scan_calls[0] += 1
+        p = 1250 if scan_calls[0] == 1 else 1120
+        return {
+            "status": "success",
+            "origin": "YOW",
+            "destination": "DEL",
+            "trip_type": "round_trip",
+            "window_start": kwargs["window_start"],
+            "window_end": kwargs["window_end"],
+            "currency": "USD",
+            "durations": [{
+                "trip_days": 14,
+                "price_min": p,
+                "price_low_ceiling": p + 60,
+                "verified_best": {
+                    "date": "2027-05-05",
+                    "return_date": "2027-05-19",
+                    "price": f"${p}",
+                    "price_int": p,
+                    "airline": "United",
+                    "outbound": [],
+                    "returning": [],
+                    "page_url": "https://www.google.com/travel/flights?q=flex",
+                },
+            }],
+        }
+
+    monkeypatch.setattr(ft, "scan_flexible_range_headless", fake_scan)
+    created = ft.add_flight_tracker(
+        origin="YOW",
+        destination="India",
+        mode="flexible",
+        search_month="May 2027",
+        trip_days="14",
+    )
+    assert created["status"] == "success"
+    assert created["tracker"]["destination"] == "DEL"
+    assert created["tracker"]["mode"] == "flexible"
+
+    flex_tracker = [t for t in ft.get_active_trackers() if t.get("mode") == "flexible"][0]
+    flex_alert = ft.poll_tracker(flex_tracker)
+    assert flex_alert is not None
+    assert flex_alert["new_price"] == 1120
+    assert "2027-05-05" in flex_alert["spoken_alert"]
+
+
+@pytest.mark.asyncio
+async def test_jarvis_live_progress_feedback_runs_and_cleans_up():
+    logs = []
+    ui = MagicMock()
+    ui.muted = False
+    ui._win = MagicMock()
+    ui._win.isVisible.return_value = True
+    ui._win.isMinimized.return_value = False
+    ui.write_log = logs.append
+
+    live = JarvisLive(ui)
+    live._spoke_before_tool_call = False
+
+    with patch.object(live, "_play_progress_cue") as cue_mock:
+        import time as _t
+
+        def slow_fn(cb):
+            cb("[FlightFinder] Stage 1")
+            _t.sleep(0.75)
+            return "ok"
+
+        res = await live._run_with_progress_feedback("FlightFinder", slow_fn)
+        assert res == "ok"
+        assert "[FlightFinder] Stage 1" in logs
+        assert cue_mock.call_count >= 1

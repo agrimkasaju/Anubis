@@ -1,8 +1,8 @@
 # State: O.R.I.O.N Minimalist 3D Visage & Interactive Glassmorphic HUD
 
 ## Current Status
-- **Active Epoch:** Epoch 15 Complete (Gemini 4 Neon Low Integration for Anubis Actions)
-- **Current Objective:** Update Gemini non-live model configuration to Gemini 4 Neon (gemini-4-neon) with low thinking effort while preserving existing API key configuration; eliminate Wayland compositor surface retention and invisible box offsets on minimized Orion; decouple maximize/fullscreen state so unmaximizing from compact mode reverts directly to 300x300 px compact orb; eliminate uninvited GUI pop-ups (`bring_to_front()`) during background resume/job compilation; enforce strictly aligned compact visage layout with zero pointer drift.
+- **Active Epoch:** Epoch 19 Complete (Flight Finder & Tracker Range Overhaul)
+- **Current Objective:** Completed hang-free progress feedback, explicit one-way URL/DOM/scoring fixes, country gateway & 329-day horizon guards, flexible month/multi-month range scanning with trip-duration clarification, flexible flight_tracker monitoring, and cached browser showcase.
 - **Current Blockers:** None.
 - **Runtime Environment:** Pop!_OS Linux (COSMIC Desktop, Wayland), Python 3.11, PyQt6, PyOpenGL 3.1.9.
 
@@ -16,4 +16,5 @@
 - `tests/test_orion_visage.py`: 8/8 Passing
 - `tests/test_calendar_job_sync.py`: 3/3 Passing
 - `tests/test_vitals.py`: 3/3 Passing
-- Entire Anubis Suite: 43/43 Passing in 5.63s
+- `tests/test_flight_finder_and_tracker.py`: 9/9 Passing
+- Entire Anubis Suite: 76/76 Passing in 8.60s

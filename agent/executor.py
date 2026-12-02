@@ -249,12 +249,14 @@ def _call_tool(tool: str, parameters: dict, speak: Callable | None) -> str:
         return flight_finder(parameters=parameters, player=None, speak=speak) or "Done."
 
     elif tool == "flight_tracker":
-        from actions.flight_tracker import add_flight_tracker, list_flight_trackers, cancel_flight_tracker
+        from actions.flight_tracker import add_flight_tracker, list_flight_trackers, cancel_flight_tracker, sync_active_trackers_to_calendar
         act = (parameters.get("action") or "track").lower().strip()
         if act == "list":
             return list_flight_trackers()
         elif act in ("cancel", "stop", "delete"):
             return cancel_flight_tracker(origin=parameters.get("origin", ""), destination=parameters.get("destination", ""))
+        elif act in ("sync_calendar", "sync_to_calendar", "calendar_sync"):
+            return sync_active_trackers_to_calendar()
         else:
             res = add_flight_tracker(
                 origin=parameters.get("origin", ""),
@@ -262,9 +264,16 @@ def _call_tool(tool: str, parameters: dict, speak: Callable | None) -> str:
                 date=parameters.get("date", ""),
                 return_date=parameters.get("return_date"),
                 end_date=parameters.get("end_date"),
-                carry_on=max(0, int(parameters.get("carry_on", 0))),
-                checked_bags=max(0, int(parameters.get("checked_bags", 0))),
+                carry_on=max(0, int(parameters.get("carry_on") or 0)),
+                checked_bags=max(0, int(parameters.get("checked_bags") or 0)),
                 airline=parameters.get("airline"),
+                mode=parameters.get("mode", "exact"),
+                trip_type=parameters.get("trip_type"),
+                date_end=parameters.get("date_end"),
+                search_month=parameters.get("search_month"),
+                end_month=parameters.get("end_month"),
+                trip_days=parameters.get("trip_days"),
+                currency=parameters.get("currency", "USD"),
             )
             return res.get("message", "Flight tracker created.")
 
