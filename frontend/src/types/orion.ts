@@ -93,7 +93,7 @@ export interface SystemMeta {
   isAuthed: boolean;
 }
 
-export type ContactCategory = 'recruiter' | 'hiring_manager' | 'engineer';
+export type ContactCategory = 'recruiter' | 'hiring_manager' | 'engineer' | 'leadership';
 export type EmailConfidence = 'publicly_listed' | 'pattern_inferred';
 
 export interface OutreachEmailItem {
@@ -106,6 +106,11 @@ export interface OutreachContact {
   name: string;
   role_title: string;
   category: ContactCategory;
+  persona_label?: string;
+  team?: string;
+  location?: string;
+  best_target?: boolean;
+  why?: string | null;
   linkedin_url: string;
   match_hook?: string | null;
   email?: string | null;
@@ -127,6 +132,7 @@ export interface JobHistoryItem {
   combined_pdf?: string;
   company_domain?: string | null;
   outreach_cached_at?: number | null;
+  outreach_schema_version?: number;
   outreach_emails?: OutreachEmailItem[];
   contacts?: OutreachContact[];
 }
@@ -136,6 +142,7 @@ export interface JobContactsResponse {
   job_key: string;
   company_domain?: string | null;
   outreach_cached_at: number;
+  outreach_schema_version?: number;
   outreach_emails: OutreachEmailItem[];
   contacts: OutreachContact[];
   cached: boolean;
