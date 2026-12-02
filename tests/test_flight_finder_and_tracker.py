@@ -29,12 +29,34 @@ def test_normalize_location_and_date_year_rollover():
     assert code == "DEL"
     assert "DEL" in note
 
+    nepal_code, nepal_note = ff._normalize_location("Nepal")
+    assert nepal_code == "KTM"
+    assert "KTM" in nepal_note
+
     same, note2 = ff._normalize_location("YOW")
     assert same == "YOW"
     assert note2 is None
 
     dec1 = datetime(2026, 12, 1)
     assert ff._parse_date("January 5", today=dec1) == "2027-01-05"
+
+    # LLM passing current-year past month ('May 2026' in Dec 2026) rolls to May 2027 instead of clamping to Dec 2026
+    dec2 = datetime(2026, 12, 2)
+    res_may = ff._resolve_search_window(
+        {"origin": "Calgary", "destination": "Nepal", "mode": "range", "search_month": "May 2026", "trip_days": "21"},
+        today=dec2,
+    )
+    assert res_may["kind"] == "range"
+    assert res_may["window_start"] == "2027-05-01"
+    assert res_may["window_end"] == "2027-05-31"
+    assert res_may["durations"] == [21]
+
+    # Older historical years return an explicit error
+    res_old = ff._resolve_search_window(
+        {"origin": "Calgary", "destination": "Nepal", "mode": "range", "search_month": "May 2024", "trip_days": "21"},
+        today=dec2,
+    )
+    assert res_old["kind"] == "error"
 
 
 def test_booking_horizon_fast_fail_and_partial_clamp():
