@@ -14,6 +14,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 import asyncio
 import threading
 import json
+import subprocess
 import sys
 import time
 import traceback
@@ -530,39 +531,60 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "flight_finder",
-        "description": "Searches Google Flights and speaks the best options.",
+        "description": (
+            "Searches Google Flights for exact dates or flexible month/date windows, finds the cheapest "
+            "price range and best dates, or opens the last found flight in the desktop browser."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "origin":       {"type": "STRING",  "description": "Departure city or airport code"},
-                "destination":  {"type": "STRING",  "description": "Arrival city or airport code"},
-                "date":         {"type": "STRING",  "description": "Departure date (any format)"},
-                "return_date":  {"type": "STRING",  "description": "Return date for round trips"},
+                "destination":  {"type": "STRING",  "description": "Arrival city, airport code, or country"},
+                "mode":         {"type": "STRING",  "description": "exact | range | open_browser"},
+                "trip_type":    {"type": "STRING",  "description": "one_way | round_trip"},
+                "date":         {"type": "STRING",  "description": "Departure date or range start date"},
+                "date_end":     {"type": "STRING",  "description": "End of flexible departure window (e.g. 2027-09-05)"},
+                "return_date":  {"type": "STRING",  "description": "Exact return date for round trips (leave empty for one-way)"},
+                "search_month": {"type": "STRING",  "description": "Start month for flexible range scan (e.g. 'September 2027')"},
+                "end_month":    {"type": "STRING",  "description": "Optional end month for multi-month scan (e.g. 'November 2027')"},
+                "trip_days":    {"type": "STRING",  "description": "Round-trip stay length for range scans: e.g. '7', '14', '21', '30', or '7,14,21'"},
                 "passengers":   {"type": "INTEGER", "description": "Number of passengers (default: 1)"},
                 "cabin":        {"type": "STRING",  "description": "economy | premium | business | first"},
                 "carry_on":     {"type": "INTEGER", "description": "Number of carry-on bags requested (e.g. 1)"},
                 "checked_bags": {"type": "INTEGER", "description": "Number of checked bags requested (e.g. 1)"},
                 "airline":      {"type": "STRING",  "description": "Specific airline name if user asked (e.g. Air Canada, WestJet)"},
-                "save":         {"type": "BOOLEAN", "description": "Save results to Notepad"},
+                "currency":     {"type": "STRING",  "description": "Currency code: USD (default) or CAD"},
+                "open_browser": {"type": "BOOLEAN", "description": "Open the found or cached Google Flights link in desktop browser"},
+                "save":         {"type": "BOOLEAN", "description": "Save results to Desktop file"},
             },
-            "required": ["origin", "destination", "date"]
+            "required": ["origin", "destination"]
         }
     },
     {
         "name": "flight_tracker",
-        "description": "Sets up, lists, or stops autonomous background flight price tracking. Use action='cancel' or 'stop' when the user asks to stop tracking flights.",
+        "description": (
+            "Sets up, lists, or stops autonomous background flight price tracking for exact dates or "
+            "flexible month/date ranges. Use action='cancel' or 'stop' to stop tracking."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "action":       {"type": "STRING",  "description": "track | list | cancel | stop | sync_calendar"},
+                "mode":         {"type": "STRING",  "description": "exact | flexible"},
+                "trip_type":    {"type": "STRING",  "description": "one_way | round_trip"},
                 "origin":       {"type": "STRING",  "description": "Departure city or airport code (optional when cancelling)"},
                 "destination":  {"type": "STRING",  "description": "Arrival city or airport code (optional when cancelling)"},
-                "date":         {"type": "STRING",  "description": "Departure date for the flight"},
-                "return_date":  {"type": "STRING",  "description": "Return date for round trips"},
-                "end_date":     {"type": "STRING",  "description": "When to stop polling (e.g. 'next Saturday', '2026-11-14')"},
+                "date":         {"type": "STRING",  "description": "Departure date or window start date"},
+                "date_end":     {"type": "STRING",  "description": "End of flexible window"},
+                "return_date":  {"type": "STRING",  "description": "Return date for exact round trips"},
+                "search_month": {"type": "STRING",  "description": "Month to track in flexible mode (e.g. 'September 2027')"},
+                "end_month":    {"type": "STRING",  "description": "Optional end month for multi-month flexible tracking"},
+                "trip_days":    {"type": "STRING",  "description": "Stay duration in days for flexible round-trip tracking (e.g. '14')"},
+                "end_date":     {"type": "STRING",  "description": "When to stop polling (e.g. 'next Saturday', '2027-09-30')"},
                 "carry_on":     {"type": "INTEGER", "description": "Number of carry-on bags (default: 0)"},
                 "checked_bags": {"type": "INTEGER", "description": "Number of checked bags (default: 0)"},
                 "airline":      {"type": "STRING",  "description": "Optional airline filter (e.g. Air Canada, WestJet)"},
+                "currency":     {"type": "STRING",  "description": "Currency code: USD (default) or CAD"},
             },
             "required": ["action"]
         }
@@ -730,6 +752,7 @@ class JarvisLive:
         self._session_ready   = None  # asyncio.Event created on event loop
         self._last_active_time = time.time()
         self._intentional_refresh = False
+        self._spoke_before_tool_call = False
         self.ui.on_text_command = self._on_text_command
         if hasattr(self.ui, "_win"):
             win = self.ui._win
@@ -976,6 +999,58 @@ class JarvisLive:
             ),
         )
 
+    def _play_progress_cue(self):
+        """Plays a subtle non-blocking audio earcon so long-running scrapes never feel hung."""
+        try:
+            subprocess.Popen(
+                ["paplay", "--volume=26000", "/usr/share/sounds/freedesktop/stereo/message.oga"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+    async def _run_with_progress_feedback(self, label: str, fn):
+        """Runs a blocking flight tool in an executor with HUD stage logging and an 8s progress heartbeat."""
+        loop = asyncio.get_running_loop()
+        started = time.monotonic()
+        done_event = asyncio.Event()
+
+        def _on_progress(msg: str):
+            try:
+                self.ui.write_log(msg)
+            except Exception:
+                pass
+
+        async def _heartbeat():
+            try:
+                await asyncio.wait_for(done_event.wait(), timeout=0.6)
+                return
+            except asyncio.TimeoutError:
+                if not getattr(self, "_spoke_before_tool_call", False) and not self._is_speaking:
+                    self._play_progress_cue()
+
+            while not done_event.is_set():
+                try:
+                    await asyncio.wait_for(done_event.wait(), timeout=8.0)
+                    return
+                except asyncio.TimeoutError:
+                    elapsed = int(time.monotonic() - started)
+                    _on_progress(f"[{label}] Still scanning live fares... ({elapsed}s)")
+                    if not self._is_speaking:
+                        self._play_progress_cue()
+
+        hb_task = asyncio.create_task(_heartbeat())
+        try:
+            return await loop.run_in_executor(None, lambda: fn(_on_progress))
+        finally:
+            done_event.set()
+            hb_task.cancel()
+            try:
+                await hb_task
+            except asyncio.CancelledError:
+                pass
+
     async def _execute_tool(self, fc) -> types.FunctionResponse:
         name = fc.name
         args = dict(fc.args or {})
@@ -1143,7 +1218,13 @@ class JarvisLive:
                 result = r or "Done."
 
             elif name == "flight_finder":
-                r = await loop.run_in_executor(None, lambda: flight_finder(parameters=args, player=self.ui))
+                if bool(args.get("open_browser")) or str(args.get("action") or "").lower() == "open_browser":
+                    r = await loop.run_in_executor(None, lambda: flight_finder(parameters=args, player=self.ui))
+                else:
+                    r = await self._run_with_progress_feedback(
+                        "FlightFinder",
+                        lambda cb: flight_finder(parameters=args, player=self.ui, on_progress=cb),
+                    )
                 result = r or "Done."
 
             elif name == "flight_tracker":
@@ -1156,16 +1237,27 @@ class JarvisLive:
                 elif action in ("sync_calendar", "sync_to_calendar", "calendar_sync"):
                     r = sync_active_trackers_to_calendar()
                 else:
-                    res = await loop.run_in_executor(None, lambda: add_flight_tracker(
-                        origin=args.get("origin", ""),
-                        destination=args.get("destination", ""),
-                        date=args.get("date", ""),
-                        return_date=args.get("return_date"),
-                        end_date=args.get("end_date"),
-                        carry_on=max(0, int(args.get("carry_on", 0))),
-                        checked_bags=max(0, int(args.get("checked_bags", 0))),
-                        airline=args.get("airline"),
-                    ))
+                    res = await self._run_with_progress_feedback(
+                        "FlightTracker",
+                        lambda cb: add_flight_tracker(
+                            origin=args.get("origin", ""),
+                            destination=args.get("destination", ""),
+                            date=args.get("date", ""),
+                            return_date=args.get("return_date"),
+                            end_date=args.get("end_date"),
+                            carry_on=max(0, int(args.get("carry_on") or 0)),
+                            checked_bags=max(0, int(args.get("checked_bags") or 0)),
+                            airline=args.get("airline"),
+                            mode=args.get("mode", "exact"),
+                            trip_type=args.get("trip_type"),
+                            date_end=args.get("date_end"),
+                            search_month=args.get("search_month"),
+                            end_month=args.get("end_month"),
+                            trip_days=args.get("trip_days"),
+                            currency=args.get("currency", "USD"),
+                            on_progress=cb,
+                        ),
+                    )
                     r = res.get("message", "Flight tracker created.")
                 result = r or "Done."
             elif name == "get_stock_analysis":
@@ -1336,6 +1428,7 @@ class JarvisLive:
                     self._last_active_time = time.time()
 
                     if response.data:
+                        self._spoke_before_tool_call = True
                         self.set_thinking(False)
                         self._turn_complete = False
                         self.audio_in_queue.put_nowait(response.data)
@@ -1358,6 +1451,7 @@ class JarvisLive:
                                 pass
 
                         if sc.output_transcription and sc.output_transcription.text:
+                            self._spoke_before_tool_call = True
                             self.set_thinking(False)
                             self.set_speaking(True)
                             txt = sc.output_transcription.text.strip()
@@ -1371,6 +1465,7 @@ class JarvisLive:
 
                         if sc.turn_complete:
                             self._turn_complete = True
+                            self._spoke_before_tool_call = False
                             if self.audio_in_queue.empty():
                                 self.set_speaking(False)
                                 self.set_thinking(False)
@@ -1487,7 +1582,7 @@ class JarvisLive:
         ]
         try:
             from services.flight_poller import get_poller_daemon
-            bg_tasks.append(asyncio.create_task(get_poller_daemon().start()))
+            bg_tasks.append(asyncio.create_task(get_poller_daemon(speech_callback=self.speak).start()))
         except Exception as pe:
             print(f"[FlightPoller] ⚠️ Could not initialize background poller: {pe}")
 
