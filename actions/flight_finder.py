@@ -42,27 +42,68 @@ _MONTH_MAP: dict[str, int] = {
 # Primary international gateways when user specifies a country instead of a city/airport.
 _COUNTRY_GATEWAY_MAP: dict[str, tuple[str, str]] = {
     "india": ("DEL", "New Delhi"),
+    "nepal": ("KTM", "Kathmandu"),
+    "pakistan": ("ISB", "Islamabad"),
+    "bangladesh": ("DAC", "Dhaka"),
+    "sri lanka": ("CMB", "Colombo"),
     "japan": ("TYO", "Tokyo"),
     "uk": ("LHR", "London"),
     "united kingdom": ("LHR", "London"),
     "england": ("LHR", "London"),
     "britain": ("LHR", "London"),
+    "scotland": ("EDI", "Edinburgh"),
+    "ireland": ("DUB", "Dublin"),
     "france": ("CDG", "Paris"),
     "germany": ("FRA", "Frankfurt"),
     "italy": ("FCO", "Rome"),
     "spain": ("MAD", "Madrid"),
+    "portugal": ("LIS", "Lisbon"),
+    "greece": ("ATH", "Athens"),
+    "poland": ("WAW", "Warsaw"),
+    "austria": ("VIE", "Vienna"),
+    "belgium": ("BRU", "Brussels"),
+    "denmark": ("CPH", "Copenhagen"),
+    "norway": ("OSL", "Oslo"),
+    "sweden": ("ARN", "Stockholm"),
+    "finland": ("HEL", "Helsinki"),
+    "iceland": ("KEF", "Reykjavik"),
     "uae": ("DXB", "Dubai"),
     "united arab emirates": ("DXB", "Dubai"),
+    "qatar": ("DOH", "Doha"),
+    "saudi arabia": ("RUH", "Riyadh"),
+    "jordan": ("AMM", "Amman"),
+    "israel": ("TLV", "Tel Aviv"),
+    "egypt": ("CAI", "Cairo"),
+    "morocco": ("CMN", "Casablanca"),
+    "kenya": ("NBO", "Nairobi"),
+    "ethiopia": ("ADD", "Addis Ababa"),
+    "nigeria": ("LOS", "Lagos"),
+    "south africa": ("JNB", "Johannesburg"),
     "australia": ("SYD", "Sydney"),
+    "new zealand": ("AKL", "Auckland"),
     "canada": ("YYZ", "Toronto"),
     "turkey": ("IST", "Istanbul"),
     "türkiye": ("IST", "Istanbul"),
     "thailand": ("BKK", "Bangkok"),
+    "vietnam": ("SGN", "Ho Chi Minh City"),
+    "indonesia": ("CGK", "Jakarta"),
+    "philippines": ("MNL", "Manila"),
+    "malaysia": ("KUL", "Kuala Lumpur"),
     "china": ("PEK", "Beijing"),
+    "taiwan": ("TPE", "Taipei"),
+    "hong kong": ("HKG", "Hong Kong"),
     "south korea": ("ICN", "Seoul"),
     "korea": ("ICN", "Seoul"),
     "brazil": ("GRU", "Sao Paulo"),
     "mexico": ("MEX", "Mexico City"),
+    "peru": ("LIM", "Lima"),
+    "colombia": ("BOG", "Bogota"),
+    "chile": ("SCL", "Santiago"),
+    "argentina": ("EZE", "Buenos Aires"),
+    "costa rica": ("SJO", "San Jose"),
+    "cuba": ("HAV", "Havana"),
+    "jamaica": ("MBJ", "Montego Bay"),
+    "dominican republic": ("PUJ", "Punta Cana"),
     "netherlands": ("AMS", "Amsterdam"),
     "switzerland": ("ZRH", "Zurich"),
     "singapore": ("SIN", "Singapore"),
@@ -160,7 +201,15 @@ def _parse_month_bounds(
         year, month = int(ym.group(1)), int(ym.group(2))
         if 1 <= month <= 12:
             last_day = calendar.monthrange(year, month)[1]
-            return datetime(year, month, 1), datetime(year, month, last_day)
+            start = datetime(year, month, 1)
+            end = datetime(year, month, last_day)
+            if end < now and year == now.year:
+                year = now.year + 1
+                last_day = calendar.monthrange(year, month)[1]
+                start, end = datetime(year, month, 1), datetime(year, month, last_day)
+            if start < now <= end:
+                start = now
+            return start, end
 
     lower = text.lower()
     year_match = re.search(r"\b(20\d{2})\b", text)
@@ -177,6 +226,11 @@ def _parse_month_bounds(
             last_day = calendar.monthrange(year, month_num)[1]
             start = datetime(year, month_num, 1)
             end = datetime(year, month_num, last_day)
+            if end < now and year == now.year:
+                year = now.year + 1
+                last_day = calendar.monthrange(year, month_num)[1]
+                start = datetime(year, month_num, 1)
+                end = datetime(year, month_num, last_day)
             if start < now <= end:
                 start = now
             return start, end
@@ -382,6 +436,18 @@ def _resolve_search_window(params: dict, today: datetime | None = None) -> dict:
     else:
         return {"kind": "error", "message": "Please specify a starting date or month for the flexible search."}
 
+    if win_end < now:
+        if win_end.year == now.year:
+            win_start = _safe_replace_year(win_start, now.year + 1)
+            win_end = _safe_replace_year(win_end, now.year + 1)
+        else:
+            return {
+                "kind": "error",
+                "message": (
+                    f"The requested travel window ({win_start.strftime('%Y-%m-%d')} to "
+                    f"{win_end.strftime('%Y-%m-%d')}) is in the past."
+                ),
+            }
     if win_start < now:
         win_start = now
     if win_end < win_start:
@@ -597,6 +663,7 @@ async def _wait_for_flight_cards(page, timeout: int = 25, label: str = "flights"
             print(f"[FlightFinder] ⚡ Redirected to Explore page for {label}; aborting card wait.")
             return []
         if "/sorry/" in current_url:
+            print(f"[FlightFinder] ⚠️ Gate URL: {current_url.split('?')[0]}")
             raise RuntimeError("Google Flights presented a traffic verification gate; please try again later.")
 
         cards = await page.query_selector_all("li.pIav2d")
@@ -709,7 +776,7 @@ class _HeadlessFlightRunner:
             self._pw = await async_playwright().start()
         self._browser = await self._pw.chromium.launch(
             headless=True,
-            args=["--no-sandbox", "--disable-setuid-sandbox"],
+            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-blink-features=AutomationControlled"],
         )
         return self._browser
 
