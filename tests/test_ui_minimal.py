@@ -436,6 +436,39 @@ def test_maximize_to_unmaximize_to_sphere_lifecycle(qapp):
     win.close()
 
 
+def test_expanded_hud_paints_dark_translucent_backdrop_only_when_expanded(qapp):
+    from PyQt6.QtGui import QImage
+
+    win = MainWindow()
+    win.show()
+    qapp.processEvents()
+
+    def _render_pixel(x: int, y: int):
+        img = QImage(win.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        win.render(img)
+        return img.pixelColor(x, y)
+
+    # Default compact spherical mode must remain completely transparent in corners
+    assert win._hud_expanded is False
+    compact_corner = _render_pixel(2, 2)
+    assert compact_corner.alpha() == 0
+
+    # Expanded HUD mode paints COSMIC dark translucent backdrop (#0D0F17D1 ~ alpha 209)
+    win.set_hud_expanded(True)
+    qapp.processEvents()
+    expanded_px = _render_pixel(win.width() // 2, 2)
+    assert 150 < expanded_px.alpha() < 255
+    assert expanded_px.lightness() < 50
+
+    # Collapsing back to spherical mode clears the backdrop completely
+    win.set_hud_expanded(False)
+    qapp.processEvents()
+    collapsed_corner = _render_pixel(2, 2)
+    assert collapsed_corner.alpha() == 0
+    win.close()
+
+
 
 
 
