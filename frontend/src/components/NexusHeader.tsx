@@ -17,7 +17,7 @@ export const NexusHeader: React.FC<NexusHeaderProps> = ({
 }) => {
   return (
     <header className="sticky top-0 z-40 border-b border-sky-900/30 bg-[#06090F]/90 backdrop-blur-xl px-4 py-3">
-      <div className="max-w-6xl mx-auto flex items-center justify-between">
+      <div className="max-w-7xl mx-auto flex items-center justify-between">
         {/* Terminal Title & Orion Logo */}
         <div className="flex items-center space-x-3">
           <OrionLogo size={30} />

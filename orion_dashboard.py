@@ -104,6 +104,20 @@ actions.stock_actions.open_dashboard = lambda: None
 from actions.stock_actions import get_stock_analysis, ensure_llm_connected
 from actions.web_search import _ddg_search, _format_ddg
 from or_client import client
+from actions.flight_tracker import (
+    cancel_flight_tracker,
+    cancel_flight_tracker_by_id,
+    list_flight_trackers_structured,
+)
+from dashboard_assistant import (
+    MAX_MESSAGE_LEN,
+    get_capabilities_payload,
+    get_poll_status,
+    get_task_status,
+    handle_chat as handle_assistant_chat,
+    reset_session as reset_assistant_session,
+    start_poll_trackers_task,
+)
 
 
 def get_or_create_token() -> str:
@@ -2372,7 +2386,33 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(e)}, status=500)
             return
 
-        # API: Web Search
+        # API: Guided Assistant Capabilities & Task Status & Flight Trackers (GET)
+        if path == "/api/assistant/capabilities":
+            try:
+                self._send_json(get_capabilities_payload())
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=500)
+            return
+
+        if path == "/api/assistant/task":
+            task_id = qs.get("id", [""])[0].strip()
+            task = get_task_status(task_id)
+            if not task:
+                self._send_json({"error": "Task not found"}, status=404)
+                return
+            self._send_json(task)
+            return
+
+        if path == "/api/flights/trackers":
+            include_expired = qs.get("include_expired", ["0"])[0].lower() in ("1", "true", "yes")
+            try:
+                trackers = list_flight_trackers_structured(include_expired=include_expired)
+                self._send_json({"trackers": trackers, "poll_status": get_poll_status()})
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=500)
+            return
+
+        # API: Web Search (backward compatible)
         if path == "/api/search":
             q = qs.get("q", [""])[0].strip()
             if not q:
@@ -2426,6 +2466,49 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"query": q, "result": clean_ans or ans or search_snippets})
             except Exception as e:
                 self._send_json({"error": str(e)}, status=500)
+            return
+
+        # API: Guided Orion Assistant Chat & Reset & Flight Trackers (POST)
+        if path == "/api/assistant/chat":
+            session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
+            message = str(body.get("message") or "")[:MAX_MESSAGE_LEN]
+            action = body.get("action") if isinstance(body.get("action"), dict) else None
+            if not message.strip() and not action:
+                self._send_json({"error": "Provide a message or action."}, status=400)
+                return
+            try:
+                res = handle_assistant_chat(session_id=session_id, message=message, action=action)
+                self._send_json(res)
+            except Exception as e:
+                self._send_json({"status": "error", "assistant_state": "error", "message": f"Assistant error: {e}"}, status=500)
+            return
+
+        if path == "/api/assistant/reset":
+            session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
+            reset_assistant_session(session_id)
+            self._send_json({"ok": True, "session_id": session_id})
+            return
+
+        if path == "/api/flights/trackers/cancel":
+            tid = str(body.get("tracker_id") or "").strip()
+            if tid:
+                res = cancel_flight_tracker_by_id(tid)
+                self._send_json(res, status=200 if res.get("ok") else 404)
+                return
+            origin = str(body.get("origin") or "").strip()
+            destination = str(body.get("destination") or "").strip()
+            msg = cancel_flight_tracker(origin=origin, destination=destination)
+            self._send_json({"ok": "Stopped" in msg, "message": msg})
+            return
+
+        if path == "/api/flights/trackers/poll":
+            session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
+            tid = str(body.get("tracker_id") or "").strip() or None
+            try:
+                res = start_poll_trackers_task(session_id=session_id, tracker_id=tid)
+                self._send_json(res)
+            except Exception as e:
+                self._send_json({"status": "error", "message": str(e)}, status=500)
             return
 
         self._send_json({"error": "Not Found"}, status=404)
@@ -2796,6 +2879,49 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"status": "stopped"})
             return
 
+
+        # API: Guided Orion Assistant Chat & Reset & Flight Trackers (POST)
+        if path == "/api/assistant/chat":
+            session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
+            message = str(body.get("message") or "")[:MAX_MESSAGE_LEN]
+            action = body.get("action") if isinstance(body.get("action"), dict) else None
+            if not message.strip() and not action:
+                self._send_json({"error": "Provide a message or action."}, status=400)
+                return
+            try:
+                res = handle_assistant_chat(session_id=session_id, message=message, action=action)
+                self._send_json(res)
+            except Exception as e:
+                self._send_json({"status": "error", "assistant_state": "error", "message": f"Assistant error: {e}"}, status=500)
+            return
+
+        if path == "/api/assistant/reset":
+            session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
+            reset_assistant_session(session_id)
+            self._send_json({"ok": True, "session_id": session_id})
+            return
+
+        if path == "/api/flights/trackers/cancel":
+            tid = str(body.get("tracker_id") or "").strip()
+            if tid:
+                res = cancel_flight_tracker_by_id(tid)
+                self._send_json(res, status=200 if res.get("ok") else 404)
+                return
+            origin = str(body.get("origin") or "").strip()
+            destination = str(body.get("destination") or "").strip()
+            msg = cancel_flight_tracker(origin=origin, destination=destination)
+            self._send_json({"ok": "Stopped" in msg, "message": msg})
+            return
+
+        if path == "/api/flights/trackers/poll":
+            session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
+            tid = str(body.get("tracker_id") or "").strip() or None
+            try:
+                res = start_poll_trackers_task(session_id=session_id, tracker_id=tid)
+                self._send_json(res)
+            except Exception as e:
+                self._send_json({"status": "error", "message": str(e)}, status=500)
+            return
 
         self._send_json({"error": "Not Found"}, status=404)
 

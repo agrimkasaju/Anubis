@@ -8,6 +8,12 @@ import {
   JobContactsResponse,
   SimplifyUploadResult,
   SimplifyStatus,
+  AssistantCapabilitiesResponse,
+  AssistantChatResponse,
+  AssistantTaskResponse,
+  AssistantAction,
+  FlightTrackerItem,
+  FlightPollStatus,
 } from '../types/orion';
 
 export async function fetchPendingJob(): Promise<JobPendingResponse> {
@@ -367,5 +373,99 @@ export async function retrySimplifyUpload(reqBody: {
   });
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(payload.error || `Failed to upload to Simplify (${res.status})`);
+  return payload;
+}
+
+export async function fetchAssistantCapabilities(): Promise<AssistantCapabilitiesResponse> {
+  const token = getStoredToken();
+  const url = token ? `/api/assistant/capabilities?token=${encodeURIComponent(token)}` : '/api/assistant/capabilities';
+  const res = await fetch(url, { headers: getAuthHeaders() });
+  if (!res.ok) throw new Error(`Failed to load assistant capabilities (${res.status})`);
+  return res.json();
+}
+
+export async function sendAssistantChat(reqBody: {
+  session_id: string;
+  message?: string;
+  action?: AssistantAction;
+}): Promise<AssistantChatResponse> {
+  const token = getStoredToken();
+  const url = token ? `/api/assistant/chat?token=${encodeURIComponent(token)}` : '/api/assistant/chat';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify(reqBody),
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(payload.message || payload.error || `Assistant error (${res.status})`);
+  return payload;
+}
+
+export async function pollAssistantTask(taskId: string): Promise<AssistantTaskResponse> {
+  const token = getStoredToken();
+  const params = new URLSearchParams({ id: taskId });
+  if (token) params.set('token', token);
+  const res = await fetch(`/api/assistant/task?${params.toString()}`, { headers: getAuthHeaders() });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(payload.error || `Task status error (${res.status})`);
+  return payload;
+}
+
+export async function resetAssistantSession(sessionId: string): Promise<{ ok: boolean }> {
+  const token = getStoredToken();
+  const url = token ? `/api/assistant/reset?token=${encodeURIComponent(token)}` : '/api/assistant/reset';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ session_id: sessionId }),
+  });
+  if (!res.ok) throw new Error(`Failed to reset assistant session (${res.status})`);
+  return res.json();
+}
+
+export async function fetchFlightTrackers(includeExpired = false): Promise<{
+  trackers: FlightTrackerItem[];
+  poll_status: FlightPollStatus;
+}> {
+  const token = getStoredToken();
+  const params = new URLSearchParams();
+  if (includeExpired) params.set('include_expired', '1');
+  if (token) params.set('token', token);
+  const qs = params.toString();
+  const res = await fetch(`/api/flights/trackers${qs ? `?${qs}` : ''}`, { headers: getAuthHeaders() });
+  if (!res.ok) throw new Error(`Failed to load trackers (${res.status})`);
+  return res.json();
+}
+
+export async function cancelFlightTrackerApi(reqBody: {
+  tracker_id?: string;
+  origin?: string;
+  destination?: string;
+}): Promise<{ ok: boolean; message?: string }> {
+  const token = getStoredToken();
+  const url = token ? `/api/flights/trackers/cancel?token=${encodeURIComponent(token)}` : '/api/flights/trackers/cancel';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify(reqBody),
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(payload.message || payload.error || `Failed to cancel tracker (${res.status})`);
+  return payload;
+}
+
+export async function pollFlightTrackersApi(reqBody: {
+  session_id: string;
+  tracker_id?: string;
+}): Promise<AssistantChatResponse> {
+  const token = getStoredToken();
+  const url = token ? `/api/flights/trackers/poll?token=${encodeURIComponent(token)}` : '/api/flights/trackers/poll';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify(reqBody),
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(payload.message || payload.error || `Failed to poll trackers (${res.status})`);
   return payload;
 }

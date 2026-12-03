@@ -3,7 +3,7 @@ import { NexusHeader } from './components/NexusHeader';
 import { JobBridgeCard } from './components/JobBridgeCard';
 import { JobPipelineCard } from './components/JobPipelineCard';
 import { JobHistoryCard } from './components/JobHistoryCard';
-import { QuickSearchCard } from './components/QuickSearchCard';
+import { OrionAssistantPanel } from './components/OrionAssistantPanel';
 import { StockIntelligenceCard } from './components/StockIntelligenceCard';
 import { SystemStatusCard } from './components/SystemStatusCard';
 import { AuthModal } from './components/AuthModal';
@@ -101,9 +101,9 @@ export const App: React.FC = () => {
       />
 
       {/* Main Responsive Grid Layout */}
-      <main className="max-w-6xl mx-auto w-full p-3 sm:p-5 md:p-6 flex-1 grid grid-cols-1 md:grid-cols-12 gap-5 md:gap-6">
-        {/* Left Column (7 cols on desktop): Job Automation & AI Search */}
-        <div className="md:col-span-7 flex flex-col space-y-5 md:space-y-6">
+      <main className="max-w-7xl mx-auto w-full p-3 sm:p-5 md:p-6 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6">
+        {/* Left Column (7 cols on desktop): Job Automation */}
+        <div className="lg:col-span-7 flex flex-col space-y-5 lg:space-y-6">
           <JobBridgeCard
             pendingBridge={pendingBridge}
             isLoading={isBridgeLoading}
@@ -118,12 +118,12 @@ export const App: React.FC = () => {
           <JobHistoryCard
             onHistoryChange={refreshFeeds}
           />
-
-          <QuickSearchCard />
         </div>
 
-        {/* Right Column (5 cols on desktop): Stock Intelligence & Telemetry */}
-        <div className="md:col-span-5 flex flex-col space-y-5 md:space-y-6">
+        {/* Right Column (5 cols on desktop): Orion Assistant (top), Stock Intelligence & Telemetry */}
+        <div className="lg:col-span-5 flex flex-col space-y-5 lg:space-y-6">
+          <OrionAssistantPanel isAuthed={Boolean(token)} />
+
           <StockIntelligenceCard />
 
           <SystemStatusCard meta={systemMeta} />

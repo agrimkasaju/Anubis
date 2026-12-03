@@ -500,3 +500,97 @@ async def test_scrape_cards_on_page_scans_beyond_top_5_and_waits_for_return_tran
     )
     assert outbound[0]["price"] == "$1054"
     assert returning[0]["price"] == "$1054"
+
+
+def test_flight_finder_structured_never_opens_host_browser_and_tracks_by_id(tmp_path, monkeypatch):
+    cache_file = tmp_path / "last_flight_search.json"
+    trackers_file = tmp_path / "flight_trackers.json"
+    lock_file = tmp_path / ".flight_trackers.lock"
+    monkeypatch.setattr(ff, "LAST_SEARCH_CACHE_PATH", cache_file)
+    monkeypatch.setattr(ft, "TRACKERS_FILE", trackers_file)
+    monkeypatch.setattr(ft, "TRACKERS_LOCK_FILE", lock_file)
+
+    browser_calls = []
+    monkeypatch.setattr(ff, "_open_url_in_browser", lambda u: browser_calls.append(u) or True)
+
+    fake_scan = {
+        "status": "success",
+        "origin": "Ottawa",
+        "destination": "Dubai",
+        "trip_type": "round_trip",
+        "window_start": "2026-12-09",
+        "window_end": "2026-12-31",
+        "currency": "CAD",
+        "durations": [
+            {
+                "trip_days": 14,
+                "daily_fares": {"2026-12-09": 1707},
+                "price_min": 1707,
+                "price_low_ceiling": 1950,
+                "price_median": 1850,
+                "price_max": 2400,
+                "top_dates": [{"date": "2026-12-09", "return_date": "2026-12-23", "grid_price": 1707}],
+                "verified_best": {
+                    "date": "2026-12-09",
+                    "return_date": "2026-12-23",
+                    "price": "$1707",
+                    "price_int": 1707,
+                    "airline": "Qatar Airways",
+                    "stops": 1,
+                    "duration": "17 hr 20 min",
+                    "separate_tickets": False,
+                    "outbound": [{"airline": "Qatar Airways", "departure": "6:00 PM", "arrival": "8:00 PM", "duration": "17 hr 20 min", "stops": 1, "price": "$1707"}],
+                    "returning": [{"airline": "Qatar Airways", "departure": "2:00 AM", "arrival": "11:00 AM", "duration": "18 hr", "stops": 1, "price": "$1707"}],
+                    "page_url": "https://www.google.ca/travel/flights?q=ottawa+dubai",
+                },
+            }
+        ],
+    }
+    monkeypatch.setattr(ff, "scan_flexible_range_headless", lambda **kw: fake_scan)
+    monkeypatch.setattr(ft, "scan_flexible_range_headless", lambda **kw: fake_scan)
+    monkeypatch.setattr(ft, "sync_price_drop_to_calendar", lambda **kw: (True, ""))
+
+    res = ff.flight_finder_structured(
+        {
+            "origin": "Ottawa",
+            "destination": "Dubai",
+            "mode": "range",
+            "search_month": "December 2026",
+            "trip_type": "round_trip",
+            "trip_days": 14,
+            "open_browser": True,
+        },
+        allow_open_browser=False,
+    )
+    assert res["status"] == "ok"
+    assert res["mode"] == "range"
+    assert res["best_option"]["price"] == "$1707"
+    assert res["page_url"].startswith("https://www.google.ca/travel/flights")
+    assert browser_calls == []
+
+    # Cached open_browser lookup with allow_open_browser=False also never opens browser
+    cached_res = ff.flight_finder_structured({"mode": "open_browser"}, allow_open_browser=False)
+    assert cached_res["status"] == "cached"
+    assert cached_res["best_option"]["price"] == "$1707"
+    assert browser_calls == []
+
+    # Add flexible tracker, list structured, and cancel by ID
+    add_res = ft.add_flight_tracker(
+        origin="Ottawa",
+        destination="Dubai",
+        mode="flexible",
+        search_month="December 2026",
+        trip_type="round_trip",
+        trip_days=14,
+    )
+    assert add_res["status"] == "success"
+    tid = add_res["tracker"]["id"]
+
+    listed = ft.list_flight_trackers_structured()
+    assert len(listed) == 1
+    assert listed[0]["id"] == tid
+    assert listed[0]["lowest_seen_price"] == 1707
+
+    cancel_res = ft.cancel_flight_tracker_by_id(tid)
+    assert cancel_res["ok"] is True
+    assert ft.list_flight_trackers_structured() == []
