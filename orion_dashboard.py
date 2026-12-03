@@ -91,6 +91,7 @@ from job_approval import (
 from outreach_discovery import (
     discover_contacts_for_job,
     reprocess_cached_contacts,
+    resolve_effective_location,
     OutreachDiscoveryError,
 )
 
@@ -2618,7 +2619,25 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": False, "error": "Applied job not found"}, status=404)
                     return
 
-                if not force_refresh and entry.get("outreach_cached_at") is not None:
+                raw_loc = (entry.get("location") or body.get("location") or "").strip()
+                effective_loc = resolve_effective_location(
+                    raw_loc,
+                    apply_url=entry.get("apply_url") or "",
+                    description_excerpt=entry.get("description_excerpt") or "",
+                )
+                placeholder_locs = {"", "n/a", "remote / specified", "anywhere", "all"}
+                location_upgraded = (
+                    raw_loc.lower() in placeholder_locs
+                    and bool(effective_loc)
+                    and effective_loc.lower() not in placeholder_locs
+                )
+
+                if (
+                    not force_refresh
+                    and not location_upgraded
+                    and entry.get("outreach_cached_at") is not None
+                    and (entry.get("contacts") or [])
+                ):
                     schema_ver = int(entry.get("outreach_schema_version") or 1)
                     if schema_ver < 2:
                         migrated = reprocess_cached_contacts(entry)
@@ -2629,10 +2648,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                             outreach_emails=migrated.get("outreach_emails") or [],
                             outreach_schema_version=int(migrated.get("outreach_schema_version") or 2),
                             preserve_cached_at=True,
+                            location=effective_loc or None,
                         )
                         self._send_json({
                             "ok": True,
                             "job_key": entry["job_key"],
+                            "location": effective_loc or entry.get("location"),
                             "company_domain": migrated.get("company_domain"),
                             "outreach_cached_at": entry["outreach_cached_at"],
                             "outreach_emails": migrated.get("outreach_emails") or [],
@@ -2645,6 +2666,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     self._send_json({
                         "ok": True,
                         "job_key": entry["job_key"],
+                        "location": effective_loc or entry.get("location"),
                         "company_domain": entry.get("company_domain"),
                         "outreach_cached_at": entry["outreach_cached_at"],
                         "outreach_emails": entry.get("outreach_emails") or [],
@@ -2670,9 +2692,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     discovered = discover_contacts_for_job(
                         company=entry.get("company", ""),
                         title=entry.get("title", ""),
-                        location=entry.get("location", "") or body.get("location", ""),
+                        location=effective_loc,
                         apply_url=entry.get("apply_url", ""),
                         team_keywords=entry.get("team_keywords") or [],
+                        description_excerpt=entry.get("description_excerpt") or "",
                     )
                 except OutreachDiscoveryError as exc:
                     self._send_json(
@@ -2688,20 +2711,27 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     return
 
                 schema_ver = int(discovered.get("outreach_schema_version") or 2)
-                updated = save_job_contacts(
-                    job_key=entry["job_key"],
-                    company_domain=discovered.get("company_domain"),
-                    contacts=discovered.get("contacts") or [],
-                    outreach_emails=discovered.get("outreach_emails") or [],
-                    outreach_schema_version=schema_ver,
-                )
+                discovered_contacts = discovered.get("contacts") or []
+                outreach_emails = discovered.get("outreach_emails") or []
+                persisted_loc = discovered.get("resolved_location") or effective_loc or None
+                updated = None
+                if discovered_contacts:
+                    updated = save_job_contacts(
+                        job_key=entry["job_key"],
+                        company_domain=discovered.get("company_domain"),
+                        contacts=discovered_contacts,
+                        outreach_emails=outreach_emails,
+                        outreach_schema_version=schema_ver,
+                        location=persisted_loc,
+                    )
                 self._send_json({
                     "ok": True,
                     "job_key": entry["job_key"],
+                    "location": persisted_loc or entry.get("location"),
                     "company_domain": discovered.get("company_domain"),
                     "outreach_cached_at": (updated or {}).get("outreach_cached_at") or int(time.time()),
-                    "outreach_emails": discovered.get("outreach_emails") or [],
-                    "contacts": discovered.get("contacts") or [],
+                    "outreach_emails": outreach_emails,
+                    "contacts": discovered_contacts,
                     "outreach_schema_version": schema_ver,
                     "cached": False,
                 })

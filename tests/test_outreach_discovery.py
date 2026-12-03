@@ -164,7 +164,13 @@ def test_discover_reuses_single_conversation_id(tmp_path):
             "structured_output": {
                 "company_domain": "snowflake.com",
                 "public_emails": [],
-                "contacts": [],
+                "contacts": [
+                    {
+                        "name": "Alex Smith",
+                        "role_title": "Software Engineer",
+                        "location": "Menlo Park, CA",
+                    }
+                ],
             },
         }
         return 0, json.dumps(payload), ""
@@ -374,6 +380,7 @@ def test_run_agy_subprocess_uses_hydrogen_medium_without_conflicting_effort(monk
         ("Senior System Software Engineer", False, ("engineer", "Team Engineer")),
         ("Software Engineer", False, ("engineer", "Team Engineer")),
         ("Member of Technical Staff", False, ("engineer", "Team Engineer")),
+        ("Staff Design Validation Product Engineer", False, ("engineer", "Team Engineer")),
         ("Applied AI Research Scientist", False, ("engineer", "Team Engineer")),
     ],
 )
@@ -542,6 +549,145 @@ def test_theorg_city_search_hydrates_current_role_for_toronto():
     assert "Jake Harwood" in by_name
     assert by_name["Jake Harwood"]["category"] == "engineer"
     assert "Dwight Diercks" not in by_name
+
+
+def test_resolve_theorg_slug_fails_fast_on_403():
+    import urllib.error
+
+    err_403 = urllib.error.HTTPError("https://theorg.com/org/micron-technology", 403, "Forbidden", {}, None)
+    with (
+        patch("outreach_discovery._fetch_theorg_next_data", side_effect=err_403),
+        patch("actions.web_search._ddg_search", side_effect=AssertionError("should not fall back to DDG on 403")),
+    ):
+        slug, props = od._resolve_theorg_slug("Micron Technology")
+
+    assert slug is None
+    assert props == {}
+
+
+def test_discover_serializes_shared_conversation_calls(tmp_path):
+    import concurrent.futures
+    import threading
+    import time
+
+    conv_file = tmp_path / "conv_id"
+    lock = threading.Lock()
+    state = {"active": 0, "max_active": 0}
+
+    def fake_run(agy_bin, prompt, conv_id=None):
+        with lock:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        try:
+            time.sleep(0.05)
+            payload = {
+                "conversation_id": "conv-serial-1",
+                "structured_output": {
+                    "company_domain": "example.com",
+                    "public_emails": [],
+                    "contacts": [
+                        {"name": "Jane Doe", "role_title": "Software Engineer", "location": "Boise, ID"}
+                    ],
+                },
+            }
+            return 0, json.dumps(payload), ""
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    with (
+        patch("outreach_discovery.CONV_ID_FILE", conv_file),
+        patch("outreach_discovery.find_agy_binary", return_value="/usr/local/bin/agy"),
+        patch("outreach_discovery._run_agy_subprocess", side_effect=fake_run),
+        patch("outreach_discovery._fetch_theorg_bundle", return_value=([], 0)),
+        patch("outreach_discovery.has_valid_mx", return_value=False),
+    ):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(od.discover_contacts_for_job, "NVIDIA", "SWE Intern", "Santa Clara, CA")
+            f2 = pool.submit(od.discover_contacts_for_job, "Micron Technology", "AI Intern", "Boise, ID")
+            r1 = f1.result(timeout=5)
+            r2 = f2.result(timeout=5)
+
+    assert state["max_active"] == 1
+    assert len(r1["contacts"]) == 1
+    assert len(r2["contacts"]) == 1
+
+
+def test_discover_retries_once_when_first_pass_returns_zero_contacts(tmp_path):
+    conv_file = tmp_path / "conv_id"
+    conv_file.write_text("stale-conv-id", encoding="utf-8")
+    seen_convs = []
+
+    def fake_run(agy_bin, prompt, conv_id=None):
+        seen_convs.append(conv_id)
+        if len(seen_convs) == 1:
+            return 0, json.dumps({
+                "conversation_id": "stale-conv-id",
+                "structured_output": {"company_domain": "micron.com", "public_emails": [], "contacts": []},
+            }), ""
+        return 0, json.dumps({
+            "conversation_id": "fresh-conv-id",
+            "structured_output": {
+                "company_domain": "micron.com",
+                "public_emails": [],
+                "contacts": [
+                    {
+                        "name": "Varun Pavagada Matha",
+                        "role_title": "Staff Design Validation Product Engineer",
+                        "location": "Boise, ID",
+                    }
+                ],
+            },
+        }), ""
+
+    with (
+        patch("outreach_discovery.CONV_ID_FILE", conv_file),
+        patch("outreach_discovery.find_agy_binary", return_value="/usr/local/bin/agy"),
+        patch("outreach_discovery._run_agy_subprocess", side_effect=fake_run),
+        patch("outreach_discovery._fetch_theorg_bundle", return_value=([], 0)),
+        patch("outreach_discovery.has_valid_mx", return_value=False),
+    ):
+        res = od.discover_contacts_for_job("Micron Technology", "Product Development AI Intern", "Boise, ID")
+
+    assert seen_convs == ["stale-conv-id", None]
+    assert len(res["contacts"]) == 1
+    assert res["contacts"][0]["name"] == "Varun Pavagada Matha"
+    assert res["contacts"][0]["category"] == "engineer"
+    assert conv_file.read_text() == "fresh-conv-id"
+
+
+def test_resolve_effective_location_from_workday_url_and_description():
+    assert od.resolve_effective_location(
+        "Remote / Specified",
+        apply_url="https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite/job/Canada-Toronto/Deep-Learning-Software-Engineering-Intern---Summer-2027_JR2028999-1",
+        description_excerpt="Location: Canada, Toronto, Canada We are now looking",
+    ) == "Toronto, Canada"
+
+    assert od.resolve_effective_location(
+        "",
+        apply_url="https://lumentum.wd5.myworkdayjobs.com/LITE/job/USA---CA---San-Jose-Ridder/Internship---Data-Science_JR123",
+    ) == "San Jose, CA, USA"
+
+    assert od.resolve_effective_location(
+        "",
+        apply_url="https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite/job/US-CA-Santa-Clara/AI-Intern_JR2030517",
+    ) == "Santa Clara, CA, US"
+
+    assert od.resolve_effective_location(
+        "",
+        apply_url="https://micron.wd1.myworkdayjobs.com/External/job/Boise-ID---Main-Site/Intern---Product-Development-AI_JR116871",
+    ) == "Boise, ID"
+
+    assert od.resolve_effective_location(
+        "Remote / Specified",
+        apply_url="https://example.com/jobs/1",
+        description_excerpt="Overview: Location: Canada, Toronto, Canada We are now looking",
+    ) == "Toronto, Canada"
+
+    assert od.resolve_effective_location(
+        "Seattle, WA",
+        apply_url="https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite/job/Canada-Toronto/SDE-Intern",
+    ) == "Seattle, WA"
 
 
 def test_reprocess_cached_contacts_upgrades_v1_without_network():
