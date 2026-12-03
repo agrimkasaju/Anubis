@@ -19,6 +19,7 @@ import signal
 import socket
 import subprocess
 import threading
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ SCHEMA_FILE = Path("/tmp/anubis_contact_schema.json")
 CONV_ID_FILE = Path.home() / ".anubis_outreach_conversation_id"
 
 _AGY_SEMAPHORE = threading.BoundedSemaphore(2)
+_CONV_SERIAL_LOCK = threading.Lock()
 
 _LINKEDIN_IN_RE = re.compile(
     r"^https?://(?:[a-z]{2,3}\.)?linkedin\.com/in/([A-Za-z0-9_%-]+)/?(?:\?.*)?$",
@@ -436,7 +438,8 @@ _TEAM_ENGINEER_PATTERNS = (
     r"\bsde\b",
     r"\b(?:applied )?(?:ai|ml|machine learning|deep learning|research) (?:engineer|scientist)\b",
     r"\b(?:systems|platform|infrastructure|backend|front.?end|full.?stack|data|robotics|embedded|firmware|hardware|security|cloud|optics|battery|compiler|founding) engineer\b",
-    r"\b(?:staff|principal|senior|sr\.?|lead|distinguished|fellow)\s+(?:[a-z]+\s+){0,2}(?:engineer|scientist|developer|architect)\b",
+    r"\b(?:staff|principal|senior|sr\.?|lead|distinguished|fellow)\s+(?:[a-z]+\s+){0,4}(?:engineer|scientist|developer|architect)\b",
+    r"\b(?:design|validation|verification|product|test|process|memory|silicon|gpu|cpu|kernel|mlops|devops|site reliability|sre)\s+(?:[a-z]+\s+){0,2}(?:engineer|scientist|developer|architect)\b",
     r"\bsoftware developer\b",
     r"\bresearch engineer\b",
     r"\bresearch scientist\b",
@@ -677,6 +680,122 @@ _CANADA_MARKERS = (
     "waterloo", "kitchener", "markham", "mississauga", "calgary", "ontario",
 )
 _UNVERIFIED_LOC_VALUES = {"unknown", "unverified", "n/a", "none", "global", "anywhere"}
+_PLACEHOLDER_LOCATIONS = {"", "n/a", "remote / specified", "anywhere", "all", "unknown", "none"}
+_WORKDAY_JOB_LOC_RE = re.compile(r"myworkdayjobs\.com/[^/]+/job/([^/?#]+)/", re.IGNORECASE)
+_SITE_BUILDING_WORDS = {"main", "site", "campus", "hq", "building", "bldg", "office", "ridder"}
+_COUNTRY_NAMES = {"canada", "usa", "us", "united states"}
+_REGION_CODES = {
+    "on", "bc", "qc", "ab", "mb", "sk", "ns", "nb",
+    "ca", "wa", "ny", "tx", "ma", "il", "co", "ga", "va", "nc", "or", "az",
+    "pa", "fl", "mi", "ut", "nj", "md", "id", "mn", "oh", "wi", "nv",
+}
+
+
+def _parse_workday_loc_slug(slug: str) -> str:
+    """Convert a Workday URL `/job/<loc-slug>/` segment into `'City, State, Country'`."""
+    raw = (slug or "").strip("/")
+    if not raw:
+        return ""
+
+    if "---" in raw:
+        segments = [s.strip("-") for s in raw.split("---") if s.strip("-")]
+        cleaned_groups: list[str] = []
+        for idx, seg in enumerate(segments):
+            words = [w for w in seg.split("-") if w]
+            # Drop dedicated site-only segment like `Main-Site` unless it's the only segment
+            if idx > 0 and all(w.lower() in _SITE_BUILDING_WORDS for w in words):
+                continue
+            while len(words) > 1 and words[-1].lower() in _SITE_BUILDING_WORDS:
+                words.pop()
+            if not words:
+                continue
+            if len(words) >= 2 and words[-1].lower() in _REGION_CODES and len(cleaned_groups) == 0:
+                cleaned_groups.append(" ".join(words[:-1]))
+                cleaned_groups.append(words[-1].upper())
+            elif len(words) == 1 and words[0].lower() in _REGION_CODES:
+                cleaned_groups.append(words[0].upper())
+            elif len(words) == 1 and words[0].lower() in {"us", "usa"}:
+                cleaned_groups.append(words[0].upper())
+            else:
+                cleaned_groups.append(" ".join(words))
+
+        if not cleaned_groups:
+            return ""
+        if len(cleaned_groups) >= 2 and cleaned_groups[0].lower() in _COUNTRY_NAMES:
+            country = cleaned_groups[0]
+            rest = cleaned_groups[1:]
+            if len(rest) >= 2 and len(rest[0]) == 2 and rest[0].lower() in _REGION_CODES:
+                return ", ".join([*rest[1:], rest[0], country])
+            return ", ".join([*rest, country])
+        return ", ".join(cleaned_groups)
+
+    words = [w for w in raw.split("-") if w]
+    while len(words) > 1 and words[-1].lower() in _SITE_BUILDING_WORDS:
+        words.pop()
+    if not words:
+        return ""
+
+    country = ""
+    if words[0].lower() in _COUNTRY_NAMES:
+        raw_country = words.pop(0)
+        country = raw_country.upper() if raw_country.lower() in {"us", "usa"} else raw_country
+
+    region = ""
+    if words and len(words) >= 2 and words[0].lower() in _REGION_CODES:
+        region = words.pop(0).upper()
+    elif words and len(words) >= 2 and words[-1].lower() in _REGION_CODES:
+        region = words.pop().upper()
+
+    city = " ".join(words).strip()
+    parts = [p for p in (city, region, country) if p]
+    return ", ".join(parts)
+
+
+def resolve_effective_location(
+    location: str = "",
+    apply_url: str = "",
+    description_excerpt: str = "",
+) -> str:
+    """Resolve concrete city/region location from explicit location, Workday apply_url, or description excerpt."""
+    clean_loc = (location or "").strip()
+    if clean_loc.lower() not in _PLACEHOLDER_LOCATIONS:
+        return clean_loc
+
+    if apply_url:
+        m = _WORKDAY_JOB_LOC_RE.search(apply_url)
+        if m:
+            parsed = _parse_workday_loc_slug(m.group(1))
+            if parsed and parsed.lower() not in _PLACEHOLDER_LOCATIONS:
+                return parsed
+
+    if description_excerpt:
+        m_desc = re.search(
+            r"\bLocation\s*:\s*([A-Za-z][A-Za-z0-9 ,./-]{2,60}?)(?:\s+(?:We\b|Our\b|About\b|Role\b|Overview\b|Job\b|Responsibilities\b|Qualifications\b|The\b)|\n|$)",
+            description_excerpt,
+        )
+        if m_desc:
+            raw_tokens = [tok.strip(" .") for tok in m_desc.group(1).split(",") if tok.strip(" .")]
+            deduped: list[str] = []
+            seen_tok: set[str] = set()
+            for tok in raw_tokens:
+                low = tok.lower()
+                if low not in seen_tok:
+                    seen_tok.add(low)
+                    deduped.append(tok)
+            if deduped:
+                if len(deduped) >= 2 and deduped[0].lower() in _COUNTRY_NAMES:
+                    country = deduped[0]
+                    rest = deduped[1:]
+                    if len(rest) >= 2 and rest[0].lower() in _REGION_CODES:
+                        ordered = [*rest[1:], rest[0], country]
+                    else:
+                        ordered = [*rest, country]
+                    return ", ".join(ordered)
+                candidate = ", ".join(deduped)
+                if candidate.lower() not in _PLACEHOLDER_LOCATIONS:
+                    return candidate
+
+    return clean_loc if clean_loc.lower() not in _PLACEHOLDER_LOCATIONS else ""
 
 
 def _is_canada_target(target_location: str) -> bool:
@@ -1213,6 +1332,10 @@ def _resolve_theorg_slug(company: str) -> tuple[str | None, dict[str, Any]]:
             props = _fetch_theorg_next_data(f"https://theorg.com/org/{slug}", timeout=3.5)
             if props.get("__APOLLO_STATE__"):
                 return slug, props
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 429):
+                return None, {}
+            continue
         except Exception:
             continue
 
@@ -1478,6 +1601,7 @@ def discover_contacts_for_job(
     location: str = "",
     apply_url: str = "",
     team_keywords: list[str] | tuple[str, ...] | None = None,
+    description_excerpt: str = "",
 ) -> dict[str, Any]:
     """
     Discover up to 4 LinkedIn contacts (relatable engineers first, plus hiring manager and HR backup)
@@ -1505,10 +1629,15 @@ def discover_contacts_for_job(
 
     try:
         _ensure_sandbox_and_schema()
+        effective_location = resolve_effective_location(
+            location=location,
+            apply_url=apply_url,
+            description_excerpt=description_excerpt,
+        )
         nq = normalize_search_role(clean_title, team_keywords=team_keywords)
         recruiter_hint, domain_hint, loc_hint = _extract_role_and_location_hints(
             clean_title,
-            location,
+            effective_location,
             team_keywords=team_keywords,
         )
         domain_first = nq.domain_terms[0] if nq.domain_terms else "Software"
@@ -1516,7 +1645,7 @@ def discover_contacts_for_job(
         loc_clause = f' in or near "{loc_hint}"'
         region_rule = (
             "STRICTLY EXCLUDE anyone based outside North America (e.g., India, Bangalore, Hyderabad, EMEA, UK, APAC, LATAM)"
-            if _is_north_america_target(location)
+            if _is_north_america_target(effective_location)
             else f'ONLY include contacts based in or near "{loc_hint}" and exclude unrelated regions'
         )
 
@@ -1526,7 +1655,7 @@ def discover_contacts_for_job(
             "Prefer: (1) Staff/Senior/Software/ML/Research Engineers on this team, "
             "(2) Engineering Manager / Research Manager / SDM, and (3) University/Technical Recruiter. "
             "Run at most 3 search_web calls (keep queries simple without `-exclusions` or parentheses): "
-            f'(1) query="{clean_company} {loc_hint} Engineer OR Manager" with domain="theorg.com"; '
+            f'(1) query="{clean_company} {loc_hint} Engineer OR Manager site:theorg.com"; '
             f'(2) query="{clean_company} {loc_hint} {domain_first} Recruiter OR Manager"; '
             f'(3) query="{clean_company} careers recruiting email". '
             "Populate each contact's `team`, `source_url`, `location`, `linkedin_url`, and `match_hook`. "
@@ -1537,52 +1666,81 @@ def discover_contacts_for_job(
             "(d) Populate each contact's `location` with their verified city/state/country (or 'Unknown' if unverified); exclude out-of-region people."
         )
 
-        saved_conv_id = CONV_ID_FILE.read_text(encoding="utf-8").strip() if CONV_ID_FILE.exists() else None
-        returncode, stdout, stderr = _run_agy_subprocess(agy_bin, prompt, conv_id=saved_conv_id)
+        def _run_agy_once(prompt_text: str, use_saved_conv: bool = True) -> dict[str, Any]:
+            with _CONV_SERIAL_LOCK:
+                saved_conv_id = (
+                    CONV_ID_FILE.read_text(encoding="utf-8").strip()
+                    if use_saved_conv and CONV_ID_FILE.exists()
+                    else None
+                )
+                returncode, stdout, stderr = _run_agy_subprocess(agy_bin, prompt_text, conv_id=saved_conv_id)
 
-        # Self-heal if saved conversation expired or hit context limits
-        if returncode != 0 and saved_conv_id:
-            try:
-                CONV_ID_FILE.unlink(missing_ok=True)
-            except Exception:
-                pass
-            returncode, stdout, stderr = _run_agy_subprocess(agy_bin, prompt, conv_id=None)
+                # Self-heal if saved conversation expired or hit context limits
+                if returncode != 0 and saved_conv_id:
+                    try:
+                        CONV_ID_FILE.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    returncode, stdout, stderr = _run_agy_subprocess(agy_bin, prompt_text, conv_id=None)
 
-        if returncode != 0:
-            err_snippet = (stderr or stdout or "").strip()[:200]
-            status = 429 if "429" in err_snippet or "quota" in err_snippet.lower() else 502
-            raise OutreachDiscoveryError(
-                f"agy exited with code {returncode}: {err_snippet}",
-                status_code=status,
-                code="agy_execution_failed",
+                if returncode != 0:
+                    err_snippet = (stderr or stdout or "").strip()[:200]
+                    status = 429 if "429" in err_snippet or "quota" in err_snippet.lower() else 502
+                    raise OutreachDiscoveryError(
+                        f"agy exited with code {returncode}: {err_snippet}",
+                        status_code=status,
+                        code="agy_execution_failed",
+                    )
+
+                new_conv_id = _extract_conversation_id(stdout)
+                if new_conv_id:
+                    try:
+                        CONV_ID_FILE.write_text(new_conv_id, encoding="utf-8")
+                    except Exception:
+                        pass
+
+                return unwrap_agy_json(stdout)
+
+        def _merge_and_process(payload_dict: dict[str, Any], theorg_list: list[dict[str, Any]], org_count: int) -> dict[str, Any]:
+            merged = list(payload_dict.get("contacts") or []) + list(theorg_list)
+            data = dict(payload_dict)
+            data["contacts"] = merged
+            data["_target_title"] = clean_title
+            data["_team_keywords"] = list(nq.team_terms)
+            if org_count:
+                data["_theorg_size"] = org_count
+            return _post_process_payload(
+                data,
+                company=clean_company,
+                location=effective_location,
+                apply_url=apply_url,
             )
 
-        new_conv_id = _extract_conversation_id(stdout)
-        if new_conv_id:
-            try:
-                CONV_ID_FILE.write_text(new_conv_id, encoding="utf-8")
-            except Exception:
-                pass
-
-        raw_payload = unwrap_agy_json(stdout)
+        raw_payload = _run_agy_once(prompt, use_saved_conv=True)
         theorg_contacts, org_size = _fetch_theorg_bundle(
             clean_company,
             clean_title,
-            location,
+            effective_location,
             team_keywords=team_keywords,
         )
-        merged_contacts = list(raw_payload.get("contacts") or []) + list(theorg_contacts)
-        raw_payload["contacts"] = merged_contacts
-        raw_payload["_target_title"] = clean_title
-        raw_payload["_team_keywords"] = list(nq.team_terms)
-        if org_size:
-            raw_payload["_theorg_size"] = org_size
-        return _post_process_payload(
-            raw_payload,
-            company=clean_company,
-            location=location,
-            apply_url=apply_url,
-        )
+        result = _merge_and_process(raw_payload, theorg_contacts, org_size)
+
+        if not result["contacts"]:
+            fallback_prompt = (
+                f'Find up to 6 real, named people at "{clean_company}"{loc_clause} ({region_rule}). '
+                "Prefer Software/Systems/AI/Research Engineers, Engineering Managers, or University/Technical Recruiters. "
+                "Run at most 2 search_web calls (keep queries simple without `-exclusions` or parentheses): "
+                f'(1) query="{clean_company} {loc_hint} Engineer OR Manager site:theorg.com"; '
+                f'(2) query="{clean_company} {loc_hint} Software OR Engineering Manager OR Recruiter". '
+                "Populate each contact's `team`, `source_url`, `location`, `linkedin_url`, and `match_hook`. "
+                "STRICT RULES: ONLY include real people with full first and last names from search results (never Interns or Sales)."
+            )
+            retry_payload = _run_agy_once(fallback_prompt, use_saved_conv=False)
+            result = _merge_and_process(retry_payload, theorg_contacts, org_size)
+
+        if effective_location and effective_location.lower() not in _PLACEHOLDER_LOCATIONS:
+            result["resolved_location"] = effective_location
+        return result
     finally:
         _AGY_SEMAPHORE.release()
 
