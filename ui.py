@@ -914,6 +914,8 @@ class MainWindow(QMainWindow):
     _state_sig = pyqtSignal(str)
     _vitals_sig = pyqtSignal(dict)
     wake_signal = pyqtSignal()
+    _EXPANDED_BG_COLOR = QColor(13, 15, 23, 209)
+    _EXPANDED_BORDER_COLOR = QColor(0, 212, 255, 45)
 
     def __init__(self, face_path: str = ""):
         super().__init__()
@@ -1063,6 +1065,20 @@ class MainWindow(QMainWindow):
         super().hideEvent(event)
         self._sync_idle_state()
 
+    def paintEvent(self, event):
+        if not getattr(self, "_hud_expanded", False):
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        is_full = self.isMaximized() or self.isFullScreen()
+        rect = QRectF(self.rect())
+        if not is_full:
+            rect = rect.adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = 0.0 if is_full else 12.0
+        p.setBrush(self._EXPANDED_BG_COLOR)
+        p.setPen(Qt.PenStyle.NoPen if is_full else QPen(self._EXPANDED_BORDER_COLOR, 1))
+        p.drawRoundedRect(rect, radius, radius)
+
     def set_hud_expanded(self, expanded: bool):
         self._hud_expanded = expanded
         if expanded:
@@ -1087,6 +1103,7 @@ class MainWindow(QMainWindow):
             if not self.isMaximized() and not self.isFullScreen():
                 self.resize(820, 540)
             QTimer.singleShot(60, lambda: self.setMinimumSize(700, 480) if self._hud_expanded else None)
+            self.update()
             self._sync_idle_state()
         else:
             was_max = self.isMaximized() or self.isFullScreen()
@@ -1102,6 +1119,7 @@ class MainWindow(QMainWindow):
                 self.show()
             QTimer.singleShot(20, self._apply_compact_orb_geometry)
             QTimer.singleShot(80, self._apply_compact_orb_geometry)
+            self.update()
             self._sync_idle_state()
 
     def _apply_compact_orb_geometry(self):
@@ -1124,6 +1142,7 @@ class MainWindow(QMainWindow):
         wh = self.windowHandle()
         if wh:
             wh.resize(QSize(300, 300))
+        self.update()
 
     def toggle_hud_state(self):
         self.set_hud_expanded(not self._hud_expanded)
