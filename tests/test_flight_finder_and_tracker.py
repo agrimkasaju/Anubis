@@ -12,16 +12,32 @@ from main import JarvisLive
 
 def test_build_google_flights_url_explicit_one_way_vs_round_trip():
     one_way_url = ff._build_google_flights_url("YOW", "DEL", "2027-09-01", trip_type="one_way")
+    assert one_way_url.startswith("https://www.google.ca/travel/flights")
     assert "One+way+flights+from+YOW+to+DEL+on+2027-09-01" in one_way_url
     assert "returning+" not in one_way_url
-    assert "curr=USD" in one_way_url
+    assert "curr=CAD" in one_way_url
+    assert "gl=CA" in one_way_url
 
     rt_url = ff._build_google_flights_url(
-        "YOW", "DEL", "2027-09-01", return_date="2027-09-15", trip_type="round_trip", currency="CAD"
+        "YOW", "DEL", "2027-09-01", return_date="2027-09-15", trip_type="round_trip", currency="USD"
     )
+    assert rt_url.startswith("https://www.google.ca/travel/flights")
     assert "Flights+from+YOW+to+DEL+on+2027-09-01+returning+2027-09-15" in rt_url
     assert "One+way" not in rt_url
-    assert "curr=CAD" in rt_url
+    assert "curr=USD" in rt_url
+
+
+def test_parse_flight_card_canadian_dollars_and_defaults():
+    cad_card = ff._parse_flight_card(
+        "From 1232 Canadian dollars. 1 stop flight with Air France. Leaves Ottawa at 5:15 PM and arrives Delhi at 12:45 AM. Total duration 22 hr.",
+        "",
+    )
+    assert cad_card["price"] == "$1232"
+    assert cad_card["currency"] == "CAD"
+
+    fallback_card = ff._parse_flight_card("", "5:15 PM - 12:45 AM\n22h\n1 stop\nCA$1,232")
+    assert fallback_card["price"] == "$1,232"
+    assert fallback_card["currency"] == "CAD"
 
 
 def test_normalize_location_and_date_year_rollover():
@@ -160,10 +176,10 @@ def test_open_browser_uses_cached_urls_safely(tmp_path, monkeypatch):
         "date": "2027-09-01",
         "return_date": None,
         "trip_type": "one_way",
-        "price": "$610",
-        "currency": "USD",
-        "airline": "Porter Airlines",
-        "page_url": "https://www.google.com/travel/flights?q=One+way+flights+from+YOW+to+DEL+on+2027-09-01",
+        "price": "$1232",
+        "currency": "CAD",
+        "airline": "Air France",
+        "page_url": "https://www.google.ca/travel/flights?q=One+way+flights+from+YOW+to+DEL+on+2027-09-01&curr=CAD&gl=CA",
     })
     ff._save_search_cache({
         "origin": "YOW",
@@ -171,10 +187,10 @@ def test_open_browser_uses_cached_urls_safely(tmp_path, monkeypatch):
         "date": "2027-09-01",
         "return_date": "2027-09-15",
         "trip_type": "round_trip",
-        "price": "$1232",
-        "currency": "USD",
+        "price": "$1890",
+        "currency": "CAD",
         "airline": "United",
-        "page_url": "https://www.google.com/travel/flights?q=Flights+from+YOW+to+DEL+on+2027-09-01+returning+2027-09-15",
+        "page_url": "https://www.google.ca/travel/flights?q=Flights+from+YOW+to+DEL+on+2027-09-01+returning+2027-09-15&curr=CAD&gl=CA",
     })
 
     opened = []
@@ -183,7 +199,34 @@ def test_open_browser_uses_cached_urls_safely(tmp_path, monkeypatch):
     msg = ff.flight_finder({"origin": "YOW", "destination": "DEL", "open_browser": True, "trip_type": "one_way"})
     assert "one-way" in msg.lower()
     assert "One+way" in opened[0]
+    assert ff._open_url_in_browser("https://www.google.ca/travel/flights?q=test") is True
+    assert ff._open_url_in_browser("https://www.google.com/travel/flights?q=test") is True
     assert ff._open_url_in_browser("https://evil.example.com/") is False
+
+    # Verify mode="open_browser" both without date and with date hint (without calling Playwright scraper)
+    ff._save_search_cache({
+        "origin": "Ottawa",
+        "destination": "Dubai",
+        "date": "2026-12-05",
+        "return_date": "2026-12-12",
+        "trip_type": "round_trip",
+        "is_range": True,
+        "price": "$1730",
+        "currency": "CAD",
+        "airline": "Air Canada",
+        "page_url": "https://www.google.ca/travel/flights?q=Flights+from+Ottawa+to+Dubai+on+2026-12-05+returning+2026-12-12&curr=CAD&gl=CA",
+    })
+    monkeypatch.setattr(ff, "scrape_flights_headless", lambda **kwargs: (_ for _ in ()).throw(AssertionError("Should not scrape")))
+
+    opened.clear()
+    msg2 = ff.flight_finder({"origin": "Ottawa", "destination": "Dubai", "mode": "open_browser"})
+    assert "round-trip" in msg2.lower()
+    assert "2026-12-12" in opened[0]
+
+    opened.clear()
+    msg3 = ff.flight_finder({"origin": "Ottawa", "destination": "Dubai", "mode": "open_browser", "date": "2026-12-05"})
+    assert "round-trip" in msg3.lower()
+    assert "2026-12-12" in opened[0]
 
 
 def test_flight_finder_range_mocked_formats_price_band_and_caches(tmp_path, monkeypatch):
@@ -197,7 +240,7 @@ def test_flight_finder_range_mocked_formats_price_band_and_caches(tmp_path, monk
         "trip_type": "round_trip",
         "window_start": "2027-05-01",
         "window_end": "2027-06-30",
-        "currency": "USD",
+        "currency": "CAD",
         "durations": [
             {
                 "trip_days": 14,
@@ -242,12 +285,13 @@ def test_flight_finder_range_mocked_formats_price_band_and_caches(tmp_path, monk
     )
 
     assert "DEL" in out
-    assert "$1180 to $1220 USD" in out
+    assert "$1180 to $1220 CAD" in out
     assert "2027-05-05" in out and "2027-05-19" in out
     assert "United" in out
     assert len(stages) == 1
     saved = json.loads(cache_path.read_text())
     assert saved["latest"]["price"] == "$1180"
+    assert saved["latest"]["currency"] == "CAD"
 
 
 def test_flexible_and_legacy_flight_tracker_lifecycle(tmp_path, monkeypatch):
@@ -310,7 +354,7 @@ def test_flexible_and_legacy_flight_tracker_lifecycle(tmp_path, monkeypatch):
             "trip_type": "round_trip",
             "window_start": kwargs["window_start"],
             "window_end": kwargs["window_end"],
-            "currency": "USD",
+            "currency": kwargs.get("currency", "CAD"),
             "durations": [{
                 "trip_days": 14,
                 "price_min": p,
@@ -339,11 +383,13 @@ def test_flexible_and_legacy_flight_tracker_lifecycle(tmp_path, monkeypatch):
     assert created["status"] == "success"
     assert created["tracker"]["destination"] == "DEL"
     assert created["tracker"]["mode"] == "flexible"
+    assert created["tracker"]["currency"] == "CAD"
 
     flex_tracker = [t for t in ft.get_active_trackers() if t.get("mode") == "flexible"][0]
     flex_alert = ft.poll_tracker(flex_tracker)
     assert flex_alert is not None
     assert flex_alert["new_price"] == 1120
+    assert "CAD" in flex_alert["spoken_alert"]
     assert "2027-05-05" in flex_alert["spoken_alert"]
 
 
@@ -372,3 +418,85 @@ async def test_jarvis_live_progress_feedback_runs_and_cleans_up():
         assert res == "ok"
         assert "[FlightFinder] Stage 1" in logs
         assert cue_mock.call_count >= 1
+
+
+@pytest.mark.asyncio
+async def test_scrape_cards_on_page_scans_beyond_top_5_and_waits_for_return_transition():
+    from unittest.mock import AsyncMock
+
+    # 12 outbound cards (cheapest $1054 at index 10), then 8 returning cards (cheapest $1054 at index 7)
+    out_raw = [
+        {
+            "idx": i,
+            "aria": f"From {1200 + i} Canadian dollars. 1 stop flight with United. Leaves Ottawa at 5:00 PM and arrives Paris at 7:00 AM. Total duration 12 hr.",
+            "txt": "",
+            "has_link": True,
+        }
+        for i in range(12)
+    ]
+    out_raw[10]["aria"] = (
+        "From 1054 Canadian dollars. 1 stop flight with Air Canada. "
+        "Leaves Ottawa at 5:00 PM and arrives Paris at 7:00 AM. Total duration 12 hr."
+    )
+
+    ret_raw = [
+        {
+            "idx": i,
+            "aria": f"From {1086 + i} Canadian dollars. 1 stop flight with Air Canada. Leaves Paris at 12:00 PM and arrives Ottawa at 3:00 PM. Total duration 12 hr.",
+            "txt": "",
+            "has_link": True,
+        }
+        for i in range(8)
+    ]
+    ret_raw[7]["aria"] = (
+        "From 1054 Canadian dollars. 1 stop flight with Air Canada. "
+        "Leaves Paris at 12:05 PM and arrives Ottawa at 1:40 AM. Total duration 19 hr 35 min."
+    )
+
+    state = {"phase": "out"}
+    fake_cards = []
+    for i in range(12):
+        card = MagicMock()
+        link = MagicMock()
+        link.idx = i
+        card.query_selector = AsyncMock(return_value=link)
+        card.scroll_into_view_if_needed = AsyncMock()
+        link_loc = MagicMock()
+        link_loc.scroll_into_view_if_needed = AsyncMock()
+
+        async def _do_click(**kwargs):
+            state["phase"] = "ret"
+            page.url = "https://www.google.ca/travel/flights?q=ret"
+
+        link_loc.click = AsyncMock(side_effect=_do_click)
+        card_loc = MagicMock()
+        inner_loc = MagicMock()
+        inner_loc.first = link_loc
+        card_loc.locator = MagicMock(return_value=inner_loc)
+        card._card_loc = card_loc
+        fake_cards.append(card)
+
+    page = MagicMock()
+    page.url = "https://www.google.ca/travel/flights?q=out"
+    page.goto = AsyncMock()
+    page.query_selector_all = AsyncMock(side_effect=lambda sel: fake_cards if sel == "li.pIav2d" else [])
+    page.query_selector = AsyncMock(return_value=None)
+    page.inner_text = AsyncMock(side_effect=lambda _: "Returning flights" if state["phase"] == "ret" else "Departing flights")
+    loc_group = MagicMock()
+    loc_group.nth = MagicMock(side_effect=lambda idx: fake_cards[idx]._card_loc)
+    page.locator = MagicMock(return_value=loc_group)
+
+    async def fake_eval(script, arg=None):
+        if "el.click()" in script:
+            state["phase"] = "ret"
+            page.url = "https://www.google.ca/travel/flights?q=ret"
+            return None
+        return ret_raw if state["phase"] == "ret" else out_raw
+
+    page.evaluate = AsyncMock(side_effect=fake_eval)
+
+    outbound, returning, _ = await ff._scrape_cards_on_page(
+        page, origin="Ottawa", destination="CDG", date="2026-12-09", return_date="2026-12-23", trip_type="round_trip"
+    )
+    assert outbound[0]["price"] == "$1054"
+    assert returning[0]["price"] == "$1054"

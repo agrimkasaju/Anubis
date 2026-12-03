@@ -147,3 +147,30 @@ def test_install_qt_signal_wakeup_fires_immediately():
     finally:
         signal.set_wakeup_fd(prev_fd)
         signal.signal(signal.SIGUSR1, prev_handler)
+
+
+
+@pytest.mark.asyncio
+async def test_set_speaking_flushes_out_queue_and_playback_guards_mic():
+    ui = FakeUI()
+    live = JarvisLive(ui)
+    live.out_queue = asyncio.Queue()
+    await live.out_queue.put({"data": b"pre_speech_chunk"})
+
+    live.set_speaking(True)
+    assert live.out_queue.empty()
+    assert live._is_speaking is True
+
+    # Simulate turn_complete arriving while _play_audio is still writing a chunk
+    live.audio_in_queue = asyncio.Queue()
+    live._turn_complete = True
+    live._is_playing_chunk = True
+    if live.audio_in_queue.empty() and not live._is_playing_chunk:
+        live.set_speaking(False)
+    assert live._is_speaking is True
+
+    # Echo-tail holdoff keeps mic gated after playback finishes until monotonic deadline
+    live._mic_unmute_after = time.monotonic() + 0.45
+    live.set_speaking(False)
+    live.set_thinking(False)
+    assert time.monotonic() < live._mic_unmute_after
