@@ -273,7 +273,7 @@ def _call_tool(tool: str, parameters: dict, speak: Callable | None) -> str:
                 search_month=parameters.get("search_month"),
                 end_month=parameters.get("end_month"),
                 trip_days=parameters.get("trip_days"),
-                currency=parameters.get("currency", "USD"),
+                currency=parameters.get("currency", "CAD"),
             )
             return res.get("message", "Flight tracker created.")
 

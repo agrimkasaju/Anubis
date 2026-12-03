@@ -25,7 +25,7 @@ DEFAULT_GEMINI_FALLBACK_MODELS = (
 )
 
 # Use a dedicated Live API endpoint for bidiGenerateContent:
-DEFAULT_GEMINI_LIVE_MODEL = "gemini-3.8-live"
+DEFAULT_GEMINI_LIVE_MODEL = "gemini-4-live"
 
 def get_config() -> dict:
     if _CONFIG_PATH.exists():

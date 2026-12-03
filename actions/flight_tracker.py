@@ -93,7 +93,7 @@ def _format_calendar_details(
     destination = tracker.get("destination", "Destination")
     dep_date = tracker.get("best_date") or tracker.get("date", "")
     ret_date = tracker.get("best_return_date") or tracker.get("return_date")
-    currency = tracker.get("currency", "USD")
+    currency = tracker.get("currency", "CAD")
     best_airline = airline or tracker.get("best_airline", "Unknown")
 
     bag_parts = []
@@ -284,7 +284,7 @@ def add_flight_tracker(
     search_month: Optional[str] = None,
     end_month: Optional[str] = None,
     trip_days: Optional[int | str] = None,
-    currency: str = "USD",
+    currency: str = "CAD",
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> dict:
     """Creates and persists a new exact-date or flexible-range flight price tracker."""
@@ -293,7 +293,7 @@ def add_flight_tracker(
 
     norm_origin, _ = _normalize_location(origin)
     norm_dest, dest_note = _normalize_location(destination)
-    curr = (currency or "USD").strip().upper()
+    curr = (currency or "CAD").strip().upper()
 
     is_flexible = bool(
         str(mode or "").strip().lower() == "flexible"
@@ -562,7 +562,7 @@ def poll_tracker(tracker: dict) -> Optional[dict]:
     t_id = tracker["id"]
     tracker_mode = tracker.get("mode", "exact")
     eff_trip_type = tracker.get("trip_type") or ("round_trip" if tracker.get("return_date") else "one_way")
-    curr = tracker.get("currency", "USD")
+    curr = tracker.get("currency", "CAD")
 
     best_date = tracker.get("best_date") or tracker.get("date")
     best_ret_date = tracker.get("best_return_date") or tracker.get("return_date")
@@ -756,7 +756,7 @@ def list_flight_trackers(include_expired: bool = False) -> str:
         if t.get("checked_bags", 0) > 0:
             bags.append(f"{t['checked_bags']} checked")
         bag_str = f" with {', '.join(bags)}" if bags else ""
-        curr = t.get("currency", "USD")
+        curr = t.get("currency", "CAD")
         exp_str = t.get("expires_at", "")[:10]
 
         if t.get("mode") == "flexible":
@@ -838,7 +838,7 @@ def sync_active_trackers_to_calendar() -> str:
     for t in active:
         price = t.get("lowest_seen_price", t.get("baseline_price", 0))
         airline = t.get("best_airline", "Unknown")
-        curr = t.get("currency", "USD")
+        curr = t.get("currency", "CAD")
         ok, _ = sync_price_drop_to_calendar(
             tracker=t,
             price=price,
