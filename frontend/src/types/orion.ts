@@ -174,3 +174,158 @@ export interface JobHistoryResponse {
   applied: JobHistoryItem[];
   skipped: JobHistoryItem[];
 }
+
+export type AssistantOrbState = 'idle' | 'searching' | 'awaiting_followup' | 'success' | 'error';
+
+export interface AssistantAction {
+  type: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface FollowupChip {
+  label: string;
+  message?: string;
+  prefill?: string;
+  action?: AssistantAction;
+}
+
+export interface CapabilityGroup {
+  id: string;
+  title: string;
+  description: string;
+  items: FollowupChip[];
+}
+
+export interface FlightPollStatus {
+  date?: string;
+  completed_slots?: string[];
+  last_poll_timestamp?: string | null;
+  schedule?: string[];
+}
+
+export interface AssistantCapabilitiesResponse {
+  groups: CapabilityGroup[];
+  active_trackers_count: number;
+  poll_status: FlightPollStatus;
+}
+
+export interface FlightTopDate {
+  date: string;
+  return_date?: string | null;
+  grid_price: number;
+}
+
+export interface FlightOptionCard {
+  airline: string;
+  departure: string;
+  arrival: string;
+  duration: string;
+  stops: number;
+  price: string;
+  currency?: string;
+  layover?: string;
+  separate_tickets?: boolean;
+}
+
+export interface FlightSearchCardData {
+  status: string;
+  mode: 'exact' | 'range' | 'cached' | string;
+  summary: string;
+  route?: {
+    origin?: string;
+    destination?: string;
+    route_note?: string | null;
+    horizon_note?: string | null;
+  };
+  search_params?: Record<string, unknown>;
+  price_band?: {
+    min: number;
+    low_ceiling: number;
+    median: number;
+    max: number;
+    currency: string;
+  } | null;
+  best_option?: {
+    date: string;
+    return_date?: string | null;
+    price: string;
+    price_int: number;
+    airline: string;
+    stops: number;
+    duration: string;
+    separate_tickets?: boolean;
+    page_url?: string;
+  } | null;
+  top_dates?: FlightTopDate[];
+  top_options?: FlightOptionCard[];
+  page_url?: string;
+}
+
+export interface FlightTrackerItem {
+  id: string;
+  status: string;
+  mode: 'exact' | 'flexible' | string;
+  trip_type: 'one_way' | 'round_trip' | string;
+  origin: string;
+  destination: string;
+  date: string;
+  return_date?: string | null;
+  window_start?: string;
+  window_end?: string;
+  trip_days?: number | null;
+  best_date?: string;
+  best_return_date?: string | null;
+  baseline_price: number;
+  lowest_seen_price: number;
+  price_drop_total: number;
+  price_band_low?: number | null;
+  price_band_high?: number | null;
+  currency: string;
+  best_airline: string;
+  best_page_url?: string | null;
+  carry_on: number;
+  checked_bags: number;
+  last_polled?: string | null;
+  expires_at: string;
+  history_count: number;
+}
+
+export type AssistantCardPayload =
+  | {
+      type: 'flight_search';
+      data: FlightSearchCardData;
+    }
+  | {
+      type: 'flight_trackers';
+      trackers: FlightTrackerItem[];
+      poll_status?: FlightPollStatus;
+    };
+
+export interface AssistantChatResponse {
+  status: 'completed' | 'running' | 'error' | string;
+  task_id?: string;
+  assistant_state?: AssistantOrbState;
+  latest_progress?: string;
+  message?: string;
+  card?: AssistantCardPayload;
+  followups?: FollowupChip[];
+}
+
+export interface AssistantTaskResponse {
+  task_id: string;
+  status: 'running' | 'completed' | 'error' | string;
+  latest_progress: string;
+  progress_log: string[];
+  elapsed_sec: number;
+  result?: AssistantChatResponse | null;
+  error?: string | null;
+}
+
+export interface AssistantMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  card?: AssistantCardPayload;
+  followups?: FollowupChip[];
+  timestamp: number;
+}
