@@ -1395,7 +1395,8 @@ def _open_url_in_browser(url: str) -> bool:
         return False
 
 
-def _open_cached_flight(params: dict, date_hint: str = "") -> str:
+def _lookup_cached_flight_entry(params: dict, date_hint: str = "") -> tuple[dict | None, str | None]:
+    """Resolves a matching cached flight search entry or builds a direct Google Flights link."""
     cache = _load_search_cache()
     req_type = str(params.get("trip_type") or "").strip().lower().replace("-", "_").replace(" ", "_")
     entry = None
@@ -1426,8 +1427,24 @@ def _open_cached_flight(params: dict, date_hint: str = "") -> str:
         eff_type = "one_way" if (req_type in ("one_way", "oneway") or not ret) else "round_trip"
         curr = str(params.get("currency") or DEFAULT_CURRENCY).strip().upper()
         direct_url = _build_google_flights_url(orig, dest, dep, ret, trip_type=eff_type, currency=curr)
+        return {
+            "origin": orig,
+            "destination": dest,
+            "date": dep,
+            "return_date": ret,
+            "trip_type": eff_type,
+            "currency": curr,
+            "page_url": direct_url,
+        }, direct_url
+
+    return entry, None
+
+
+def _open_cached_flight(params: dict, date_hint: str = "") -> str:
+    entry, direct_url = _lookup_cached_flight_entry(params, date_hint=date_hint)
+    if direct_url and entry:
         if _open_url_in_browser(direct_url):
-            return f"Opened Google Flights for {orig} to {dest} on {dep} in your browser."
+            return f"Opened Google Flights for {entry['origin']} to {entry['destination']} on {entry['date']} in your browser."
         return f"I couldn't launch your browser, sir, but the flight link is: {direct_url}"
 
     if not entry or not entry.get("page_url"):
@@ -1793,6 +1810,410 @@ def _save_to_desktop(content: str, origin: str, destination: str) -> str:
         print(f"[FlightFinder] ⚠️ Could not open text editor: {e}")
 
     return str(filepath)
+
+
+def _parse_common_flight_options(params: dict) -> dict:
+    """Normalizes passenger, cabin, currency, airline, and baggage parameters."""
+    passengers = max(1, int(params.get("passengers") or 1))
+    cabin = str(params.get("cabin") or "economy").strip().lower()
+    if cabin not in _CABIN_CODE:
+        cabin = "economy"
+    currency = str(params.get("currency") or DEFAULT_CURRENCY).strip().upper()
+    if currency not in ("USD", "CAD", "EUR", "GBP", "INR"):
+        currency = DEFAULT_CURRENCY
+    save = bool(params.get("save", False))
+
+    carry_on = max(0, int(params.get("carry_on") or params.get("carryon") or 0))
+    checked_bags = max(0, int(params.get("checked_bags") or params.get("checked_bag") or params.get("checked") or 0))
+    preferred_airline = str(params.get("airline") or "").strip().lower()
+    bags_raw = str(params.get("bags") or "").lower()
+    if "both" in bags_raw:
+        carry_on = max(carry_on, 1)
+        checked_bags = max(checked_bags, 1)
+    elif "carry" in bags_raw:
+        carry_on = max(carry_on, 1)
+    elif "check" in bags_raw:
+        checked_bags = max(checked_bags, 1)
+
+    return {
+        "passengers": passengers,
+        "cabin": cabin,
+        "currency": currency,
+        "save": save,
+        "carry_on": carry_on,
+        "checked_bags": checked_bags,
+        "preferred_airline": preferred_airline,
+    }
+
+
+def flight_finder_structured(
+    parameters: dict,
+    on_progress: Callable[[str], None] | None = None,
+    allow_open_browser: bool = False,
+) -> dict:
+    """Runs exact or flexible flight discovery and returns normalized structured JSON."""
+    params = parameters or {}
+
+    def _emit_progress(msg: str) -> None:
+        if on_progress:
+            try:
+                on_progress(msg)
+            except Exception:
+                pass
+
+    resolved = _resolve_search_window(params)
+    if resolved["kind"] == "open_browser":
+        entry, direct_url = _lookup_cached_flight_entry(params, date_hint=resolved.get("date_hint", ""))
+        if not entry or not entry.get("page_url"):
+            return {
+                "status": "error",
+                "mode": "cached",
+                "summary": "No saved flight search is available yet. Search a route first.",
+                "route": {},
+                "search_params": {},
+                "price_band": None,
+                "best_option": None,
+                "top_dates": [],
+                "top_options": [],
+                "page_url": "",
+            }
+        if allow_open_browser:
+            _open_url_in_browser(entry["page_url"])
+        label = "one-way" if entry.get("trip_type") == "one_way" else "round-trip"
+        date_part = entry.get("date", "") + (f" to {entry['return_date']}" if entry.get("return_date") else "")
+        price_str = str(entry.get("price") or "")
+        curr = entry.get("currency", DEFAULT_CURRENCY)
+        airline = entry.get("airline") or "Google Flights"
+        if direct_url:
+            summary = f"Prepared Google Flights link for {entry['origin']} → {entry['destination']} ({date_part})."
+        else:
+            summary = (
+                f"Last saved {label} search: {entry.get('origin')} → {entry.get('destination')} "
+                f"({date_part}) — {price_str} {curr} on {airline}."
+            )
+        return {
+            "status": "cached",
+            "mode": "cached",
+            "summary": summary,
+            "route": {
+                "origin": entry.get("origin", ""),
+                "destination": entry.get("destination", ""),
+                "raw_origin": entry.get("origin", ""),
+                "raw_destination": entry.get("destination", ""),
+                "route_note": None,
+                "horizon_note": None,
+            },
+            "search_params": {
+                "origin": entry.get("origin", ""),
+                "destination": entry.get("destination", ""),
+                "date": entry.get("date", ""),
+                "return_date": entry.get("return_date"),
+                "trip_type": entry.get("trip_type", "round_trip"),
+                "currency": curr,
+            },
+            "price_band": None,
+            "best_option": {
+                "date": entry.get("date", ""),
+                "return_date": entry.get("return_date"),
+                "price": price_str,
+                "price_int": _price_str_to_int(price_str),
+                "airline": airline,
+                "stops": 0,
+                "duration": "",
+                "separate_tickets": False,
+                "page_url": entry["page_url"],
+            },
+            "top_dates": [],
+            "top_options": [],
+            "page_url": entry["page_url"],
+        }
+
+    if resolved["kind"] in ("clarification_needed", "error"):
+        return {
+            "status": resolved["kind"],
+            "mode": "exact",
+            "summary": resolved["message"],
+            "route": {},
+            "search_params": dict(params),
+            "price_band": None,
+            "best_option": None,
+            "top_dates": [],
+            "top_options": [],
+            "page_url": "",
+        }
+
+    want_open_browser = (
+        bool(params.get("open_browser"))
+        or str(params.get("mode") or "").strip().lower() == "open_browser"
+        or str(params.get("action") or "").strip().lower() == "open_browser"
+    )
+
+    raw_origin = str(params.get("origin") or "").strip()
+    raw_dest = str(params.get("destination") or "").strip()
+    if not raw_origin or not raw_dest:
+        return {
+            "status": "error",
+            "mode": "exact",
+            "summary": "Please provide both origin and destination.",
+            "route": {},
+            "search_params": dict(params),
+            "price_band": None,
+            "best_option": None,
+            "top_dates": [],
+            "top_options": [],
+            "page_url": "",
+        }
+
+    origin, orig_note = _normalize_location(raw_origin)
+    destination, dest_note = _normalize_location(raw_dest)
+    notes_list = [n for n in (orig_note, dest_note) if n]
+    route_note = f"Using primary gateway ({', '.join(notes_list)})." if notes_list else None
+
+    opts = _parse_common_flight_options(params)
+    passengers = opts["passengers"]
+    cabin = opts["cabin"]
+    currency = opts["currency"]
+    carry_on = opts["carry_on"]
+    checked_bags = opts["checked_bags"]
+    preferred_airline = opts["preferred_airline"]
+    bag_log = f" | bags: {carry_on} carry-on, {checked_bags} checked" if (carry_on or checked_bags) else ""
+
+    route_info = {
+        "origin": origin,
+        "destination": destination,
+        "raw_origin": raw_origin,
+        "raw_destination": raw_dest,
+        "route_note": route_note,
+        "horizon_note": resolved.get("horizon_note"),
+    }
+
+    try:
+        if resolved["kind"] == "range":
+            _emit_progress(
+                f"Scanning {origin} → {destination} ({resolved['window_start']} to {resolved['window_end']}){bag_log}..."
+            )
+            scan_res = scan_flexible_range_headless(
+                origin=origin,
+                destination=destination,
+                window_start=resolved["window_start"],
+                window_end=resolved["window_end"],
+                durations=resolved["durations"],
+                trip_type=resolved["trip_type"],
+                passengers=passengers,
+                cabin=cabin,
+                carry_on=carry_on,
+                checked_bags=checked_bags,
+                airline=preferred_airline or None,
+                currency=currency,
+                on_progress=_emit_progress,
+            )
+            spoken = _format_range_spoken(
+                scan_res,
+                route_note=route_note,
+                horizon_note=resolved.get("horizon_note"),
+                carry_on=carry_on,
+                checked_bags=checked_bags,
+            )
+            durations_list = scan_res.get("durations", [])
+            search_params = {
+                "origin": origin,
+                "destination": destination,
+                "mode": "range",
+                "trip_type": resolved["trip_type"],
+                "window_start": resolved["window_start"],
+                "window_end": resolved["window_end"],
+                "search_month": str(params.get("search_month") or ""),
+                "end_month": str(params.get("end_month") or ""),
+                "date": resolved["window_start"],
+                "date_end": resolved["window_end"],
+                "trip_days": resolved["durations"][0] if resolved["durations"] else None,
+                "passengers": passengers,
+                "cabin": cabin,
+                "carry_on": carry_on,
+                "checked_bags": checked_bags,
+                "airline": preferred_airline or None,
+                "currency": currency,
+            }
+            if not durations_list:
+                return {
+                    "status": "error",
+                    "mode": "range",
+                    "summary": spoken,
+                    "route": route_info,
+                    "search_params": search_params,
+                    "price_band": None,
+                    "best_option": None,
+                    "top_dates": [],
+                    "top_options": [],
+                    "page_url": "",
+                }
+
+            best_dur = min(durations_list, key=lambda x: x["verified_best"]["price_int"])
+            vb = best_dur["verified_best"]
+            _save_search_cache({
+                "origin": origin,
+                "destination": destination,
+                "date": vb["date"],
+                "return_date": vb.get("return_date"),
+                "trip_type": resolved["trip_type"],
+                "is_range": True,
+                "price": vb["price"],
+                "currency": currency,
+                "airline": vb["airline"],
+                "page_url": vb.get("page_url", ""),
+            })
+            if allow_open_browser and want_open_browser and vb.get("page_url"):
+                _open_url_in_browser(vb["page_url"])
+
+            pool = vb.get("returning") if (resolved["trip_type"] == "round_trip" and vb.get("returning")) else vb.get("outbound", [])
+            return {
+                "status": "ok",
+                "mode": "range",
+                "summary": spoken,
+                "route": route_info,
+                "search_params": search_params,
+                "price_band": {
+                    "min": best_dur["price_min"],
+                    "low_ceiling": best_dur["price_low_ceiling"],
+                    "median": best_dur["price_median"],
+                    "max": best_dur["price_max"],
+                    "currency": currency,
+                },
+                "best_option": {
+                    "date": vb["date"],
+                    "return_date": vb.get("return_date"),
+                    "price": vb["price"],
+                    "price_int": vb["price_int"],
+                    "airline": vb["airline"],
+                    "stops": vb.get("stops", 0),
+                    "duration": vb.get("duration", ""),
+                    "separate_tickets": bool(vb.get("separate_tickets", False)),
+                    "page_url": vb.get("page_url", ""),
+                },
+                "top_dates": best_dur.get("top_dates", [])[:3],
+                "top_options": (pool or [])[:5],
+                "page_url": vb.get("page_url", ""),
+            }
+
+        # Exact date search
+        date = resolved["date"]
+        return_date = resolved["return_date"]
+        trip_type = resolved["trip_type"]
+
+        _emit_progress(
+            f"Checking {origin} → {destination} ({date}{' to ' + return_date if return_date else ', one-way'}){bag_log}..."
+        )
+        outbound, returning, page_url = scrape_flights_headless(
+            origin=origin,
+            destination=destination,
+            date=date,
+            return_date=return_date,
+            passengers=passengers,
+            cabin=cabin,
+            carry_on=carry_on,
+            checked_bags=checked_bags,
+            airline=preferred_airline or None,
+            trip_type=trip_type,
+            currency=currency,
+        )
+        search_params = {
+            "origin": origin,
+            "destination": destination,
+            "mode": "exact",
+            "trip_type": trip_type,
+            "date": date,
+            "return_date": return_date,
+            "passengers": passengers,
+            "cabin": cabin,
+            "carry_on": carry_on,
+            "checked_bags": checked_bags,
+            "airline": preferred_airline or None,
+            "currency": currency,
+        }
+        if not outbound:
+            return {
+                "status": "error",
+                "mode": "exact",
+                "summary": (
+                    f"I couldn't find any flights for {origin} to {destination} on {date}"
+                    + (f" returning {return_date}" if return_date else "")
+                    + "."
+                ),
+                "route": route_info,
+                "search_params": search_params,
+                "price_band": None,
+                "best_option": None,
+                "top_dates": [],
+                "top_options": [],
+                "page_url": page_url or "",
+            }
+
+        pool = returning if (trip_type == "round_trip" and returning) else outbound
+        priced = [f for f in pool if _price_str_to_int(f.get("price")) < 999999]
+        if preferred_airline and priced:
+            pref = [f for f in priced if preferred_airline in f.get("airline", "").lower()]
+            if pref:
+                priced = pref
+        best_card = min(priced, key=lambda x: _price_str_to_int(x.get("price"))) if priced else outbound[0]
+
+        _save_search_cache({
+            "origin": origin,
+            "destination": destination,
+            "date": date,
+            "return_date": return_date,
+            "trip_type": trip_type,
+            "is_range": False,
+            "price": best_card.get("price", ""),
+            "currency": best_card.get("currency", currency),
+            "airline": best_card.get("airline", ""),
+            "page_url": page_url,
+        })
+        if allow_open_browser and want_open_browser and page_url:
+            _open_url_in_browser(page_url)
+
+        spoken = _format_spoken(
+            outbound, returning, origin, destination, date, return_date, carry_on, checked_bags, trip_type=trip_type
+        )
+        if route_note:
+            spoken = f"{route_note} {spoken}"
+
+        best_price_str = best_card.get("price", "")
+        return {
+            "status": "ok",
+            "mode": "exact",
+            "summary": spoken,
+            "route": route_info,
+            "search_params": search_params,
+            "price_band": None,
+            "best_option": {
+                "date": date,
+                "return_date": return_date,
+                "price": best_price_str,
+                "price_int": _price_str_to_int(best_price_str),
+                "airline": best_card.get("airline", ""),
+                "stops": best_card.get("stops", 0),
+                "duration": best_card.get("duration", ""),
+                "separate_tickets": bool(best_card.get("separate_tickets", False)),
+                "page_url": page_url,
+            },
+            "top_dates": [],
+            "top_options": (pool or outbound)[:5],
+            "page_url": page_url,
+        }
+    except Exception as e:
+        print(f"[FlightFinder] ❌ {e}")
+        return {
+            "status": "error",
+            "mode": "range" if resolved["kind"] == "range" else "exact",
+            "summary": f"Flight search failed: {e}",
+            "route": route_info,
+            "search_params": dict(params),
+            "price_band": None,
+            "best_option": None,
+            "top_dates": [],
+            "top_options": [],
+            "page_url": "",
+        }
 
 
 def flight_finder(

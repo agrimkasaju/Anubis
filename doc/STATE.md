@@ -1,10 +1,10 @@
 # State: O.R.I.O.N Minimalist 3D Visage & Interactive Glassmorphic HUD
 
 ## Current Status
-- **Active Epoch:** Epoch 19 Complete (Flight Finder & Tracker Range Overhaul)
-- **Current Objective:** Completed hang-free progress feedback, explicit one-way URL/DOM/scoring fixes, country gateway & 329-day horizon guards, flexible month/multi-month range scanning with trip-duration clarification, flexible flight_tracker monitoring, and cached browser showcase.
+- **Active Epoch:** Epoch 20 Complete (Orion Dashboard Guided Flight Assistant, Right-Hand Layout & Dual-Ring Spherical Avatar)
+- **Current Objective:** Replaced QuickSearchCard with a guided multi-turn flight/tracker/weather/web assistant docked at the top of the right-hand column above StockIntelligenceCard, wired to `actions/flight_finder.py` and `actions/flight_tracker.py` with async progress polling and a 3D dual-ring spherical Orion avatar.
 - **Current Blockers:** None.
-- **Runtime Environment:** Pop!_OS Linux (COSMIC Desktop, Wayland), Python 3.11, PyQt6, PyOpenGL 3.1.9.
+- **Runtime Environment:** Pop!_OS Linux (COSMIC Desktop, Wayland), Python 3.11, PyQt6, PyOpenGL 3.1.9, React 18 + Vite 5 + Tailwind 3.
 
 ## Component States
 - `config/__init__.py`: Completed & Verified (Configured DEFAULT_GEMINI_MODEL and DEFAULT_GEMINI_LITE_MODEL to `gemini-4-neon` with low thinking level; provided `get_gemini_config` helper to inject ThinkingConfig(thinking_level="low"); preserved existing api_keys.json untouched).

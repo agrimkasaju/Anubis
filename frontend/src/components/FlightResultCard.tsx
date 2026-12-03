@@ -1,0 +1,191 @@
+import React, { useState } from 'react';
+import {
+  Plane,
+  ExternalLink,
+  Calendar,
+  ChevronDown,
+  ChevronUp,
+  Luggage,
+  Clock,
+} from 'lucide-react';
+import { FlightSearchCardData } from '../types/orion';
+
+interface FlightResultCardProps {
+  data: FlightSearchCardData;
+}
+
+function isSafeGoogleFlightsUrl(url?: string | null): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.protocol === 'https:' &&
+      ['www.google.com', 'www.google.ca', 'google.com', 'google.ca'].includes(parsed.hostname.toLowerCase()) &&
+      parsed.pathname.startsWith('/travel/flights')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export const FlightResultCard: React.FC<FlightResultCardProps> = ({ data }) => {
+  const [expanded, setExpanded] = useState(false);
+
+  const origin = data.route?.origin || String(data.search_params?.origin || 'Origin');
+  const destination = data.route?.destination || String(data.search_params?.destination || 'Destination');
+  const best = data.best_option;
+  const currency = data.price_band?.currency || String(data.search_params?.currency || 'CAD');
+  const bookingUrl = best?.page_url || data.page_url;
+  const validBookingUrl = isSafeGoogleFlightsUrl(bookingUrl) ? bookingUrl : null;
+  const carryOn = Number(data.search_params?.carry_on || 0);
+  const checkedBags = Number(data.search_params?.checked_bags || 0);
+  const tripType = String(data.search_params?.trip_type || 'round_trip');
+  const tripDays = data.search_params?.trip_days ? Number(data.search_params.trip_days) : null;
+
+  const stopsLabel = (stops?: number) => {
+    if (stops === undefined || stops === null) return '';
+    if (stops === 0) return 'Nonstop';
+    return `${stops} stop${stops > 1 ? 's' : ''}`;
+  };
+
+  return (
+    <div className="mt-2.5 rounded-xl bg-slate-950/90 border border-cyan-500/30 p-3 space-y-2.5 text-xs font-mono">
+      {/* Route + Verified Fare Header */}
+      <div className="flex items-start justify-between gap-2">
+        <div className="space-y-0.5 min-w-0">
+          <div className="flex items-center space-x-1.5 text-cyan-300 font-bold">
+            <Plane className="w-3.5 h-3.5 flex-shrink-0" />
+            <span className="truncate">
+              {origin} → {destination}
+            </span>
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-950/80 border border-sky-800/60 text-sky-300 uppercase">
+              {tripType === 'one_way' ? 'One-way' : tripDays ? `${tripDays}d RT` : 'Round-trip'}
+            </span>
+          </div>
+          {best?.date && (
+            <div className="flex items-center space-x-1 text-[11px] text-slate-400">
+              <Calendar className="w-3 h-3 text-slate-500 flex-shrink-0" />
+              <span>
+                {best.date}
+                {best.return_date ? ` → ${best.return_date}` : ''}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {best?.price && (
+          <div className="text-right flex-shrink-0">
+            <div className="text-sm font-bold text-emerald-400">
+              {best.price} <span className="text-[10px] text-emerald-300/80">{currency}</span>
+            </div>
+            {best.airline && (
+              <div className="text-[10px] text-slate-400 truncate max-w-[140px]">{best.airline}</div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Meta Pills: Stops, Duration, Bags, Price Band */}
+      <div className="flex flex-wrap gap-1.5 text-[10px]">
+        {best && (best.duration || best.stops !== undefined) && (
+          <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300">
+            <Clock className="w-2.5 h-2.5 text-cyan-400" />
+            <span>
+              {[best.duration, stopsLabel(best.stops)].filter(Boolean).join(' · ')}
+            </span>
+          </span>
+        )}
+        <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300">
+          <Luggage className="w-2.5 h-2.5 text-cyan-400" />
+          <span>
+            {carryOn || checkedBags
+              ? `${carryOn ? `${carryOn} carry-on` : ''}${carryOn && checkedBags ? ', ' : ''}${checkedBags ? `${checkedBags} checked` : ''}`
+              : 'Base fare (0 bags)'}
+          </span>
+        </span>
+        {data.price_band && (
+          <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-cyan-950/40 border border-cyan-800/40 text-cyan-200">
+            Low band: ${data.price_band.min}–${data.price_band.low_ceiling} {currency}
+          </span>
+        )}
+      </div>
+
+      {/* Expandable Runner-Up Dates & Top Options */}
+      {((data.top_dates && data.top_dates.length > 0) || (data.top_options && data.top_options.length > 0)) && (
+        <div>
+          <button
+            type="button"
+            onClick={() => setExpanded((prev) => !prev)}
+            className="flex items-center space-x-1 text-[11px] text-sky-400 hover:text-cyan-300 transition"
+          >
+            {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            <span>{expanded ? 'Hide details' : 'Show cheapest dates & flight options'}</span>
+          </button>
+
+          {expanded && (
+            <div className="mt-2 pt-2 border-t border-slate-800/80 space-y-2">
+              {data.top_dates && data.top_dates.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-500">Top Window Dates</div>
+                  <div className="grid grid-cols-1 gap-1">
+                    {data.top_dates.map((d, idx) => (
+                      <div
+                        key={`${d.date}-${idx}`}
+                        className="flex items-center justify-between px-2 py-1 rounded bg-slate-900/70 border border-slate-800/70 text-[11px]"
+                      >
+                        <span className="text-slate-300">
+                          {d.date}
+                          {d.return_date ? ` → ${d.return_date}` : ''}
+                        </span>
+                        <span className="text-cyan-300 font-bold">
+                          ~${d.grid_price} {currency}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {data.top_options && data.top_options.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-500">Top Flight Options</div>
+                  <div className="space-y-1">
+                    {data.top_options.slice(0, 4).map((opt, idx) => (
+                      <div
+                        key={`${opt.airline}-${idx}`}
+                        className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-slate-900/70 border border-slate-800/70 text-[11px]"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-slate-200 truncate">{opt.airline}</div>
+                          <div className="text-[10px] text-slate-400">
+                            {opt.departure} → {opt.arrival} · {opt.duration} · {stopsLabel(opt.stops)}
+                          </div>
+                        </div>
+                        <span className="text-emerald-300 font-bold flex-shrink-0">{opt.price}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Safe External Booking Link */}
+      {validBookingUrl && (
+        <div className="pt-1">
+          <a
+            href={validBookingUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-cyan-300 text-[11px] font-bold transition"
+          >
+            <span>Open on Google Flights</span>
+            <ExternalLink className="w-3 h-3" />
+          </a>
+        </div>
+      )}
+    </div>
+  );
+};

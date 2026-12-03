@@ -86,3 +86,21 @@
 - [x] Resolve `core/prompt.txt` pre-tool speech contradiction and add flexible-range/clarification/show-me guidance.
 - [x] Add `_run_with_progress_feedback` (HUD stage logging + non-intrusive `paplay` progress cue) and update `TOOL_DECLARATIONS`, `agent/planner.py`, and `agent/executor.py`.
 - [x] Write comprehensive tests in `tests/test_flight_finder_and_tracker.py`, run live Playwright smoke checks, run full pytest suite, and restart `anubis.service`.
+
+---
+
+# Plan (Active): Orion Dashboard Guided Flight Assistant, Right-Hand Layout, and Dual-Ring Spherical Orion Avatar
+
+## Long-Running Task Specification
+- **Task ID:** ANUBIS-DASHBOARD-FLIGHT-SPHERE-2026
+- **Plan Source:** `.claudedocs/plan/20261203/orion_dashboard_flight_assistant_and_sphere_implementation_plan.md`
+- **Objective:** Replace `QuickSearchCard` with an intuitive, guided multi-turn conversational assistant positioned at the top of the right-hand column above `StockIntelligenceCard`, powered by Anubis's existing `flight_finder` and `flight_tracker` engines, and accompanied by a 3D spherical Orion avatar shaped by two opposite-direction diagonal rings instead of particles.
+
+## Execution Epochs
+
+### Epoch 20: Guided Flight Assistant, Right-Hand Layout & Dual-Ring Spherical Avatar
+- [x] Phase 1: Add `flight_finder_structured`, `cancel_flight_tracker_by_id`, `list_flight_trackers_structured`, and locked atomic tracker storage.
+- [x] Phase 2: Build `dashboard_assistant.py` (hybrid router, slot-filling follow-ups, async Playwright task runner, capability catalog) and wire auth-protected routes in `orion_dashboard.py`.
+- [x] Phase 3: Build `orionVisagePaths.ts` and `OrionSphereAvatar.tsx` (obsidian sphere + projected cyan visage + two counter-rotating diagonal rings, zero particles).
+- [x] Phase 4: Build `OrionAssistantPanel.tsx`, `FlightResultCard.tsx`, `FlightTrackersCard.tsx`, move assistant to right column above Stocks in `App.tsx`, remove `QuickSearchCard.tsx`.
+- [x] Phase 5: Write backend + HTTP auth tests, run full pytest suite, build `frontend/dist`, and visually inspect desktop/mobile Playwright screenshots.

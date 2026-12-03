@@ -1,0 +1,1467 @@
+# dashboard_assistant.py
+"""
+Guided conversational assistant engine for the Orion Companion Dashboard.
+Routes natural-language queries and UI quick-reply actions to Anubis's
+flight finder, flight tracker, live weather, and web search capabilities.
+"""
+
+from __future__ import annotations
+
+import calendar
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from actions.flight_finder import (
+    _MONTH_MAP,
+    _parse_date,
+    _parse_month_bounds,
+    _parse_trip_days,
+    _resolve_search_window,
+    flight_finder_structured,
+)
+from actions.flight_tracker import (
+    add_flight_tracker,
+    cancel_flight_tracker,
+    cancel_flight_tracker_by_id,
+    get_active_trackers,
+    list_flight_trackers_structured,
+    poll_all_active_trackers,
+    poll_tracker,
+)
+from actions.web_search import _ddg_search, _format_ddg
+from or_client import FALLBACK_MODEL, client
+
+BASE_DIR = Path(__file__).resolve().parent
+POLL_STATE_FILE = BASE_DIR / "data" / "flight_poll_state.json"
+
+MAX_SESSIONS = 32
+SESSION_TTL_SEC = 3600
+MAX_HISTORY_TURNS = 16
+MAX_TASKS = 24
+TASK_TTL_SEC = 900
+MAX_MESSAGE_LEN = 1000
+
+_FLIGHT_OP_LOCK = threading.Lock()
+
+
+def get_poll_status() -> dict[str, Any]:
+    """Reads flight poller daemon schedule and last poll state."""
+    state = {"date": "", "completed_slots": [], "last_poll_timestamp": None}
+    if POLL_STATE_FILE.exists():
+        try:
+            import json
+            raw = json.loads(POLL_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                state.update(raw)
+        except Exception:
+            pass
+    state["schedule"] = ["17:00", "20:30"]
+    return state
+
+
+def is_safe_google_flights_url(url: str | None) -> bool:
+    """Validates that an external flight booking URL uses HTTPS on Google Flights."""
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+        return (
+            parsed.scheme == "https"
+            and parsed.netloc.lower() in {"www.google.com", "www.google.ca", "google.com", "google.ca"}
+            and parsed.path.startswith("/travel/flights")
+        )
+    except Exception:
+        return False
+
+
+def extract_weather_city(query: str) -> str | None:
+    """Extracts a city name from natural weather queries, if present."""
+    clean_q = (query or "").strip().rstrip("?.! ")
+    if not clean_q:
+        return None
+    for pat in [
+        r"(?:weather\s+(?:in|for|at|like in)?\s*|what(?:'s| is| how's| how is)\s+(?:the\s+)?weather\s+(?:in|for|at|like in)?\s*)(.+)",
+        r"(.+?)\s+weather",
+    ]:
+        m = re.search(pat, clean_q, re.I)
+        if m:
+            raw_city = m.group(1).strip()
+            cleaned = re.sub(
+                r"\b(today|now|currently|right now|outside|this week|tomorrow|like)\b",
+                "",
+                raw_city,
+                flags=re.I,
+            ).strip("?.! ,")
+            if cleaned:
+                return cleaned
+    return None
+
+
+def fetch_live_weather(city: str) -> str | None:
+    """Fetches zero-token live weather text from wttr.in."""
+    try:
+        w_url = (
+            f"https://wttr.in/{urllib.parse.quote(city)}"
+            "?format=%l:+%C,+%t+(Feels+like+%f),+Wind:+%w,+Humidity:+%h"
+        )
+        w_req = urllib.request.Request(w_url, headers={"User-Agent": "curl/8.0"})
+        with urllib.request.urlopen(w_req, timeout=4) as w_res:
+            w_text = w_res.read().decode("utf-8").strip()
+            if w_text and "Unknown location" not in w_text:
+                return f"🌤️ Live Weather for {city.title()}:\n{w_text}"
+    except Exception:
+        pass
+    return None
+
+
+def get_capabilities() -> list[dict[str, Any]]:
+    """Returns curated capability categories and clickable prompts for Orion Dashboard."""
+    return [
+        {
+            "id": "flight_search",
+            "title": "Flight Search",
+            "description": "Live Google Flights fares, flexible month scans, baggage filters, and booking links.",
+            "items": [
+                {
+                    "label": "Cheapest Ottawa → Dubai (this month, 2 wks)",
+                    "message": "Find the cheapest trip from Ottawa to Dubai this month for 2 weeks",
+                },
+                {
+                    "label": "Guided flight search",
+                    "action": {"type": "start_flow", "payload": {"intent": "flight_search"}},
+                },
+                {
+                    "label": "One-way Ottawa → London next month",
+                    "message": "Find one-way flights from Ottawa to London next month",
+                },
+                {
+                    "label": "Show my last flight search",
+                    "action": {"type": "show_last_search", "payload": {}},
+                },
+            ],
+        },
+        {
+            "id": "flight_tracker",
+            "title": "Flight Price Tracker",
+            "description": "Monitor routes for price drops, view saved trackers, or poll fares on demand.",
+            "items": [
+                {
+                    "label": "Track a flight route",
+                    "action": {"type": "start_flow", "payload": {"intent": "flight_track_add"}},
+                },
+                {
+                    "label": "List my active trackers",
+                    "action": {"type": "list_trackers", "payload": {}},
+                },
+                {
+                    "label": "Poll tracked prices now",
+                    "action": {"type": "poll_trackers", "payload": {}},
+                },
+                {
+                    "label": "Stop tracking a flight",
+                    "action": {"type": "start_flow", "payload": {"intent": "flight_track_cancel"}},
+                },
+            ],
+        },
+        {
+            "id": "weather",
+            "title": "Live Weather",
+            "description": "Instant live conditions for any city.",
+            "items": [
+                {
+                    "label": "Weather in Ottawa",
+                    "message": "What's the weather in Ottawa?",
+                },
+            ],
+        },
+        {
+            "id": "web",
+            "title": "Web Intelligence",
+            "description": "Real-time web lookup and concise synthesis.",
+            "items": [
+                {
+                    "label": "Search the web...",
+                    "prefill": "Search the web for ",
+                },
+            ],
+        },
+    ]
+
+
+def get_capabilities_payload() -> dict[str, Any]:
+    """Returns capabilities plus current active tracker count and poller state."""
+    active = get_active_trackers()
+    return {
+        "groups": get_capabilities(),
+        "active_trackers_count": len(active),
+        "poll_status": get_poll_status(),
+    }
+
+
+def _starter_chips() -> list[dict[str, Any]]:
+    return [
+        {"label": "Guided flight search", "action": {"type": "start_flow", "payload": {"intent": "flight_search"}}},
+        {"label": "Track a flight", "action": {"type": "start_flow", "payload": {"intent": "flight_track_add"}}},
+        {"label": "List active trackers", "action": {"type": "list_trackers", "payload": {}}},
+        {"label": "Weather in Ottawa", "message": "What's the weather in Ottawa?"},
+    ]
+
+
+class SessionManager:
+    """Thread-safe bounded in-memory store for multi-turn dashboard chat sessions."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sessions: dict[str, dict[str, Any]] = {}
+
+    def _prune_locked(self, now_ts: float) -> None:
+        expired = [sid for sid, s in self._sessions.items() if now_ts - s["updated_at"] > SESSION_TTL_SEC]
+        for sid in expired:
+            self._sessions.pop(sid, None)
+        while len(self._sessions) > MAX_SESSIONS:
+            oldest_sid = min(self._sessions.items(), key=lambda kv: kv[1]["updated_at"])[0]
+            self._sessions.pop(oldest_sid, None)
+
+    def get_or_create(self, session_id: str) -> dict[str, Any]:
+        sid = (session_id or "default").strip()[:64] or "default"
+        now_ts = time.time()
+        with self._lock:
+            self._prune_locked(now_ts)
+            if sid not in self._sessions:
+                self._sessions[sid] = {
+                    "session_id": sid,
+                    "updated_at": now_ts,
+                    "history": [],
+                    "pending_flow": None,
+                    "last_flight_context": None,
+                }
+            sess = self._sessions[sid]
+            sess["updated_at"] = now_ts
+            return sess
+
+    def append_turn(self, session_id: str, role: str, text: str) -> None:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if not sess:
+                return
+            sess["updated_at"] = time.time()
+            sess["history"].append({"role": role, "text": text[:600]})
+            if len(sess["history"]) > MAX_HISTORY_TURNS:
+                sess["history"] = sess["history"][-MAX_HISTORY_TURNS:]
+
+    def set_pending_flow(self, session_id: str, flow: dict[str, Any] | None) -> None:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess:
+                sess["updated_at"] = time.time()
+                sess["pending_flow"] = flow
+
+    def set_last_flight_context(self, session_id: str, ctx: dict[str, Any] | None) -> None:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess:
+                sess["updated_at"] = time.time()
+                sess["last_flight_context"] = ctx
+
+    def reset(self, session_id: str) -> None:
+        sid = (session_id or "default").strip()[:64] or "default"
+        with self._lock:
+            self._sessions.pop(sid, None)
+
+
+class FlightTaskManager:
+    """Serializes async headless Playwright operations and tracks progress messages."""
+
+    def __init__(self, sessions: SessionManager) -> None:
+        self._sessions = sessions
+        self._lock = threading.Lock()
+        self._tasks: dict[str, dict[str, Any]] = {}
+
+    def _prune_locked(self, now_ts: float) -> None:
+        expired = [tid for tid, t in self._tasks.items() if now_ts - t["created_at"] > TASK_TTL_SEC]
+        for tid in expired:
+            self._tasks.pop(tid, None)
+        while len(self._tasks) > MAX_TASKS:
+            oldest_tid = min(self._tasks.items(), key=lambda kv: kv[1]["created_at"])[0]
+            self._tasks.pop(oldest_tid, None)
+
+    def start_task(
+        self,
+        session_id: str,
+        initial_progress: str,
+        runner_fn: Callable[[Callable[[str], None]], dict[str, Any]],
+    ) -> str:
+        task_id = f"task_{uuid.uuid4().hex[:10]}"
+        now_ts = time.time()
+        with self._lock:
+            self._prune_locked(now_ts)
+            self._tasks[task_id] = {
+                "task_id": task_id,
+                "session_id": session_id,
+                "status": "running",
+                "created_at": now_ts,
+                "latest_progress": initial_progress,
+                "progress_log": [initial_progress],
+                "result": None,
+                "error": None,
+            }
+
+        def _emit(msg: str) -> None:
+            clean = (msg or "").strip()
+            if not clean:
+                return
+            with self._lock:
+                task = self._tasks.get(task_id)
+                if task:
+                    task["latest_progress"] = clean
+                    if not task["progress_log"] or task["progress_log"][-1] != clean:
+                        task["progress_log"].append(clean)
+                        if len(task["progress_log"]) > 25:
+                            task["progress_log"] = task["progress_log"][-25:]
+
+        def _worker() -> None:
+            acquired_immediately = _FLIGHT_OP_LOCK.acquire(blocking=False)
+            if not acquired_immediately:
+                _emit("Waiting for the current flight scan to finish...")
+                _FLIGHT_OP_LOCK.acquire()
+            try:
+                payload = runner_fn(_emit)
+                with self._lock:
+                    task = self._tasks.get(task_id)
+                    if task:
+                        task["status"] = "completed"
+                        task["result"] = payload
+                        if payload.get("message"):
+                            self._sessions.append_turn(session_id, "assistant", payload["message"])
+            except Exception as exc:
+                err_msg = f"Flight operation failed: {exc}"
+                with self._lock:
+                    task = self._tasks.get(task_id)
+                    if task:
+                        task["status"] = "error"
+                        task["error"] = err_msg
+                        task["result"] = {
+                            "status": "error",
+                            "assistant_state": "error",
+                            "message": err_msg,
+                            "followups": _starter_chips(),
+                        }
+            finally:
+                _FLIGHT_OP_LOCK.release()
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        return task_id
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        tid = (task_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            task = self._tasks.get(tid)
+            if not task:
+                return None
+            return {
+                "task_id": task["task_id"],
+                "status": task["status"],
+                "latest_progress": task["latest_progress"],
+                "progress_log": list(task["progress_log"]),
+                "elapsed_sec": round(max(0.0, time.time() - task["created_at"]), 1),
+                "result": task["result"],
+                "error": task["error"],
+            }
+
+
+_SESSIONS = SessionManager()
+_TASKS = FlightTaskManager(_SESSIONS)
+
+
+def _add_months(dt: datetime, months: int) -> datetime:
+    m0 = dt.month - 1 + months
+    year = dt.year + m0 // 12
+    month = (m0 % 12) + 1
+    day = min(dt.day, calendar.monthrange(year, month)[1])
+    return dt.replace(year=year, month=month, day=day)
+
+
+def _parse_route_text(text: str) -> tuple[str | None, str | None]:
+    """Extracts (origin, destination) from phrases like 'from Ottawa to Dubai' or 'YOW -> DXB'."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return None, None
+
+    stop_tail = (
+        r"(?=\s+(?:this|next|in|on|for|around|departing|returning|one[- ]way|round[- ]trip|"
+        r"with|under|by|during|between|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|"
+        r"jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|[?!.,]|$)"
+    )
+
+    patterns = [
+        rf"\bfrom\s+([A-Za-z][A-Za-z\s.\-]{{1,35}}?)\s+(?:to|->|→)\s+([A-Za-z][A-Za-z\s.\-]{{1,35}}?){stop_tail}",
+        rf"^([A-Za-z][A-Za-z\s.\-]{{1,30}}?)\s*(?:->|→|\bto\b)\s*([A-Za-z][A-Za-z\s.\-]{{1,30}}?){stop_tail}",
+    ]
+    for pat in patterns:
+        m = re.search(pat, cleaned, re.I)
+        if m:
+            orig = re.sub(
+                r"^(?:(?:find|search|book|show|get|check|track|monitor|watch)\s+)*(?:(?:the|me|for|a)\s+)*(?:cheapest\s+)?(?:(?:flights?|trips?|tickets?|fly(?:ing)?)\s+)*",
+                "",
+                m.group(1),
+                flags=re.I,
+            ).strip(" ,.-")
+            dest = m.group(2).strip(" ,.-")
+            if orig and dest and orig.lower() != dest.lower():
+                return orig, dest
+    return None, None
+
+
+def _parse_travel_window_text(text: str, today: datetime | None = None) -> dict[str, Any]:
+    """Parses relative or explicit date/month expressions into flight_finder slot fields."""
+    now = (today or datetime.now()).replace(hour=0, minute=0, second=0, microsecond=0)
+    raw = (text or "").strip()
+    lower = raw.lower()
+    slots: dict[str, Any] = {}
+
+    if not raw:
+        return slots
+
+    # Explicit two ISO or month-day dates: "2026-12-10 to 2026-12-24"
+    iso_dates = re.findall(r"\b(20\d{2}-\d{2}-\d{2})\b", raw)
+    if len(iso_dates) >= 2:
+        slots["date"] = iso_dates[0]
+        slots["return_date"] = iso_dates[1]
+        slots["trip_type"] = "round_trip"
+        slots["mode"] = "exact"
+        return slots
+    if len(iso_dates) == 1:
+        slots["date"] = iso_dates[0]
+        slots["mode"] = "exact"
+        return slots
+
+    # Relative month phrases
+    if re.search(r"\bthis\s+month\b", lower):
+        slots["search_month"] = now.strftime("%B %Y")
+        slots["mode"] = "range"
+        return slots
+    if re.search(r"\bnext\s+month\b", lower):
+        nxt = _add_months(now.replace(day=1), 1)
+        slots["search_month"] = nxt.strftime("%B %Y")
+        slots["mode"] = "range"
+        return slots
+    m_in_months = re.search(r"\bin\s+(\d+)\s+months?\b|\b(\d+)\s+months?\s+from\s+now\b", lower)
+    if m_in_months:
+        n_m = int(m_in_months.group(1) or m_in_months.group(2))
+        tgt = _add_months(now.replace(day=1), max(1, min(n_m, 11)))
+        slots["search_month"] = tgt.strftime("%B %Y")
+        slots["mode"] = "range"
+        return slots
+    if re.search(r"\bnext\s+week\b", lower):
+        nxt_w = now + timedelta(days=7)
+        slots["date"] = nxt_w.strftime("%Y-%m-%d")
+        slots["date_end"] = (nxt_w + timedelta(days=7)).strftime("%Y-%m-%d")
+        slots["mode"] = "range"
+        return slots
+
+    # Check exact date with day number e.g. "Dec 19 to Jan 3" or "December 19"
+    month_names_alt = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
+    day_matches = list(re.finditer(rf"\b({month_names_alt})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:\s*,?\s*(20\d{{2}}))?\b", lower))
+    if len(day_matches) >= 2:
+        d1 = _parse_date(day_matches[0].group(0), today=now)
+        d2 = _parse_date(day_matches[1].group(0), today=now)
+        slots["date"] = d1
+        slots["return_date"] = d2
+        slots["trip_type"] = "round_trip"
+        slots["mode"] = "exact"
+        return slots
+    if len(day_matches) == 1:
+        slots["date"] = _parse_date(day_matches[0].group(0), today=now)
+        slots["mode"] = "exact"
+        return slots
+
+    # Month names without day numbers e.g. "May", "May 2027", "May to July"
+    month_only = list(re.finditer(rf"\b({month_names_alt})(?:\s+(20\d{{2}}))?\b", lower))
+    if len(month_only) >= 2:
+        slots["search_month"] = month_only[0].group(0).strip()
+        slots["end_month"] = month_only[1].group(0).strip()
+        slots["mode"] = "range"
+        return slots
+    if len(month_only) == 1:
+        slots["search_month"] = month_only[0].group(0).strip()
+        slots["mode"] = "range"
+        return slots
+
+    return slots
+
+
+def _parse_trip_duration_text(text: str) -> dict[str, Any]:
+    """Parses one-way or round-trip stay length from natural text."""
+    lower = (text or "").lower()
+    slots: dict[str, Any] = {}
+    if re.search(r"\bone[- ]?way\b", lower):
+        slots["trip_type"] = "one_way"
+        slots.pop("trip_days", None)
+        return slots
+
+    days = _parse_trip_days(text)
+    if days:
+        slots["trip_type"] = "round_trip"
+        slots["trip_days"] = days[0]
+    elif re.search(r"\bround[- ]?trip\b", lower):
+        slots["trip_type"] = "round_trip"
+    return slots
+
+
+def _parse_baggage_text(text: str) -> dict[str, Any]:
+    """Parses carry-on / checked bag intentions from natural text."""
+    lower = (text or "").lower()
+    slots: dict[str, Any] = {}
+    if re.search(r"\bboth\b|\bcarry[- ]?on\s+and\s+checked\b", lower):
+        slots["carry_on"] = 1
+        slots["checked_bags"] = 1
+    elif re.search(r"\bcarry[- ]?on\b", lower):
+        m = re.search(r"(\d+)\s+carry[- ]?on", lower)
+        slots["carry_on"] = int(m.group(1)) if m else 1
+    elif re.search(r"\bchecked\b", lower):
+        m = re.search(r"(\d+)\s+checked", lower)
+        slots["checked_bags"] = int(m.group(1)) if m else 1
+    elif re.search(r"\b(no bags|base fare|0 bags|zero bags)\b", lower):
+        slots["carry_on"] = 0
+        slots["checked_bags"] = 0
+    return slots
+
+
+def _regex_extract_intent(message: str, today: datetime | None = None) -> dict[str, Any]:
+    """Deterministic fallback intent & slot extraction when Groq is unavailable."""
+    now = today or datetime.now()
+    lower = (message or "").lower().strip()
+
+    if re.search(r"\b(stop|cancel|remove|delete)\b.*\b(track|tracker|tracking|alert)\b", lower):
+        orig, dest = _parse_route_text(message)
+        return {"intent": "flight_track_cancel", "slots": {"origin": orig, "destination": dest}}
+
+    if re.search(r"\b(list|show|view|check)\b.*\b(trackers|tracking|tracked flights)\b", lower):
+        return {"intent": "flight_track_list", "slots": {}}
+
+    if re.search(r"\b(poll|refresh|update)\b.*\b(trackers|tracked flights|prices)\b", lower):
+        return {"intent": "flight_track_poll", "slots": {}}
+
+    is_track = bool(re.search(r"\b(track|monitor|watch|alert)\b", lower) and re.search(r"\b(flight|flights|trip|fare|price|route|to)\b", lower))
+    orig, dest = _parse_route_text(message)
+    win_slots = _parse_travel_window_text(message, today=now)
+    dur_slots = _parse_trip_duration_text(message)
+    bag_slots = _parse_baggage_text(message)
+
+    is_flight = is_track or bool(
+        re.search(r"\b(flight|flights|fly|flying|cheapest\s+trip|round[- ]?trip|one[- ]?way|airfare|ticket)\b", lower)
+        or (orig and dest and (win_slots or dur_slots))
+    )
+
+    if is_flight:
+        slots: dict[str, Any] = {}
+        if orig:
+            slots["origin"] = orig
+        if dest:
+            slots["destination"] = dest
+        slots.update(win_slots)
+        slots.update(dur_slots)
+        slots.update(bag_slots)
+        return {
+            "intent": "flight_track_add" if is_track else "flight_search",
+            "slots": slots,
+        }
+
+    return {"intent": "web_search", "slots": {"query": message}}
+
+
+def _llm_extract_intent(
+    message: str,
+    session: dict[str, Any],
+    today: datetime,
+) -> dict[str, Any]:
+    """Uses Groq structured JSON extraction with automatic fallback to deterministic regex."""
+    next_month = _add_months(today.replace(day=1), 1)
+    pending = session.get("pending_flow")
+    last_ctx = session.get("last_flight_context")
+
+    system_prompt = (
+        "You are Orion's dashboard intent router. Return ONLY valid JSON.\n"
+        f"Today is {today.strftime('%Y-%m-%d')} ({today.strftime('%B %Y')}). Next month is {next_month.strftime('%B %Y')}.\n"
+        "Allowed intents:\n"
+        "- flight_search: user wants to find/compare flights or cheapest trip\n"
+        "- flight_track_add: user wants to track/watch/monitor flight prices\n"
+        "- flight_track_list: list active flight trackers\n"
+        "- flight_track_poll: poll/check tracked flight prices now\n"
+        "- flight_track_cancel: stop/cancel a flight tracker\n"
+        "- last_flight: show previous/last flight search\n"
+        "- weather: weather for a city\n"
+        "- help: asking what the bot can do\n"
+        "- web_search: anything else requiring general web search\n\n"
+        "JSON schema:\n"
+        '{"intent": "...", "slots": {"origin": null, "destination": null, '
+        '"date": null, "return_date": null, "search_month": null, "end_month": null, '
+        '"trip_type": null, "trip_days": null, "carry_on": null, "checked_bags": null, '
+        '"airline": null, "cabin": null, "passengers": null, "end_date": null, "city": null, "query": null}}\n'
+        "Rules:\n"
+        "- Convert 'this month' to current Month Year; 'next month' to next Month Year.\n"
+        "- Convert durations like '2 weeks' to trip_days: 14 and trip_type: 'round_trip'.\n"
+        "- If user says 'one way', set trip_type: 'one_way' and trip_days: null.\n"
+        "- If user references 'this route' or 'track it', inherit slots from last_flight_context if provided.\n"
+        "- Only include non-null fields when known; use null otherwise."
+    )
+    user_prompt = (
+        f"Pending flow: {pending}\n"
+        f"Last flight context: {last_ctx}\n"
+        f"User message: {message}"
+    )
+
+    for model_name in (None, FALLBACK_MODEL):
+        try:
+            raw = client.chat_json(user_prompt, system=system_prompt, model=model_name, max_tokens=600)
+            if isinstance(raw, dict) and raw.get("intent"):
+                slots = raw.get("slots") if isinstance(raw.get("slots"), dict) else {}
+                clean_slots = {k: v for k, v in slots.items() if v is not None and v != ""}
+                return {"intent": str(raw["intent"]), "slots": clean_slots}
+        except Exception:
+            continue
+
+    return _regex_extract_intent(message, today=today)
+
+
+def _normalize_relative_slots(slots: dict[str, Any], today: datetime) -> dict[str, Any]:
+    """Normalizes LLM or deterministic slot fields into flight_finder-compatible keys."""
+    out = {k: v for k, v in (slots or {}).items() if v is not None and v != ""}
+
+    # Normalize trip_type
+    tt = str(out.get("trip_type") or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if tt in ("oneway", "one_way"):
+        out["trip_type"] = "one_way"
+        out.pop("trip_days", None)
+    elif tt in ("roundtrip", "round_trip"):
+        out["trip_type"] = "round_trip"
+
+    # Normalize trip_days
+    if out.get("trip_days") is not None and out.get("trip_type") != "one_way":
+        parsed_days = _parse_trip_days(out["trip_days"])
+        if parsed_days:
+            out["trip_days"] = parsed_days[0]
+            out.setdefault("trip_type", "round_trip")
+        else:
+            out.pop("trip_days", None)
+
+    # Normalize relative search_month phrases
+    sm = str(out.get("search_month") or "").strip()
+    if sm:
+        low_sm = sm.lower()
+        if "this month" in low_sm:
+            out["search_month"] = today.strftime("%B %Y")
+        elif "next month" in low_sm:
+            out["search_month"] = _add_months(today.replace(day=1), 1).strftime("%B %Y")
+
+    return out
+
+
+def _shift_slots_month(slots: dict[str, Any], delta_months: int, today: datetime) -> dict[str, Any]:
+    """Shifts a search window or exact dates forward by delta_months."""
+    out = dict(slots)
+    if out.get("search_month"):
+        bounds = _parse_month_bounds(str(out["search_month"]), today=today)
+        if bounds:
+            nxt = _add_months(bounds[0].replace(day=1), delta_months)
+            out["search_month"] = nxt.strftime("%B %Y")
+            out.pop("window_start", None)
+            out.pop("window_end", None)
+            out.pop("date", None)
+            out.pop("date_end", None)
+            return out
+    if out.get("window_start"):
+        try:
+            ws = datetime.strptime(str(out["window_start"]), "%Y-%m-%d")
+            nxt = _add_months(ws.replace(day=1), delta_months)
+            out["search_month"] = nxt.strftime("%B %Y")
+            out.pop("window_start", None)
+            out.pop("window_end", None)
+            out.pop("date", None)
+            out.pop("date_end", None)
+            return out
+        except Exception:
+            pass
+    if out.get("date"):
+        try:
+            d0 = datetime.strptime(_parse_date(str(out["date"]), today=today), "%Y-%m-%d")
+            d0_new = _add_months(d0, delta_months)
+            out["date"] = d0_new.strftime("%Y-%m-%d")
+            if out.get("return_date"):
+                d1 = datetime.strptime(_parse_date(str(out["return_date"]), today=today), "%Y-%m-%d")
+                diff = max(1, (d1 - d0).days)
+                out["return_date"] = (d0_new + timedelta(days=diff)).strftime("%Y-%m-%d")
+            return out
+        except Exception:
+            pass
+    out["search_month"] = _add_months(today.replace(day=1), delta_months).strftime("%B %Y")
+    out["mode"] = "range"
+    return out
+
+
+def _build_flight_followups(search_params: dict[str, Any]) -> list[dict[str, Any]]:
+    """Builds contextual one-tap follow-up chips for a completed flight search."""
+    if not search_params or not search_params.get("origin") or not search_params.get("destination"):
+        return _starter_chips()
+
+    carry_on = int(search_params.get("carry_on") or 0)
+    trip_type = search_params.get("trip_type", "round_trip")
+    trip_days = search_params.get("trip_days")
+
+    chips: list[dict[str, Any]] = [
+        {
+            "label": "Track this route",
+            "action": {"type": "track_from_context", "payload": search_params},
+        },
+        {
+            "label": "+1 Carry-on" if carry_on == 0 else "0 Bags (base)",
+            "action": {
+                "type": "refine_flight",
+                "payload": {**search_params, "carry_on": 0 if carry_on > 0 else 1},
+            },
+        },
+        {
+            "label": "Try next month",
+            "action": {
+                "type": "refine_flight",
+                "payload": {**search_params, "shift_month": 1},
+            },
+        },
+    ]
+
+    if trip_type == "one_way":
+        chips.append({
+            "label": "Try 2-week round-trip",
+            "action": {
+                "type": "refine_flight",
+                "payload": {**search_params, "trip_type": "round_trip", "trip_days": 14},
+            },
+        })
+    else:
+        alt_days = 7 if trip_days != 7 else 21
+        alt_label = "Try 1 week" if alt_days == 7 else "Try 3 weeks"
+        chips.append({
+            "label": alt_label,
+            "action": {
+                "type": "refine_flight",
+                "payload": {**search_params, "trip_type": "round_trip", "trip_days": alt_days},
+            },
+        })
+        chips.append({
+            "label": "Switch to one-way",
+            "action": {
+                "type": "refine_flight",
+                "payload": {**search_params, "trip_type": "one_way", "trip_days": None},
+            },
+        })
+
+    return chips
+
+
+def _build_tracker_followups(trackers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    chips: list[dict[str, Any]] = []
+    if trackers:
+        chips.append({"label": "Poll all now", "action": {"type": "poll_trackers", "payload": {}}})
+    chips.append({"label": "Track a new route", "action": {"type": "start_flow", "payload": {"intent": "flight_track_add"}}})
+    chips.append({"label": "Guided flight search", "action": {"type": "start_flow", "payload": {"intent": "flight_search"}}})
+    return chips
+
+
+def _ask_missing_slot(
+    session_id: str,
+    intent: str,
+    slots: dict[str, Any],
+    today: datetime,
+) -> dict[str, Any] | None:
+    """Checks required slots for flight search/track and returns a follow-up prompt if incomplete."""
+    orig = slots.get("origin")
+    dest = slots.get("destination")
+    if not orig or not dest:
+        _SESSIONS.set_pending_flow(
+            session_id,
+            {"intent": intent, "slots": slots, "awaiting_field": "route", "created_at": time.time()},
+        )
+        verb = "track" if intent == "flight_track_add" else "search"
+        return {
+            "status": "completed",
+            "assistant_state": "awaiting_followup",
+            "message": f"Which route would you like to {verb}? Type a city pair (for example, Ottawa to Dubai) or pick an example:",
+            "followups": [
+                {"label": "Ottawa → Dubai", "action": {"type": "fill_slot", "payload": {"origin": "Ottawa", "destination": "Dubai"}}},
+                {"label": "Ottawa → London", "action": {"type": "fill_slot", "payload": {"origin": "Ottawa", "destination": "London"}}},
+                {"label": "Ottawa → Tokyo", "action": {"type": "fill_slot", "payload": {"origin": "Ottawa", "destination": "Tokyo"}}},
+                {"label": "Cancel", "action": {"type": "cancel_flow", "payload": {}}},
+            ],
+        }
+
+    has_window = bool(slots.get("search_month") or slots.get("date") or slots.get("date_end") or slots.get("window_start"))
+    if not has_window:
+        _SESSIONS.set_pending_flow(
+            session_id,
+            {"intent": intent, "slots": slots, "awaiting_field": "travel_window", "created_at": time.time()},
+        )
+        m0 = today.strftime("%B %Y")
+        m1 = _add_months(today.replace(day=1), 1).strftime("%B %Y")
+        m2 = _add_months(today.replace(day=1), 2).strftime("%B %Y")
+        return {
+            "status": "completed",
+            "assistant_state": "awaiting_followup",
+            "message": f"When are you looking to travel from {orig} to {dest}? Pick a month or type exact dates:",
+            "followups": [
+                {"label": f"This month ({today.strftime('%b')})", "action": {"type": "fill_slot", "payload": {"search_month": m0, "mode": "range"}}},
+                {"label": f"Next month ({_add_months(today.replace(day=1), 1).strftime('%b')})", "action": {"type": "fill_slot", "payload": {"search_month": m1, "mode": "range"}}},
+                {"label": _add_months(today.replace(day=1), 2).strftime("%B %Y"), "action": {"type": "fill_slot", "payload": {"search_month": m2, "mode": "range"}}},
+                {"label": "Cancel", "action": {"type": "cancel_flow", "payload": {}}},
+            ],
+        }
+
+    is_range = bool(
+        slots.get("mode") == "range"
+        or slots.get("search_month")
+        or slots.get("end_month")
+        or slots.get("date_end")
+        or (slots.get("date") and not slots.get("return_date") and slots.get("trip_type") != "one_way")
+    )
+    if is_range and slots.get("trip_type") != "one_way" and not slots.get("trip_days"):
+        _SESSIONS.set_pending_flow(
+            session_id,
+            {"intent": intent, "slots": slots, "awaiting_field": "trip_duration", "created_at": time.time()},
+        )
+        return {
+            "status": "completed",
+            "assistant_state": "awaiting_followup",
+            "message": f"Got it — {orig} to {dest}. Is this a one-way flight or a round trip, and for how long?",
+            "followups": [
+                {"label": "One-way", "action": {"type": "fill_slot", "payload": {"trip_type": "one_way", "trip_days": None}}},
+                {"label": "1 week RT", "action": {"type": "fill_slot", "payload": {"trip_type": "round_trip", "trip_days": 7}}},
+                {"label": "2 weeks RT", "action": {"type": "fill_slot", "payload": {"trip_type": "round_trip", "trip_days": 14}}},
+                {"label": "3 weeks RT", "action": {"type": "fill_slot", "payload": {"trip_type": "round_trip", "trip_days": 21}}},
+                {"label": "1 month RT", "action": {"type": "fill_slot", "payload": {"trip_type": "round_trip", "trip_days": 30}}},
+            ],
+        }
+
+    if intent == "flight_track_add" and slots.get("needs_tracker_options"):
+        _SESSIONS.set_pending_flow(
+            session_id,
+            {"intent": intent, "slots": slots, "awaiting_field": "tracker_options", "created_at": time.time()},
+        )
+        end_14 = (today + timedelta(days=14)).strftime("%Y-%m-%d")
+        end_30 = (today + timedelta(days=30)).strftime("%Y-%m-%d")
+        return {
+            "status": "completed",
+            "assistant_state": "awaiting_followup",
+            "message": f"How would you like to monitor {orig} → {dest}? Choose baggage & monitoring horizon:",
+            "followups": [
+                {"label": "14 days · Base fare", "action": {"type": "fill_slot", "payload": {"end_date": end_14, "carry_on": 0, "needs_tracker_options": False}}},
+                {"label": "14 days · +1 Carry-on", "action": {"type": "fill_slot", "payload": {"end_date": end_14, "carry_on": 1, "needs_tracker_options": False}}},
+                {"label": "30 days · Base fare", "action": {"type": "fill_slot", "payload": {"end_date": end_30, "carry_on": 0, "needs_tracker_options": False}}},
+                {"label": "Cancel", "action": {"type": "cancel_flow", "payload": {}}},
+            ],
+        }
+
+    return None
+
+
+def _execute_flight_search_async(session_id: str, slots: dict[str, Any], today: datetime) -> dict[str, Any]:
+    """Validates search window upfront and dispatches headless search in background task."""
+    params = dict(slots)
+    if params.get("window_start") and params.get("window_end") and not params.get("search_month"):
+        params.setdefault("date", params["window_start"])
+        params.setdefault("date_end", params["window_end"])
+        params["mode"] = "range"
+
+    check = _resolve_search_window(params, today=today)
+    if check["kind"] == "clarification_needed":
+        return _ask_missing_slot(session_id, "flight_search", params, today) or {
+            "status": "completed",
+            "assistant_state": "awaiting_followup",
+            "message": check["message"],
+            "followups": _starter_chips(),
+        }
+    if check["kind"] == "error":
+        _SESSIONS.set_pending_flow(session_id, None)
+        return {
+            "status": "completed",
+            "assistant_state": "error",
+            "message": check["message"],
+            "followups": [
+                {"label": "Try next month", "action": {"type": "refine_flight", "payload": {**params, "shift_month": 1}}},
+                {"label": "Guided flight search", "action": {"type": "start_flow", "payload": {"intent": "flight_search"}}},
+            ],
+        }
+
+    _SESSIONS.set_pending_flow(session_id, None)
+    orig = params.get("origin", "")
+    dest = params.get("destination", "")
+    initial_msg = f"Scanning Google Flights for {orig} → {dest}..."
+
+    def _run(emit_progress: Callable[[str], None]) -> dict[str, Any]:
+        res = flight_finder_structured(params, on_progress=emit_progress, allow_open_browser=False)
+        if res.get("status") in ("ok", "cached"):
+            _SESSIONS.set_last_flight_context(session_id, res.get("search_params"))
+            return {
+                "status": "completed",
+                "assistant_state": "success",
+                "message": res["summary"],
+                "card": {"type": "flight_search", "data": res},
+                "followups": _build_flight_followups(res.get("search_params", {})),
+            }
+        return {
+            "status": "completed",
+            "assistant_state": "error",
+            "message": res.get("summary") or "No matching flights found.",
+            "followups": [
+                {"label": "Try next month", "action": {"type": "refine_flight", "payload": {**params, "shift_month": 1}}},
+                {"label": "Guided flight search", "action": {"type": "start_flow", "payload": {"intent": "flight_search"}}},
+            ],
+        }
+
+    task_id = _TASKS.start_task(session_id, initial_msg, _run)
+    return {
+        "status": "running",
+        "task_id": task_id,
+        "assistant_state": "searching",
+        "latest_progress": initial_msg,
+    }
+
+
+def _execute_flight_track_async(session_id: str, slots: dict[str, Any]) -> dict[str, Any]:
+    """Dispatches add_flight_tracker in background task and returns task handle."""
+    _SESSIONS.set_pending_flow(session_id, None)
+    orig = str(slots.get("origin") or "")
+    dest = str(slots.get("destination") or "")
+    initial_msg = f"Setting up flight price tracker for {orig} → {dest}..."
+
+    def _run(emit_progress: Callable[[str], None]) -> dict[str, Any]:
+        is_flex = bool(
+            slots.get("mode") == "range"
+            or slots.get("mode") == "flexible"
+            or slots.get("search_month")
+            or slots.get("end_month")
+            or slots.get("date_end")
+            or slots.get("window_start")
+        )
+        res = add_flight_tracker(
+            origin=orig,
+            destination=dest,
+            date=str(slots.get("date") or slots.get("window_start") or ""),
+            return_date=slots.get("return_date"),
+            end_date=slots.get("end_date"),
+            carry_on=int(slots.get("carry_on") or 0),
+            checked_bags=int(slots.get("checked_bags") or 0),
+            airline=slots.get("airline"),
+            cabin=str(slots.get("cabin") or "economy"),
+            passengers=int(slots.get("passengers") or 1),
+            mode="flexible" if is_flex else "exact",
+            trip_type=slots.get("trip_type"),
+            date_end=slots.get("date_end") or slots.get("window_end"),
+            search_month=slots.get("search_month"),
+            end_month=slots.get("end_month"),
+            trip_days=slots.get("trip_days"),
+            currency=str(slots.get("currency") or "CAD"),
+            on_progress=emit_progress,
+        )
+        if res.get("status") == "success":
+            trackers = list_flight_trackers_structured(include_expired=False)
+            return {
+                "status": "completed",
+                "assistant_state": "success",
+                "message": res.get("message", "Flight tracker added."),
+                "card": {
+                    "type": "flight_trackers",
+                    "trackers": trackers,
+                    "poll_status": get_poll_status(),
+                },
+                "followups": _build_tracker_followups(trackers),
+            }
+        return {
+            "status": "completed",
+            "assistant_state": "error",
+            "message": res.get("message", "Could not create flight tracker."),
+            "followups": [
+                {"label": "Try again", "action": {"type": "start_flow", "payload": {"intent": "flight_track_add"}}},
+                {"label": "List active trackers", "action": {"type": "list_trackers", "payload": {}}},
+            ],
+        }
+
+    task_id = _TASKS.start_task(session_id, initial_msg, _run)
+    return {
+        "status": "running",
+        "task_id": task_id,
+        "assistant_state": "searching",
+        "latest_progress": initial_msg,
+    }
+
+
+def start_poll_trackers_task(session_id: str = "default", tracker_id: str | None = None) -> dict[str, Any]:
+    """Starts an async background poll of active flight trackers."""
+    active = get_active_trackers()
+    if not active:
+        return {
+            "status": "completed",
+            "assistant_state": "idle",
+            "message": "You have no active flight trackers to poll right now.",
+            "card": {"type": "flight_trackers", "trackers": [], "poll_status": get_poll_status()},
+            "followups": _build_tracker_followups([]),
+        }
+
+    if tracker_id:
+        target = next((t for t in active if t.get("id") == tracker_id), None)
+        if not target:
+            return {
+                "status": "completed",
+                "assistant_state": "error",
+                "message": f"No active tracker found with id '{tracker_id}'.",
+                "followups": _build_tracker_followups(list_flight_trackers_structured()),
+            }
+        initial_msg = f"Polling current fares for {target.get('origin')} → {target.get('destination')}..."
+    else:
+        initial_msg = f"Polling {len(active)} active flight tracker(s)..."
+
+    def _run(emit_progress: Callable[[str], None]) -> dict[str, Any]:
+        alerts: list[dict[str, Any]] = []
+        if tracker_id:
+            target = next((t for t in get_active_trackers() if t.get("id") == tracker_id), None)
+            if target:
+                emit_progress(f"Checking {target.get('origin')} → {target.get('destination')}...")
+                alert = poll_tracker(target)
+                if alert:
+                    alerts.append(alert)
+        else:
+            emit_progress(f"Checking {len(active)} active flight tracker(s)...")
+            alerts = poll_all_active_trackers()
+
+        trackers = list_flight_trackers_structured(include_expired=False)
+        if alerts:
+            drop_notes = "; ".join(
+                f"{a['origin']} → {a['destination']} dropped ${a['drop_amount']} to ${a['new_price']}"
+                for a in alerts
+            )
+            msg = f"Price drop detected: {drop_notes}."
+        else:
+            msg = f"Polled {1 if tracker_id else len(active)} active tracker(s). Current lowest fares updated."
+
+        return {
+            "status": "completed",
+            "assistant_state": "success",
+            "message": msg,
+            "card": {
+                "type": "flight_trackers",
+                "trackers": trackers,
+                "poll_status": get_poll_status(),
+            },
+            "followups": _build_tracker_followups(trackers),
+        }
+
+    task_id = _TASKS.start_task(session_id, initial_msg, _run)
+    return {
+        "status": "running",
+        "task_id": task_id,
+        "assistant_state": "searching",
+        "latest_progress": initial_msg,
+    }
+
+
+def _handle_action(
+    session: dict[str, Any],
+    action: dict[str, Any],
+    today: datetime,
+) -> dict[str, Any]:
+    session_id = session["session_id"]
+    a_type = str(action.get("type") or "").strip()
+    payload = action.get("payload") if isinstance(action.get("payload"), dict) else {}
+
+    if a_type == "cancel_flow":
+        _SESSIONS.set_pending_flow(session_id, None)
+        return {
+            "status": "completed",
+            "assistant_state": "idle",
+            "message": "Cancelled that flow. What would you like to do next?",
+            "followups": _starter_chips(),
+        }
+
+    if a_type == "show_help":
+        return {
+            "status": "completed",
+            "assistant_state": "idle",
+            "message": (
+                "I can search live Google Flights (exact dates or flexible month/duration windows), "
+                "track routes for price drops, check live weather, and search the web."
+            ),
+            "followups": _starter_chips(),
+        }
+
+    if a_type == "list_trackers":
+        include_expired = bool(payload.get("include_expired", False))
+        trackers = list_flight_trackers_structured(include_expired=include_expired)
+        if not trackers:
+            msg = "You have no active flight price trackers right now."
+        else:
+            msg = f"You have {sum(1 for t in trackers if t['status'] == 'ACTIVE')} active flight tracker(s)."
+        return {
+            "status": "completed",
+            "assistant_state": "idle",
+            "message": msg,
+            "card": {
+                "type": "flight_trackers",
+                "trackers": trackers,
+                "poll_status": get_poll_status(),
+            },
+            "followups": _build_tracker_followups(trackers),
+        }
+
+    if a_type == "cancel_tracker":
+        tid = str(payload.get("tracker_id") or "").strip()
+        if tid:
+            res = cancel_flight_tracker_by_id(tid)
+            msg = res.get("message", "Tracker updated.")
+        else:
+            msg = cancel_flight_tracker(
+                origin=str(payload.get("origin") or ""),
+                destination=str(payload.get("destination") or ""),
+            )
+        _SESSIONS.set_pending_flow(session_id, None)
+        trackers = list_flight_trackers_structured(include_expired=False)
+        return {
+            "status": "completed",
+            "assistant_state": "success" if "Stopped" in msg else "idle",
+            "message": msg,
+            "card": {
+                "type": "flight_trackers",
+                "trackers": trackers,
+                "poll_status": get_poll_status(),
+            },
+            "followups": _build_tracker_followups(trackers),
+        }
+
+    if a_type == "poll_trackers":
+        tid = payload.get("tracker_id")
+        return start_poll_trackers_task(session_id=session_id, tracker_id=str(tid) if tid else None)
+
+    if a_type == "show_last_search":
+        res = flight_finder_structured({"mode": "open_browser"}, allow_open_browser=False)
+        if res.get("status") == "cached":
+            _SESSIONS.set_last_flight_context(session_id, res.get("search_params"))
+            return {
+                "status": "completed",
+                "assistant_state": "success",
+                "message": res["summary"],
+                "card": {"type": "flight_search", "data": res},
+                "followups": _build_flight_followups(res.get("search_params", {})),
+            }
+        return {
+            "status": "completed",
+            "assistant_state": "idle",
+            "message": res.get("summary") or "No saved flight search yet.",
+            "followups": _starter_chips(),
+        }
+
+    if a_type == "start_flow":
+        intent = str(payload.get("intent") or "flight_search")
+        if intent == "flight_track_cancel":
+            trackers = list_flight_trackers_structured(include_expired=False)
+            if not trackers:
+                return {
+                    "status": "completed",
+                    "assistant_state": "idle",
+                    "message": "You don't have any active flight trackers to cancel.",
+                    "followups": _starter_chips(),
+                }
+            chips = [
+                {
+                    "label": f"Stop {t['origin']} → {t['destination']} ({t['id']})",
+                    "action": {"type": "cancel_tracker", "payload": {"tracker_id": t["id"]}},
+                }
+                for t in trackers[:4]
+            ]
+            chips.append({"label": "Cancel", "action": {"type": "cancel_flow", "payload": {}}})
+            return {
+                "status": "completed",
+                "assistant_state": "awaiting_followup",
+                "message": "Which flight tracker would you like to stop?",
+                "followups": chips,
+            }
+
+        init_slots = dict(payload.get("slots") or {})
+        if intent == "flight_track_add":
+            init_slots.setdefault("needs_tracker_options", True)
+        prompt = _ask_missing_slot(session_id, intent, init_slots, today)
+        if prompt:
+            return prompt
+        return _execute_flight_track_async(session_id, init_slots) if intent == "flight_track_add" else _execute_flight_search_async(session_id, init_slots, today)
+
+    if a_type == "fill_slot":
+        pending = session.get("pending_flow") or {"intent": "flight_search", "slots": {}}
+        intent = pending.get("intent", "flight_search")
+        merged = dict(pending.get("slots") or {})
+        for k, v in payload.items():
+            if v is None:
+                merged.pop(k, None)
+            else:
+                merged[k] = v
+        merged = _normalize_relative_slots(merged, today)
+        prompt = _ask_missing_slot(session_id, intent, merged, today)
+        if prompt:
+            return prompt
+        if intent == "flight_track_add":
+            return _execute_flight_track_async(session_id, merged)
+        return _execute_flight_search_async(session_id, merged, today)
+
+    if a_type == "track_from_context":
+        ctx = dict(payload or session.get("last_flight_context") or {})
+        if not ctx.get("origin") or not ctx.get("destination"):
+            return _handle_action(session, {"type": "start_flow", "payload": {"intent": "flight_track_add"}}, today)
+        ctx["needs_tracker_options"] = True
+        prompt = _ask_missing_slot(session_id, "flight_track_add", ctx, today)
+        return prompt or _execute_flight_track_async(session_id, ctx)
+
+    if a_type == "refine_flight":
+        base = dict(session.get("last_flight_context") or {})
+        merged = {**base, **payload}
+        shift = merged.pop("shift_month", None)
+        if shift:
+            merged = _shift_slots_month(merged, int(shift), today)
+        if payload.get("trip_type") == "one_way":
+            merged["trip_type"] = "one_way"
+            merged.pop("trip_days", None)
+            merged.pop("return_date", None)
+        elif payload.get("trip_type") == "round_trip" and not merged.get("trip_days") and not merged.get("return_date"):
+            merged["trip_days"] = 14
+        merged = _normalize_relative_slots(merged, today)
+        prompt = _ask_missing_slot(session_id, "flight_search", merged, today)
+        if prompt:
+            return prompt
+        return _execute_flight_search_async(session_id, merged, today)
+
+    return {
+        "status": "completed",
+        "assistant_state": "idle",
+        "message": "Unknown action. Pick a suggestion below or ask me a question.",
+        "followups": _starter_chips(),
+    }
+
+
+def _handle_weather_or_web(message: str) -> dict[str, Any]:
+    city = extract_weather_city(message)
+    if city:
+        live_weather = fetch_live_weather(city)
+        if live_weather:
+            return {
+                "status": "completed",
+                "assistant_state": "success",
+                "message": live_weather,
+                "followups": [
+                    {"label": f"Flights to {city.title()}", "action": {"type": "start_flow", "payload": {"intent": "flight_search", "slots": {"destination": city.title()}}}},
+                    {"label": "Guided flight search", "action": {"type": "start_flow", "payload": {"intent": "flight_search"}}},
+                ],
+            }
+
+    results = _ddg_search(message, max_results=5)
+    search_snippets = _format_ddg(message, results)
+    if not search_snippets or not results:
+        return {
+            "status": "completed",
+            "assistant_state": "idle",
+            "message": f"No web results found for '{message}'.",
+            "followups": _starter_chips(),
+        }
+
+    today_str = datetime.now().strftime("%B %d, %Y")
+    sys_prompt = (
+        f"You are a real-time web search summarizer. Today is {today_str}. "
+        "Summarize the answer clearly and concisely based STRICTLY on the search results. "
+        "DO NOT use <think> tags. Output only the concise answer."
+    )
+    user_prompt = f"User Query: {message}\n\nSearch Results:\n{search_snippets}\n\nConcise Answer:"
+    ans = client.chat(user_prompt, system=sys_prompt, max_tokens=600)
+    clean_ans = re.sub(r"<think>.*?</think>", "", ans or "", flags=re.DOTALL).strip()
+    return {
+        "status": "completed",
+        "assistant_state": "success",
+        "message": clean_ans or ans or search_snippets,
+        "followups": _starter_chips(),
+    }
+
+
+def handle_chat(
+    session_id: str = "default",
+    message: str = "",
+    action: dict[str, Any] | None = None,
+    today: datetime | None = None,
+) -> dict[str, Any]:
+    """Main entry point for Orion Dashboard assistant chat turns and UI actions."""
+    now = (today or datetime.now()).replace(hour=0, minute=0, second=0, microsecond=0)
+    session = _SESSIONS.get_or_create(session_id)
+    sid = session["session_id"]
+
+    if action and isinstance(action, dict) and action.get("type"):
+        resp = _handle_action(session, action, now)
+        if resp.get("message"):
+            _SESSIONS.append_turn(sid, "assistant", resp["message"])
+        return resp
+
+    clean_msg = (message or "").strip()[:MAX_MESSAGE_LEN]
+    if not clean_msg:
+        return {
+            "status": "completed",
+            "assistant_state": "idle",
+            "message": "Ask me about flights, flight price tracking, live weather, or the web.",
+            "followups": _starter_chips(),
+        }
+
+    _SESSIONS.append_turn(sid, "user", clean_msg)
+    lower = clean_msg.lower()
+    pending = session.get("pending_flow")
+
+    # Tier 2: Active pending flow slot handling
+    if pending:
+        if re.fullmatch(r"(?:cancel|stop|nevermind|never mind|reset|abort|exit)", lower):
+            return _handle_action(session, {"type": "cancel_flow", "payload": {}}, now)
+
+        awaiting = pending.get("awaiting_field")
+        merged = dict(pending.get("slots") or {})
+        intent = pending.get("intent", "flight_search")
+        matched = False
+
+        if awaiting == "route":
+            orig, dest = _parse_route_text(clean_msg)
+            if orig and dest:
+                merged["origin"] = orig
+                merged["destination"] = dest
+                matched = True
+        elif awaiting == "travel_window":
+            w = _parse_travel_window_text(clean_msg, today=now)
+            if w:
+                merged.update(w)
+                matched = True
+        elif awaiting == "trip_duration":
+            d = _parse_trip_duration_text(clean_msg)
+            if d:
+                if d.get("trip_type") == "one_way":
+                    merged.pop("trip_days", None)
+                merged.update(d)
+                matched = True
+        elif awaiting == "tracker_options":
+            bag = _parse_baggage_text(clean_msg)
+            days_m = re.search(r"(\d+)\s*days?", lower)
+            if bag or days_m or "until" in lower:
+                merged.update(bag)
+                if days_m:
+                    merged["end_date"] = (now + timedelta(days=max(1, min(int(days_m.group(1)), 180)))).strftime("%Y-%m-%d")
+                merged["needs_tracker_options"] = False
+                matched = True
+
+        if matched:
+            merged = _normalize_relative_slots(merged, now)
+            prompt = _ask_missing_slot(sid, intent, merged, now)
+            if prompt:
+                return prompt
+            return (
+                _execute_flight_track_async(sid, merged)
+                if intent == "flight_track_add"
+                else _execute_flight_search_async(sid, merged, now)
+            )
+
+    # Tier 3: Deterministic fast commands
+    if re.search(r"\b(what can (?:you|i) (?:do|ask|say)|help|capabilities|commands)\b", lower):
+        return _handle_action(session, {"type": "show_help", "payload": {}}, now)
+
+    if extract_weather_city(clean_msg):
+        _SESSIONS.set_pending_flow(sid, None)
+        resp = _handle_weather_or_web(clean_msg)
+        if resp.get("message"):
+            _SESSIONS.append_turn(sid, "assistant", resp["message"])
+        return resp
+
+    if re.search(r"\b(list|show|view|my)\b.*\b(flight\s+)?trackers?\b", lower):
+        return _handle_action(session, {"type": "list_trackers", "payload": {}}, now)
+
+    if re.search(r"\b(poll|check|refresh)\b.*\b(flight\s+)?trackers?\b", lower):
+        return _handle_action(session, {"type": "poll_trackers", "payload": {}}, now)
+
+    if re.search(r"\b(last|previous|recent)\s+flight(\s+search)?\b", lower):
+        return _handle_action(session, {"type": "show_last_search", "payload": {}}, now)
+
+    # Contextual follow-up phrases referencing last flight search
+    last_ctx = session.get("last_flight_context")
+    if last_ctx:
+        if re.search(r"\btrack\s+(?:this|that|it|this route)\b", lower):
+            return _handle_action(session, {"type": "track_from_context", "payload": last_ctx}, now)
+        bag_override = _parse_baggage_text(clean_msg)
+        if bag_override and len(clean_msg.split()) <= 8:
+            return _handle_action(session, {"type": "refine_flight", "payload": bag_override}, now)
+        if re.search(r"\b(try|check|compare|switch(?:\s+to)?)\s+next\s+month\b", lower):
+            return _handle_action(session, {"type": "refine_flight", "payload": {"shift_month": 1}}, now)
+        if re.search(r"\b(switch\s+to|make\s+it|try)\s+one[- ]?way\b", lower):
+            return _handle_action(session, {"type": "refine_flight", "payload": {"trip_type": "one_way"}}, now)
+        dur_override = _parse_trip_duration_text(clean_msg)
+        if dur_override and len(clean_msg.split()) <= 6:
+            return _handle_action(session, {"type": "refine_flight", "payload": dur_override}, now)
+
+    # Tier 4: Groq structured intent/slot routing (+ deterministic regex fallback)
+    extracted = _llm_extract_intent(clean_msg, session, now)
+    intent = extracted.get("intent", "web_search")
+    slots = _normalize_relative_slots(extracted.get("slots") or {}, now)
+
+    if intent == "help":
+        return _handle_action(session, {"type": "show_help", "payload": {}}, now)
+    if intent == "weather":
+        _SESSIONS.set_pending_flow(sid, None)
+        return _handle_weather_or_web(clean_msg)
+    if intent == "flight_track_list":
+        return _handle_action(session, {"type": "list_trackers", "payload": {}}, now)
+    if intent == "flight_track_poll":
+        return _handle_action(session, {"type": "poll_trackers", "payload": {}}, now)
+    if intent == "last_flight":
+        return _handle_action(session, {"type": "show_last_search", "payload": {}}, now)
+    if intent == "flight_track_cancel":
+        if slots.get("origin") or slots.get("destination"):
+            return _handle_action(session, {"type": "cancel_tracker", "payload": slots}, now)
+        return _handle_action(session, {"type": "start_flow", "payload": {"intent": "flight_track_cancel"}}, now)
+
+    if intent in ("flight_search", "flight_track_add"):
+        # Deterministic augmentation so relative phrases like "this month" & "2 weeks" never slip
+        if not slots.get("origin") or not slots.get("destination"):
+            r_orig, r_dest = _parse_route_text(clean_msg)
+            if r_orig and not slots.get("origin"):
+                slots["origin"] = r_orig
+            if r_dest and not slots.get("destination"):
+                slots["destination"] = r_dest
+        if not (slots.get("search_month") or slots.get("date")):
+            slots.update(_parse_travel_window_text(clean_msg, today=now))
+        if not slots.get("trip_days") and slots.get("trip_type") != "one_way":
+            slots.update(_parse_trip_duration_text(clean_msg))
+        slots = _normalize_relative_slots(slots, now)
+
+        prompt = _ask_missing_slot(sid, intent, slots, now)
+        if prompt:
+            return prompt
+        if intent == "flight_track_add":
+            return _execute_flight_track_async(sid, slots)
+        return _execute_flight_search_async(sid, slots, now)
+
+    _SESSIONS.set_pending_flow(sid, None)
+    resp = _handle_weather_or_web(clean_msg)
+    if resp.get("message"):
+        _SESSIONS.append_turn(sid, "assistant", resp["message"])
+    return resp
+
+
+def get_task_status(task_id: str) -> dict[str, Any] | None:
+    """Returns progress and result for an async assistant task."""
+    return _TASKS.get_task(task_id)
+
+
+def reset_session(session_id: str = "default") -> None:
+    """Clears conversation history and pending flow for a session."""
+    _SESSIONS.reset(session_id)

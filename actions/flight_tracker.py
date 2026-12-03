@@ -9,7 +9,9 @@ baggage allowance filters, running quiet headless checks during evening hours
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -17,6 +19,11 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Optional
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 
 # Ensure project root in sys.path
 project_root = Path(__file__).resolve().parent.parent
@@ -34,6 +41,23 @@ from actions.flight_finder import (
 )
 
 TRACKERS_FILE = project_root / "data" / "flight_trackers.json"
+TRACKERS_LOCK_FILE = project_root / "data" / ".flight_trackers.lock"
+
+
+@contextlib.contextmanager
+def _trackers_file_lock(exclusive: bool = True):
+    """Advisory file lock serializing reads/writes between FlightPollerDaemon and dashboard API."""
+    TRACKERS_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
+    with open(TRACKERS_LOCK_FILE, "a+", encoding="utf-8") as lock_fh:
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(lock_fh.fileno(), mode)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def _ensure_data_dir():
@@ -43,17 +67,25 @@ def _ensure_data_dir():
 
 
 def _load_data() -> dict:
-    _ensure_data_dir()
-    try:
-        return json.loads(TRACKERS_FILE.read_text(encoding="utf-8"))
-    except Exception as e:
-        print(f"[FlightTracker] ⚠️ Error loading tracker data: {e}")
-        return {"trackers": []}
+    with _trackers_file_lock(exclusive=False):
+        _ensure_data_dir()
+        try:
+            return json.loads(TRACKERS_FILE.read_text(encoding="utf-8"))
+        except Exception as e:
+            print(f"[FlightTracker] ⚠️ Error loading tracker data: {e}")
+            return {"trackers": []}
 
 
 def _save_data(data: dict):
-    _ensure_data_dir()
-    TRACKERS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with _trackers_file_lock(exclusive=True):
+        TRACKERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = TRACKERS_FILE.with_suffix(".tmp")
+        payload = json.dumps(data, indent=2)
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, TRACKERS_FILE)
 
 
 def _price_to_int(price_val: str | int | float | None) -> int:
@@ -736,6 +768,94 @@ def poll_all_active_trackers() -> list[dict]:
             print(f"[FlightTracker] ❌ Error polling tracker {t.get('id')}: {e}")
 
     return alerts
+
+
+def serialize_tracker(t: dict) -> dict:
+    """Converts a persisted flight tracker record into a JSON-safe summary dict for API consumers."""
+    baseline = t.get("baseline_price")
+    lowest = t.get("lowest_seen_price", baseline)
+    drop_total = 0
+    if isinstance(baseline, (int, float)) and isinstance(lowest, (int, float)):
+        drop_total = max(0, int(baseline) - int(lowest))
+    return {
+        "id": t.get("id", ""),
+        "status": t.get("status", "ACTIVE"),
+        "mode": t.get("mode", "exact"),
+        "trip_type": t.get("trip_type", "round_trip" if t.get("return_date") else "one_way"),
+        "origin": t.get("origin", ""),
+        "destination": t.get("destination", ""),
+        "date": t.get("date", ""),
+        "return_date": t.get("return_date"),
+        "window_start": t.get("window_start") or t.get("date", ""),
+        "window_end": t.get("window_end") or t.get("return_date") or t.get("date", ""),
+        "trip_days": t.get("trip_days"),
+        "best_date": t.get("best_date") or t.get("date", ""),
+        "best_return_date": t.get("best_return_date") or t.get("return_date"),
+        "baseline_price": baseline,
+        "lowest_seen_price": lowest,
+        "price_drop_total": drop_total,
+        "price_band_low": t.get("price_band_low"),
+        "price_band_high": t.get("price_band_high"),
+        "currency": t.get("currency", "CAD"),
+        "best_airline": t.get("best_airline", "Unknown"),
+        "best_page_url": t.get("best_page_url"),
+        "itinerary": t.get("itinerary", ""),
+        "carry_on": t.get("carry_on", 0),
+        "checked_bags": t.get("checked_bags", 0),
+        "cabin": t.get("cabin", "economy"),
+        "passengers": t.get("passengers", 1),
+        "poll_times": t.get("poll_times", ["17:00", "20:30"]),
+        "last_polled": t.get("last_polled"),
+        "last_alerted": t.get("last_alerted"),
+        "expires_at": t.get("expires_at", ""),
+        "created_at": t.get("created_at", ""),
+        "history_count": len(t.get("history", []) or []),
+    }
+
+
+def list_flight_trackers_structured(include_expired: bool = False) -> list[dict]:
+    """Returns JSON-ready flight trackers, auto-expiring stale ones first."""
+    get_active_trackers()
+    data = _load_data()
+    trackers = data.get("trackers", [])
+    if not include_expired:
+        trackers = [t for t in trackers if t.get("status") == "ACTIVE"]
+    ordered = sorted(
+        trackers,
+        key=lambda t: (0 if t.get("status") == "ACTIVE" else 1, -(datetime.fromisoformat(t["created_at"]).timestamp() if t.get("created_at") else 0.0)),
+    )
+    return [serialize_tracker(t) for t in ordered]
+
+
+def cancel_flight_tracker_by_id(tracker_id: str) -> dict:
+    """Cancels an active flight tracker by exact tracker ID."""
+    tid = (tracker_id or "").strip()
+    if not tid:
+        return {"ok": False, "message": "Missing tracker_id."}
+
+    data = _load_data()
+    for t in data.get("trackers", []):
+        if t.get("id") == tid and t.get("status") == "ACTIVE":
+            t["status"] = "CANCELLED"
+            route = f"{t.get('origin', '')} → {t.get('destination', '')}".strip()
+            try:
+                from actions.google_auth import get_calendar_service
+                service = get_calendar_service(interactive=False)
+                if service:
+                    q_res = service.events().list(calendarId="primary", q=f"Flight Deal: {t.get('origin')} → {t.get('destination')}").execute()
+                    for old_item in q_res.get("items", []):
+                        service.events().delete(calendarId="primary", eventId=old_item["id"]).execute()
+            except Exception:
+                pass
+            _save_data(data)
+            return {
+                "ok": True,
+                "tracker_id": tid,
+                "route": route,
+                "message": f"Stopped flight tracking for {route} ({tid}).",
+            }
+
+    return {"ok": False, "tracker_id": tid, "message": f"No active flight tracker found with id '{tid}'."}
 
 
 def list_flight_trackers(include_expired: bool = False) -> str:
