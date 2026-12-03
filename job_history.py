@@ -73,6 +73,7 @@ def save_job_contacts(
     outreach_emails: list[dict] | None = None,
     outreach_schema_version: int = 2,
     preserve_cached_at: bool = False,
+    location: str | None = None,
 ) -> dict | None:
     """Persist discovered contacts and emails on an existing job history entry."""
     clean_key = (job_key or "").strip().lower()
@@ -97,6 +98,10 @@ def save_job_contacts(
         target_entry["contacts"] = contacts
         target_entry["outreach_emails"] = outreach_emails or []
         target_entry["outreach_schema_version"] = int(outreach_schema_version)
+        clean_loc = (location or "").strip()
+        existing_loc = str(target_entry.get("location") or "").strip().lower()
+        if clean_loc and existing_loc in {"", "n/a", "remote / specified", "anywhere", "all"}:
+            target_entry["location"] = clean_loc
         _save_json(HISTORY_FILE, history)
         return target_entry
 

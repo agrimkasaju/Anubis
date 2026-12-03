@@ -142,9 +142,12 @@ export const JobHistoryCard: React.FC<JobHistoryCardProps> = ({ onHistoryChange 
       return;
     }
     setExpandedJobKey(job.job_key);
+    const cachedEntry = contactsCache[job.job_key];
     const hasFreshCache =
-      (contactsCache[job.job_key]?.outreach_schema_version ?? 1) >= 2 ||
-      (job.outreach_cached_at != null && (job.outreach_schema_version ?? 1) >= 2);
+      ((cachedEntry?.outreach_schema_version ?? 1) >= 2 && (cachedEntry?.contacts?.length ?? 0) > 0) ||
+      (job.outreach_cached_at != null &&
+        (job.outreach_schema_version ?? 1) >= 2 &&
+        (job.contacts?.length ?? 0) > 0);
     if (!hasFreshCache && contactsLoadingKey !== job.job_key) {
       loadContactsForJob(job, false);
     }
