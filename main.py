@@ -553,7 +553,7 @@ TOOL_DECLARATIONS = [
                 "carry_on":     {"type": "INTEGER", "description": "Number of carry-on bags requested (e.g. 1)"},
                 "checked_bags": {"type": "INTEGER", "description": "Number of checked bags requested (e.g. 1)"},
                 "airline":      {"type": "STRING",  "description": "Specific airline name if user asked (e.g. Air Canada, WestJet)"},
-                "currency":     {"type": "STRING",  "description": "Currency code: USD (default) or CAD"},
+                "currency":     {"type": "STRING",  "description": "Currency code: CAD (default) or USD"},
                 "open_browser": {"type": "BOOLEAN", "description": "Open the found or cached Google Flights link in desktop browser"},
                 "save":         {"type": "BOOLEAN", "description": "Save results to Desktop file"},
             },
@@ -584,7 +584,7 @@ TOOL_DECLARATIONS = [
                 "carry_on":     {"type": "INTEGER", "description": "Number of carry-on bags (default: 0)"},
                 "checked_bags": {"type": "INTEGER", "description": "Number of checked bags (default: 0)"},
                 "airline":      {"type": "STRING",  "description": "Optional airline filter (e.g. Air Canada, WestJet)"},
-                "currency":     {"type": "STRING",  "description": "Currency code: USD (default) or CAD"},
+                "currency":     {"type": "STRING",  "description": "Currency code: CAD (default) or USD"},
             },
             "required": ["action"]
         }
@@ -744,6 +744,8 @@ class JarvisLive:
         self._is_speaking   = False
         self._is_thinking   = False
         self._turn_complete = True
+        self._is_playing_chunk = False
+        self._mic_unmute_after = 0.0
         self._speaking_lock = threading.Lock()
         self._mic_stream    = None  # Track active sounddevice input stream
         self._out_stream    = None  # Track active sounddevice output stream
@@ -883,6 +885,7 @@ class JarvisLive:
         with self._speaking_lock:
             self._is_speaking = value
         if value:
+            self._flush_out_queue()
             self.ui.set_state("SPEAKING")
         elif not self._is_thinking and not self.ui.muted:
             self.ui.set_state("LISTENING")
@@ -1215,7 +1218,11 @@ class JarvisLive:
                 result = r or "Done."
 
             elif name == "flight_finder":
-                if bool(args.get("open_browser")) or str(args.get("action") or "").lower() == "open_browser":
+                if (
+                    bool(args.get("open_browser"))
+                    or str(args.get("action") or "").lower() == "open_browser"
+                    or str(args.get("mode") or "").lower() == "open_browser"
+                ):
                     r = await loop.run_in_executor(None, lambda: flight_finder(parameters=args, player=self.ui))
                 else:
                     r = await self._run_with_progress_feedback(
@@ -1251,7 +1258,7 @@ class JarvisLive:
                             search_month=args.get("search_month"),
                             end_month=args.get("end_month"),
                             trip_days=args.get("trip_days"),
-                            currency=args.get("currency", "USD"),
+                            currency=args.get("currency", "CAD"),
                             on_progress=cb,
                         ),
                     )
@@ -1357,7 +1364,7 @@ class JarvisLive:
                 print(f"[ORION] ⚠️ Mic status: {status}", flush=True)
 
             with self._speaking_lock:
-                busy = self._is_speaking or self._is_thinking
+                busy = self._is_speaking or self._is_thinking or (time.monotonic() < self._mic_unmute_after)
 
             ui_visible = self.ui._win.isVisible() if hasattr(self.ui, '_win') else True
 
@@ -1426,19 +1433,22 @@ class JarvisLive:
 
                     if response.data:
                         self._spoke_before_tool_call = True
-                        self.set_thinking(False)
                         self._turn_complete = False
+                        self.set_speaking(True)
+                        self.set_thinking(False)
                         self.audio_in_queue.put_nowait(response.data)
 
                     if response.server_content:
                         sc = response.server_content
 
                         if getattr(sc, 'interrupted', False):
+                            print("[ORION] ⚡ Speech interrupted by server VAD")
                             while not self.audio_in_queue.empty():
                                 try:
                                     self.audio_in_queue.get_nowait()
                                 except Exception:
                                     break
+                            self._mic_unmute_after = 0.0
                             self.set_speaking(False)
                             self.set_thinking(False)
                             try:
@@ -1447,10 +1457,15 @@ class JarvisLive:
                             except Exception:
                                 pass
 
+                        model_turn = getattr(sc, 'model_turn', None)
+                        if model_turn and getattr(model_turn, 'parts', None) and not response.data:
+                            if any(getattr(p, 'thought', False) for p in model_turn.parts):
+                                self.set_thinking(True)
+
                         if sc.output_transcription and sc.output_transcription.text:
                             self._spoke_before_tool_call = True
-                            self.set_thinking(False)
                             self.set_speaking(True)
+                            self.set_thinking(False)
                             txt = sc.output_transcription.text.strip()
                             if txt:
                                 out_buf.append(txt)
@@ -1463,7 +1478,7 @@ class JarvisLive:
                         if sc.turn_complete:
                             self._turn_complete = True
                             self._spoke_before_tool_call = False
-                            if self.audio_in_queue.empty():
+                            if self.audio_in_queue.empty() and not self._is_playing_chunk:
                                 self.set_speaking(False)
                                 self.set_thinking(False)
 
@@ -1535,9 +1550,14 @@ class JarvisLive:
                     self._out_stream.start()
 
                 self.set_speaking(True)
-                await asyncio.to_thread(self._out_stream.write, chunk)
+                self._is_playing_chunk = True
+                try:
+                    await asyncio.to_thread(self._out_stream.write, chunk)
+                finally:
+                    self._is_playing_chunk = False
 
                 if self.audio_in_queue.empty() and self._turn_complete:
+                    self._mic_unmute_after = time.monotonic() + 0.45
                     self.set_speaking(False)
                     self.set_thinking(False)
         except asyncio.CancelledError:
@@ -1545,6 +1565,7 @@ class JarvisLive:
         except Exception as e:
             print(f"[ORION] ❌ Play stream error: {e}")
         finally:
+            self._is_playing_chunk = False
             self.set_speaking(False)
             self.set_thinking(False)
 

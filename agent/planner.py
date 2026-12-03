@@ -117,7 +117,7 @@ flight_finder
   carry_on: integer (optional)
   checked_bags: integer (optional)
   airline: string (optional)
-  currency: string (optional, default "USD")
+  currency: string (optional, default "CAD")
   open_browser: boolean (optional)
 
 flight_tracker
@@ -136,7 +136,7 @@ flight_tracker
   carry_on: integer (optional)
   checked_bags: integer (optional)
   airline: string (optional)
-  currency: string (optional, default "USD")
+  currency: string (optional, default "CAD")
 
 get_stock_analysis
   symbol: string (required) — The stock ticker symbol (e.g., AAPL, NOK)

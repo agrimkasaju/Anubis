@@ -28,6 +28,7 @@ BASE_DIR = _get_base_dir()
 API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 LAST_SEARCH_CACHE_PATH = BASE_DIR / "data" / "last_flight_search.json"
 MAX_BOOKING_HORIZON_DAYS = 329
+DEFAULT_CURRENCY = "CAD"
 
 _MONTH_MAP: dict[str, int] = {
     "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
@@ -312,19 +313,21 @@ def _resolve_search_window(params: dict, today: datetime | None = None) -> dict:
     """Classifies a flight query into 'open_browser', 'clarification_needed', 'exact', or 'range'."""
     now = (today or datetime.now()).replace(hour=0, minute=0, second=0, microsecond=0)
     action = str(params.get("action") or "").strip().lower()
-    open_browser = bool(params.get("open_browser")) or action == "open_browser"
+    mode_raw = str(params.get("mode") or "").strip().lower()
+    want_open_browser = bool(params.get("open_browser")) or action == "open_browser" or mode_raw == "open_browser"
 
     date_raw = str(params.get("date") or "").strip()
     date_end_raw = str(params.get("date_end") or "").strip()
     return_raw = str(params.get("return_date") or "").strip()
     search_month_raw = str(params.get("search_month") or "").strip()
     end_month_raw = str(params.get("end_month") or "").strip()
-    mode_raw = str(params.get("mode") or "").strip().lower()
     trip_type_raw = str(params.get("trip_type") or "").strip().lower().replace("-", "_").replace(" ", "_")
     trip_days_list = _parse_trip_days(params.get("trip_days"))
 
-    if open_browser and not any([date_raw, date_end_raw, return_raw, search_month_raw, end_month_raw]):
-        return {"kind": "open_browser", "trip_type": trip_type_raw or ""}
+    if mode_raw == "open_browser" or (
+        want_open_browser and not any([date_raw, date_end_raw, return_raw, search_month_raw, end_month_raw])
+    ):
+        return {"kind": "open_browser", "trip_type": trip_type_raw or "", "date_hint": date_raw}
 
     if trip_type_raw in ("oneway", "one_way"):
         trip_type = "one_way"
@@ -480,11 +483,11 @@ def _build_google_flights_url(
     passengers: int = 1,
     cabin: str = "economy",
     trip_type: str | None = None,
-    currency: str = "USD",
+    currency: str = DEFAULT_CURRENCY,
 ) -> str:
     origin_enc = quote_plus(origin)
     destination_enc = quote_plus(destination)
-    curr = (currency or "USD").strip().upper()
+    curr = (currency or DEFAULT_CURRENCY).strip().upper()
     is_one_way = (trip_type == "one_way") or (not return_date)
 
     if is_one_way:
@@ -492,7 +495,7 @@ def _build_google_flights_url(
     else:
         trip = f"Flights+from+{origin_enc}+to+{destination_enc}+on+{date}+returning+{return_date}"
 
-    url = f"https://www.google.com/travel/flights?q={trip}&curr={curr}&hl=en"
+    url = f"https://www.google.ca/travel/flights?q={trip}&curr={curr}&gl=CA&hl=en"
     if passengers > 1:
         url += f"&adults={passengers}"
     if cabin.lower() != "economy":
@@ -509,7 +512,7 @@ def _parse_flight_card(aria: str, raw_text: str) -> dict:
         "duration": "",
         "stops": 0,
         "price": "",
-        "currency": "USD",
+        "currency": DEFAULT_CURRENCY,
         "is_round_trip": False,
         "separate_tickets": False,
         "layover": "",
@@ -531,7 +534,7 @@ def _parse_flight_card(aria: str, raw_text: str) -> dict:
             curr = pm.group(2).upper()
             flight["currency"] = "CAD" if "CANADIAN" in curr else "USD"
         else:
-            pm2 = re.search(r"[$€£](\d[\d,]*)", aria)
+            pm2 = re.search(r"(?:CA|US)?[$€£](\d[\d,]*)", aria)
             if pm2:
                 flight["price"] = f"${pm2.group(1)}"
 
@@ -585,7 +588,7 @@ def _parse_flight_card(aria: str, raw_text: str) -> dict:
         if stops_m:
             flight["stops"] = 0 if "nonstop" in stops_m.group(1).lower() else int(re.search(r"\d+", stops_m.group(1)).group())
 
-        price_m = re.search(r"(\$\d[\d,]*)", raw_text)
+        price_m = re.search(r"(?:CA|US)?(\$\d[\d,]*)", raw_text)
         if price_m:
             flight["price"] = flight["price"] or price_m.group(1).strip()
 
@@ -826,6 +829,7 @@ class _HeadlessFlightRunner:
                 context = await browser.new_context(
                     user_agent=_USER_AGENT,
                     viewport={"width": 1280, "height": 900},
+                    locale="en-CA",
                 )
                 page = await context.new_page()
                 try:
@@ -846,6 +850,27 @@ class _HeadlessFlightRunner:
 _RUNNER = _HeadlessFlightRunner()
 
 
+async def _extract_all_cards(page) -> list[tuple[int, dict]]:
+    """Extracts and parses all rendered Google Flights li.pIav2d cards in one DOM pass."""
+    raw_items = await page.evaluate(
+        """() => Array.from(document.querySelectorAll("li.pIav2d")).map((c, idx) => {
+            const link = c.querySelector("div.JMc5Xc");
+            return {
+                idx: idx,
+                aria: link ? (link.getAttribute("aria-label") || "") : "",
+                txt: c.innerText || "",
+                has_link: Boolean(link)
+            };
+        })"""
+    )
+    entries: list[tuple[int, dict]] = []
+    for item in raw_items or []:
+        parsed = _parse_flight_card(item.get("aria", ""), item.get("txt", ""))
+        if (parsed.get("airline") or parsed.get("price")) and item.get("has_link", True):
+            entries.append((int(item["idx"]), parsed))
+    return entries
+
+
 async def _scrape_cards_on_page(
     page,
     origin: str,
@@ -858,7 +883,7 @@ async def _scrape_cards_on_page(
     checked_bags: int = 0,
     airline: str | None = None,
     trip_type: str | None = None,
-    currency: str = "USD",
+    currency: str = DEFAULT_CURRENCY,
 ) -> tuple[list[dict], list[dict], str]:
     eff_type = trip_type or ("round_trip" if return_date else "one_way")
     url = _build_google_flights_url(
@@ -876,47 +901,66 @@ async def _scrape_cards_on_page(
         await _apply_bag_filters(page, carry_on, checked_bags)
         cards = await _wait_for_flight_cards(page, timeout=20, label="outbound flights (with bags)")
 
-    outbound: list[dict] = []
-    card_entries: list[tuple] = []
-    for c in cards[:8]:
-        link = await c.query_selector("div.JMc5Xc")
-        aria = await link.get_attribute("aria-label") if link else ""
-        txt = await c.inner_text()
-        parsed = _parse_flight_card(aria, txt)
-        if parsed.get("airline") or parsed.get("price"):
-            outbound.append(parsed)
-            if link:
-                card_entries.append((link, parsed))
+    out_entries = await _extract_all_cards(page)
+    if not out_entries:
+        return [], [], page.url
+
+    priced_entries = [ce for ce in out_entries if _price_str_to_int(ce[1].get("price")) < 999999]
+    if airline and priced_entries:
+        air_low = airline.strip().lower()
+        pref_entries = [ce for ce in priced_entries if air_low in ce[1].get("airline", "").lower()]
+        if pref_entries:
+            priced_entries = pref_entries
+
+    chosen_entry = (
+        min(priced_entries, key=lambda ce: _price_str_to_int(ce[1].get("price")))
+        if priced_entries
+        else out_entries[0]
+    )
+    chosen_dom_idx, chosen_parsed = chosen_entry
+
+    others_sorted = sorted(
+        [f for idx, f in out_entries if idx != chosen_dom_idx],
+        key=lambda f: _price_str_to_int(f.get("price")),
+    )
+    outbound: list[dict] = [chosen_parsed] + others_sorted[:7]
 
     returning: list[dict] = []
-    if eff_type == "round_trip" and return_date and card_entries:
-        chosen_idx = 0
-        priced_entries = [
-            (idx, ce) for idx, ce in enumerate(card_entries)
-            if _price_str_to_int(ce[1].get("price")) < 999999
-        ]
-        if airline and priced_entries:
-            air_low = airline.strip().lower()
-            pref_entries = [x for x in priced_entries if air_low in x[1][1].get("airline", "").lower()]
-            if pref_entries:
-                priced_entries = pref_entries
-        if priced_entries:
-            chosen_idx = min(priced_entries, key=lambda x: _price_str_to_int(x[1][1].get("price")))[0]
+    if eff_type == "round_trip" and return_date and chosen_dom_idx < len(out_entries):
+        transitioned = False
+        for attempt in range(2):
+            try:
+                chosen_loc = page.locator("li.pIav2d").nth(chosen_dom_idx).locator("div.JMc5Xc").first
+                await chosen_loc.scroll_into_view_if_needed(timeout=4000)
+                await chosen_loc.click(position={"x": 80, "y": 25}, timeout=4000)
+            except Exception:
+                fresh_cards = await page.query_selector_all("li.pIav2d")
+                if chosen_dom_idx < len(fresh_cards):
+                    chosen_link = await fresh_cards[chosen_dom_idx].query_selector("div.JMc5Xc")
+                    if chosen_link:
+                        await page.evaluate("(el) => el.click()", chosen_link)
 
-        chosen_link = card_entries[chosen_idx][0]
-        if chosen_idx != 0 and chosen_idx < len(outbound):
-            chosen_item = outbound.pop(chosen_idx)
-            outbound.insert(0, chosen_item)
+            for _ in range(16):
+                await asyncio.sleep(0.25)
+                try:
+                    body_low = (await page.inner_text("body") or "").lower()
+                    if "returning flight" in body_low:
+                        transitioned = True
+                        break
+                except Exception:
+                    pass
+            if transitioned:
+                break
 
-        await page.evaluate("(el) => el.click()", chosen_link)
-        ret_cards = await _wait_for_flight_cards(page, timeout=22, label="return flights")
-        for c in ret_cards[:5]:
-            link = await c.query_selector("div.JMc5Xc")
-            aria = await link.get_attribute("aria-label") if link else ""
-            txt = await c.inner_text()
-            parsed = _parse_flight_card(aria, txt)
-            if parsed.get("airline") or parsed.get("price"):
-                returning.append(parsed)
+        if transitioned:
+            await asyncio.sleep(0.3)
+            await _wait_for_flight_cards(page, timeout=22, label="return flights")
+            ret_entries = await _extract_all_cards(page)
+            ret_sorted = sorted(
+                [f for _, f in ret_entries],
+                key=lambda f: _price_str_to_int(f.get("price")),
+            )
+            returning = ret_sorted[:8]
 
     if airline and outbound:
         air_low = airline.strip().lower()
@@ -939,7 +983,7 @@ async def scrape_flights_headless_async(
     checked_bags: int = 0,
     airline: str | None = None,
     trip_type: str | None = None,
-    currency: str = "USD",
+    currency: str = DEFAULT_CURRENCY,
 ) -> tuple[list[dict], list[dict], str]:
     from playwright.async_api import async_playwright
 
@@ -949,7 +993,7 @@ async def scrape_flights_headless_async(
 
     pw = await async_playwright().start()
     browser = await pw.chromium.launch(headless=True, args=["--no-sandbox", "--disable-setuid-sandbox"])
-    context = await browser.new_context(user_agent=_USER_AGENT, viewport={"width": 1280, "height": 900})
+    context = await browser.new_context(user_agent=_USER_AGENT, viewport={"width": 1280, "height": 900}, locale="en-CA")
     page = await context.new_page()
     try:
         return await _scrape_cards_on_page(
@@ -982,7 +1026,7 @@ def scrape_flights_headless(
     checked_bags: int = 0,
     airline: str | None = None,
     trip_type: str | None = None,
-    currency: str = "USD",
+    currency: str = DEFAULT_CURRENCY,
 ) -> tuple[list[dict], list[dict], str]:
     return _RUNNER.run_with_context(
         lambda page: _scrape_cards_on_page(
@@ -1066,7 +1110,7 @@ async def _extract_calendar_prices_for_anchor(
             iso = cell.get("iso", "")
             if not re.match(r"^\d{4}-\d{2}-\d{2}$", iso):
                 continue
-            pm = re.search(r"[$€£]\s*(\d[\d,]*)", cell.get("txt", ""))
+            pm = re.search(r"(?:CA|US)?[$€£]\s*(\d[\d,]*)", cell.get("txt", ""))
             if not pm:
                 continue
             dt = datetime.strptime(iso, "%Y-%m-%d")
@@ -1125,7 +1169,7 @@ async def _scan_flexible_range_on_page(
     carry_on: int = 0,
     checked_bags: int = 0,
     airline: str | None = None,
-    currency: str = "USD",
+    currency: str = DEFAULT_CURRENCY,
     on_progress: Callable[[str], None] | None = None,
 ) -> dict:
     win_start = datetime.strptime(window_start, "%Y-%m-%d")
@@ -1282,7 +1326,7 @@ def scan_flexible_range_headless(
     carry_on: int = 0,
     checked_bags: int = 0,
     airline: str | None = None,
-    currency: str = "USD",
+    currency: str = DEFAULT_CURRENCY,
     on_progress: Callable[[str], None] | None = None,
 ) -> dict:
     return _RUNNER.run_with_context(
@@ -1336,7 +1380,10 @@ def _load_search_cache() -> dict:
 
 
 def _open_url_in_browser(url: str) -> bool:
-    if not url.startswith("https://www.google.com/travel/flights"):
+    if not (
+        url.startswith("https://www.google.ca/travel/flights")
+        or url.startswith("https://www.google.com/travel/flights")
+    ):
         return False
     try:
         opened = webbrowser.open(url)
@@ -1348,22 +1395,43 @@ def _open_url_in_browser(url: str) -> bool:
         return False
 
 
-def _open_cached_flight(params: dict) -> str:
+def _open_cached_flight(params: dict, date_hint: str = "") -> str:
     cache = _load_search_cache()
-    if not cache:
-        return "I don't have a recent flight search cached yet, sir. Tell me the route and dates to search first."
-
     req_type = str(params.get("trip_type") or "").strip().lower().replace("-", "_").replace(" ", "_")
     entry = None
-    if req_type in ("one_way", "oneway"):
-        entry = cache.get("one_way")
-    elif req_type in ("round_trip", "roundtrip"):
-        entry = cache.get("round_trip")
-    if entry is None:
-        entry = cache.get("latest")
+
+    if cache:
+        if req_type in ("one_way", "oneway"):
+            entry = cache.get("one_way")
+        elif req_type in ("round_trip", "roundtrip"):
+            entry = cache.get("round_trip")
+
+        if entry is None and date_hint:
+            hint_iso = _parse_date(date_hint)
+            for key in ("latest", "range", "round_trip", "one_way"):
+                cand = cache.get(key)
+                if cand and cand.get("date") == hint_iso:
+                    entry = cand
+                    break
+
+        if entry is None:
+            entry = cache.get("latest")
+
+    if (not entry or not entry.get("page_url")) and params.get("origin") and params.get("destination") and (date_hint or params.get("date")):
+        orig, _ = _normalize_location(str(params.get("origin") or ""))
+        dest, _ = _normalize_location(str(params.get("destination") or ""))
+        dep = _parse_date(str(date_hint or params.get("date") or ""))
+        ret_raw = str(params.get("return_date") or "").strip()
+        ret = _parse_date(ret_raw) if ret_raw else None
+        eff_type = "one_way" if (req_type in ("one_way", "oneway") or not ret) else "round_trip"
+        curr = str(params.get("currency") or DEFAULT_CURRENCY).strip().upper()
+        direct_url = _build_google_flights_url(orig, dest, dep, ret, trip_type=eff_type, currency=curr)
+        if _open_url_in_browser(direct_url):
+            return f"Opened Google Flights for {orig} to {dest} on {dep} in your browser."
+        return f"I couldn't launch your browser, sir, but the flight link is: {direct_url}"
 
     if not entry or not entry.get("page_url"):
-        return "I couldn't find a matching saved flight link, sir. Please run a fresh flight search."
+        return "I couldn't find a matching saved flight link, sir. Tell me the route and dates to search first."
 
     if not _open_url_in_browser(entry["page_url"]):
         return f"I couldn't launch your browser, sir, but the flight link is: {entry['page_url']}"
@@ -1374,7 +1442,7 @@ def _open_cached_flight(params: dict) -> str:
         date_part += f" to {entry['return_date']}"
     return (
         f"Opened the {label} {entry.get('origin')} to {entry.get('destination')} option "
-        f"({date_part}, {entry.get('price', '')} {entry.get('currency', 'USD')} on {entry.get('airline', 'Google Flights')}) "
+        f"({date_part}, {entry.get('price', '')} {entry.get('currency', DEFAULT_CURRENCY)} on {entry.get('airline', 'Google Flights')}) "
         f"in your browser."
     )
 
@@ -1387,7 +1455,7 @@ def _parse_flights_regex(raw_text: str) -> list[dict]:
         r"[^\n]+\s*\n+"
         r"(Nonstop|\d+\s*stop[s]?)"
         r"(?:.*?\n+)*?"
-        r"(\$\d+)",
+        r"(?:CA|US)?(\$\d[\d,]*)",
         re.MULTILINE,
     )
     flights = []
@@ -1402,7 +1470,7 @@ def _parse_flights_regex(raw_text: str) -> list[dict]:
             "duration": dur.strip(),
             "stops": stop_count,
             "price": price.strip(),
-            "currency": "USD",
+            "currency": DEFAULT_CURRENCY,
         })
         if len(flights) >= 5:
             break
@@ -1422,7 +1490,7 @@ def _parse_flights_with_gemini(
         f"from this Google Flights page text:\n\n{raw_text[:12000]}\n\n"
         f"Return ONLY a JSON object with this exact structure:\n"
         f'{{"flights": [{{"airline":"...","departure":"HH:MM","arrival":"HH:MM",'
-        f'"duration":"Xh Ym","stops":0,"price":"...","currency":"USD"}}]}}\n'
+        f'"duration":"Xh Ym","stops":0,"price":"...","currency":"{DEFAULT_CURRENCY}"}}]}}\n'
         f'If no flights found, return: {{"flights": []}}'
     )
 
@@ -1477,7 +1545,7 @@ def _format_spoken(
             duration = f.get("duration", "")
             stops = f.get("stops", 0)
             price = f.get("price", "")
-            currency = f.get("currency", "USD")
+            currency = f.get("currency", DEFAULT_CURRENCY)
 
             stop_str = "non-stop" if stops == 0 else f"{stops} stop{'s' if stops > 1 else ''}"
             price_str = f"{price} {currency}".strip() if price else "price unavailable"
@@ -1500,7 +1568,7 @@ def _format_spoken(
             cheapest = min(priced, key=lambda x: _price_str_to_int(x["price"]))
             lines.append(
                 f"The cheapest one-way option is {cheapest.get('airline')} "
-                f"at {cheapest.get('price')} {cheapest.get('currency', 'USD')}."
+                f"at {cheapest.get('price')} {cheapest.get('currency', DEFAULT_CURRENCY)}."
             )
         return " ".join(lines)
 
@@ -1512,7 +1580,7 @@ def _format_spoken(
         cheapest_rt = min(priced_rt, key=lambda x: _price_str_to_int(x["price"])) if priced_rt else out0
         return (
             f"For a round trip from {origin} to {destination} departing {date} and returning {return_date}{bag_desc}, "
-            f"round-trip fares start around {cheapest_rt.get('price', 'unavailable')} {cheapest_rt.get('currency', 'USD')} "
+            f"round-trip fares start around {cheapest_rt.get('price', 'unavailable')} {cheapest_rt.get('currency', DEFAULT_CURRENCY)} "
             f"on {cheapest_rt.get('airline', 'available airlines')} ({out0.get('duration', '')}, {out_stops})."
         )
 
@@ -1537,7 +1605,7 @@ def _format_spoken(
 
     if cheapest_ret.get("airline", "").lower() != out0.get("airline", "").lower() or cheapest_ret.get("separate_tickets"):
         lines.append(
-            f"The lowest combined round-trip total is {cheapest_ret.get('price')} {cheapest_ret.get('currency', 'USD')}. "
+            f"The lowest combined round-trip total is {cheapest_ret.get('price')} {cheapest_ret.get('currency', DEFAULT_CURRENCY)}. "
             f"Please note this lowest price requires separate tickets: flying {out0.get('airline')} outbound and "
             f"{cheapest_ret.get('airline')} on the return flight departing at {cheapest_ret.get('departure')} "
             f"({cheapest_ret.get('duration')}, {cheap_stops})."
@@ -1546,13 +1614,13 @@ def _format_spoken(
             same_stops = "non-stop" if same_airline_ret.get("stops", 0) == 0 else f"{same_airline_ret.get('stops')} stop{'s' if same_airline_ret.get('stops', 0) > 1 else ''}"
             lines.append(
                 f"If you prefer to fly {out0.get('airline')} both ways ({same_stops}), the total round-trip fare is "
-                f"{same_airline_ret.get('price')} {same_airline_ret.get('currency', 'USD')}, returning at "
+                f"{same_airline_ret.get('price')} {same_airline_ret.get('currency', DEFAULT_CURRENCY)}, returning at "
                 f"{same_airline_ret.get('departure')} and arriving at {same_airline_ret.get('arrival')}."
             )
     else:
         lines.append(
             f"The round-trip flight on {cheapest_ret.get('airline')} is {cheapest_ret.get('price')} "
-            f"{cheapest_ret.get('currency', 'USD')} total, returning at {cheapest_ret.get('departure')} ({cheap_stops})."
+            f"{cheapest_ret.get('currency', DEFAULT_CURRENCY)} total, returning at {cheapest_ret.get('departure')} ({cheap_stops})."
         )
 
     if len(outbound) > 1:
@@ -1578,7 +1646,7 @@ def _format_range_spoken(
     dest = scan_res["destination"]
     w_start = scan_res["window_start"]
     w_end = scan_res["window_end"]
-    curr = scan_res.get("currency", "USD")
+    curr = scan_res.get("currency", DEFAULT_CURRENCY)
     durations = scan_res.get("durations", [])
 
     if not durations:
@@ -1675,7 +1743,7 @@ def _format_text_report(
             f"  Duration  : {f.get('duration',  'N/A')}",
             f"  Stops     : {stop_str}",
             f"  Baggage   : {c_bag}, {chk_bag}",
-            f"  Price     : {f.get('price', 'N/A')} {f.get('currency', 'USD')}",
+            f"  Price     : {f.get('price', 'N/A')} {f.get('currency', DEFAULT_CURRENCY)}",
             "",
         ]
 
@@ -1696,7 +1764,7 @@ def _format_text_report(
                 f"  Duration      : {f.get('duration',  'N/A')}",
                 f"  Stops         : {stop_str}",
                 f"  Baggage       : {c_bag}, {chk_bag}",
-                f"  Total RT Fare : {f.get('price', 'N/A')} {f.get('currency', 'USD')}",
+                f"  Total RT Fare : {f.get('price', 'N/A')} {f.get('currency', DEFAULT_CURRENCY)}",
             ]
             if f.get("layover"):
                 lines.append(f"  Layovers      : {f.get('layover')}")
@@ -1749,11 +1817,17 @@ def flight_finder(
 
     resolved = _resolve_search_window(params)
     if resolved["kind"] == "open_browser":
-        return _open_cached_flight(params)
+        return _open_cached_flight(params, date_hint=resolved.get("date_hint", ""))
     if resolved["kind"] == "clarification_needed":
         return resolved["message"]
     if resolved["kind"] == "error":
         return resolved["message"]
+
+    want_open_browser = (
+        bool(params.get("open_browser"))
+        or str(params.get("mode") or "").strip().lower() == "open_browser"
+        or str(params.get("action") or "").strip().lower() == "open_browser"
+    )
 
     raw_origin = str(params.get("origin") or "").strip()
     raw_dest = str(params.get("destination") or "").strip()
@@ -1771,9 +1845,9 @@ def flight_finder(
     cabin = str(params.get("cabin") or "economy").strip().lower()
     if cabin not in _CABIN_CODE:
         cabin = "economy"
-    currency = str(params.get("currency") or "USD").strip().upper()
+    currency = str(params.get("currency") or DEFAULT_CURRENCY).strip().upper()
     if currency not in ("USD", "CAD", "EUR", "GBP", "INR"):
-        currency = "USD"
+        currency = DEFAULT_CURRENCY
     save = bool(params.get("save", False))
 
     carry_on = max(0, int(params.get("carry_on") or params.get("carryon") or 0))
@@ -1825,7 +1899,7 @@ def flight_finder(
                     "airline": best0["airline"],
                     "page_url": best0["page_url"],
                 })
-                if bool(params.get("open_browser")) and best0.get("page_url"):
+                if want_open_browser and best0.get("page_url"):
                     _open_url_in_browser(best0["page_url"])
 
             spoken = _format_range_spoken(
@@ -1893,7 +1967,7 @@ def flight_finder(
             "airline": best_card.get("airline", ""),
             "page_url": page_url,
         })
-        if bool(params.get("open_browser")) and page_url:
+        if want_open_browser and page_url:
             _open_url_in_browser(page_url)
 
         spoken = _format_spoken(
