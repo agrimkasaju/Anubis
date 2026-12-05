@@ -219,9 +219,11 @@ uniform mat4 u_mvp;
 uniform float u_time;
 uniform float u_audio;
 uniform int u_state; // 0=IDLE, 1=LISTENING, 2=SPEAKING, 3=MUTED
+uniform float u_persona; // 0.0=ORION cyan, 1.0=NOIRO crimson
 
 out vec3 v_color;
 out float v_alpha;
+out float v_persona;
 
 void main() {
     vec3 p = a_position;
@@ -300,11 +302,10 @@ void main() {
     float pt_size;
 
     if (a_role >= 1.5) {
-        // Spherical Body: Darker background color of Orion's logo (deep midnight cyber-navy / obsidian cyan)
-        // Matches #06090F base and #0A2540 / #0B324D glow from Orion dashboard
-        vec3 dark_base = vec3(0.024, 0.055, 0.095);   // deep obsidian base #060e18
-        vec3 dark_glow = vec3(0.042, 0.165, 0.260);   // dark midnight cyan-navy glow #0b2a42
-        vec3 dark_core = vec3(0.055, 0.250, 0.380);   // subtle illuminated cyber-glow #0e4061
+        // Spherical Body: Darker background color of Orion's logo (cyan-navy) or Noiro (crimson-obsidian)
+        vec3 dark_base = mix(vec3(0.024, 0.055, 0.095), vec3(0.080, 0.015, 0.030), u_persona);
+        vec3 dark_glow = mix(vec3(0.042, 0.165, 0.260), vec3(0.240, 0.030, 0.075), u_persona);
+        vec3 dark_core = mix(vec3(0.055, 0.250, 0.380), vec3(0.380, 0.050, 0.110), u_persona);
 
         float t = sin(u_time * 2.0 + a_phase) * 0.5 + 0.5;
         col = mix(dark_base, mix(dark_glow, dark_core, t), 0.75);
@@ -315,13 +316,13 @@ void main() {
         alpha = mix(0.35, 0.72, depth_fade) * edge_falloff;
         pt_size = mix(2.6, 4.4, t);
     } else if (a_role >= 0.5) {
-        // Visage Perimeter Contours: Luminous intense electric cyan #59D4E6
-        col = vec3(0.35, 0.88, 0.95);
+        // Visage Perimeter Contours: Luminous electric cyan #59D4E6 or Noiro crimson #FF2A55
+        col = mix(vec3(0.35, 0.88, 0.95), vec3(1.0, 0.16, 0.33), u_persona);
         alpha = 0.95;
         pt_size = 5.2;
     } else {
-        // Visage Interior Lattice: Electric cyan
-        col = vec3(0.06, 0.68, 0.82);
+        // Visage Interior Lattice
+        col = mix(vec3(0.06, 0.68, 0.82), vec3(0.82, 0.08, 0.24), u_persona);
         alpha = 0.72;
         pt_size = 3.8;
     }
@@ -331,28 +332,32 @@ void main() {
         float scan_y = mod(1.8 * u_time, 2.6) - 1.3;
         float scan_dist = abs(animated_pos.y - scan_y);
         float scan_glow = exp(-16.0 * scan_dist * scan_dist);
-        col = mix(col, vec3(0.92, 1.0, 1.0), scan_glow * 0.85);
+        vec3 scan_hi = mix(vec3(0.92, 1.0, 1.0), vec3(1.0, 0.82, 0.86), u_persona);
+        col = mix(col, scan_hi, scan_glow * 0.85);
         alpha = clamp(alpha + scan_glow * 0.45, 0.0, 1.0);
         pt_size += scan_glow * 2.0;
     } else if (u_state == 2) { // SPEAKING
         float boost = clamp(u_audio * 1.5, 0.0, 1.0);
-        col = mix(col, vec3(0.1, 0.95, 1.0), boost);
+        vec3 speak_hi = mix(vec3(0.1, 0.95, 1.0), vec3(1.0, 0.25, 0.42), u_persona);
+        col = mix(col, speak_hi, boost);
         alpha = clamp(alpha + boost * 0.35, 0.0, 1.0);
         pt_size += u_audio * 2.2;
     } else if (u_state == 3) { // MUTED
-        col = vec3(0.20, 0.32, 0.38);
+        col = mix(vec3(0.20, 0.32, 0.38), vec3(0.38, 0.14, 0.20), u_persona);
         alpha *= 0.45;
     }
 
     gl_PointSize = pt_size * (1.0 + animated_pos.z * 0.55);
     v_color = col;
     v_alpha = alpha;
+    v_persona = u_persona;
 }
 """
 
 FRAGMENT_SHADER_SRC = """#version 330 core
 in vec3 v_color;
 in float v_alpha;
+in float v_persona;
 out vec4 fragColor;
 
 void main() {
@@ -369,7 +374,8 @@ void main() {
     float halo = exp(-r2 * 1.8) * 0.55;
     float intensity = (core + halo) * v_alpha;
 
-    vec3 final_rgb = mix(v_color, vec3(0.88, 1.0, 1.0), core * 0.55) * intensity;
+    vec3 core_tint = mix(vec3(0.88, 1.0, 1.0), vec3(1.0, 0.85, 0.88), v_persona);
+    vec3 final_rgb = mix(v_color, core_tint, core * 0.55) * intensity;
     float final_alpha = clamp(intensity * 0.90, 0.0, 1.0);
     fragColor = vec4(final_rgb, final_alpha);
 }
@@ -391,6 +397,8 @@ class _GLVisageWidget(QOpenGLWidget):
 
         self.state_code = 0  # 0=IDLE, 1=LISTENING, 2=SPEAKING, 3=MUTED
         self.audio_level = 0.0
+        self.persona = "orion"
+        self.persona_val = 0.0
         self.start_time = time.monotonic()
 
         self.program: QOpenGLShaderProgram | None = None
@@ -495,6 +503,7 @@ class _GLVisageWidget(QOpenGLWidget):
             self.program.setUniformValue("u_time", now)
             self.program.setUniformValue("u_audio", float(self.audio_level))
             self.program.setUniformValue("u_state", int(self.state_code))
+            self.program.setUniformValue("u_persona", float(self.persona_val))
 
             self.vao.bind()
             gl.glDrawArrays(gl.GL_POINTS, 0, self.num_points)
@@ -516,6 +525,8 @@ class _SoftwareVisageWidget(QWidget):
 
         self.state_code = 0
         self.audio_level = 0.0
+        self.persona = "orion"
+        self.persona_val = 0.0
         self.start_time = time.monotonic()
 
     def paintEvent(self, _):
@@ -563,9 +574,14 @@ class _SoftwareVisageWidget(QWidget):
         px = cx + fx * scale
         py = cy - fy * scale  # screen Y is inverted
 
-        color_body = QColor(10, 37, 64, 115)       # deep midnight cyber-navy #0a2540
-        color_edge = QColor(89, 212, 230, 225)     # electric cyan #59d4e6
-        color_fill = QColor(15, 173, 209, 150)     # cyan fill
+        if getattr(self, "persona", "orion") == "noiro":
+            color_body = QColor(48, 8, 20, 125)
+            color_edge = QColor(255, 42, 85, 235)
+            color_fill = QColor(200, 24, 66, 160)
+        else:
+            color_body = QColor(10, 37, 64, 115)       # deep midnight cyber-navy #0a2540
+            color_edge = QColor(89, 212, 230, 225)     # electric cyan #59d4e6
+            color_fill = QColor(15, 173, 209, 150)     # cyan fill
 
         # Batch draw points
         for i in range(self.num_points):
@@ -609,6 +625,7 @@ class OrionParticleCanvas(QWidget):
         self._points = generate_orion_point_cloud()
         self.speaking = False
         self.muted = False
+        self.persona = "orion"
         self.state = "INITIALISING"
         self._audio_level = 0.0
 
@@ -682,6 +699,13 @@ class OrionParticleCanvas(QWidget):
     def set_audio_level(self, level: float):
         self._audio_level = max(0.0, min(1.0, level))
         self._renderer.audio_level = self._audio_level
+
+    def set_persona(self, persona: str):
+        target = "noiro" if str(persona).strip().lower() == "noiro" else "orion"
+        self.persona = target
+        self._renderer.persona = target
+        self._renderer.persona_val = 1.0 if target == "noiro" else 0.0
+        self._renderer.update()
 
     # --- Mouse Gesture Disambiguation (Drag-to-Move vs. Click-to-Toggle) ---
     def mousePressEvent(self, event):

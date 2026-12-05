@@ -11,6 +11,8 @@ import {
   Copy,
   Check,
   Sparkles,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   AssistantAction,
@@ -18,11 +20,13 @@ import {
   AssistantChatResponse,
   AssistantMessage,
   AssistantOrbState,
+  AssistantPersona,
   FollowupChip,
 } from '../types/orion';
 import {
   cancelFlightTrackerApi,
   fetchAssistantCapabilities,
+  fetchNoiroSpeech,
   pollAssistantTask,
   pollFlightTrackersApi,
   resetAssistantSession,
@@ -53,6 +57,7 @@ interface OrionAssistantPanelProps {
 
 export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuthed = true }) => {
   const [sessionId] = useState<string>(getSessionId);
+  const [persona, setPersona] = useState<AssistantPersona>('orion');
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [input, setInput] = useState('');
   const [orbState, setOrbState] = useState<AssistantOrbState>('idle');
@@ -62,11 +67,43 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
   const [showCapabilities, setShowCapabilities] = useState(false);
   const [capabilities, setCapabilities] = useState<AssistantCapabilitiesResponse | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [noiroVoiceEnabled, setNoiroVoiceEnabled] = useState(true);
 
   const pollTimerRef = useRef<number | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activeAudioUrlRef = useRef<string | null>(null);
+
+  const stopNoiroAudio = () => {
+    if (activeAudioRef.current) {
+      activeAudioRef.current.pause();
+      activeAudioRef.current = null;
+    }
+    if (activeAudioUrlRef.current) {
+      window.URL.revokeObjectURL(activeAudioUrlRef.current);
+      activeAudioUrlRef.current = null;
+    }
+  };
+
+  const playNoiroAudio = async (text: string, mood?: string) => {
+    if (!noiroVoiceEnabled || !text.trim()) return;
+    try {
+      const wavBlob = await fetchNoiroSpeech(text, mood);
+      if (!mountedRef.current) return;
+      stopNoiroAudio();
+      const url = window.URL.createObjectURL(wavBlob);
+      activeAudioUrlRef.current = url;
+      const audio = new Audio(url);
+      activeAudioRef.current = audio;
+      audio.onended = () => stopNoiroAudio();
+      audio.onerror = () => stopNoiroAudio();
+      await audio.play().catch(() => stopNoiroAudio());
+    } catch {
+      // Non-fatal: keep text response readable even if audio fails
+    }
+  };
 
   const stopPolling = () => {
     if (pollTimerRef.current !== null) {
@@ -91,6 +128,7 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
     return () => {
       mountedRef.current = false;
       stopPolling();
+      stopNoiroAudio();
     };
   }, [isAuthed]);
 
@@ -101,9 +139,15 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
   const appendAssistantResponse = (res: AssistantChatResponse) => {
     const nextOrb: AssistantOrbState = res.assistant_state || 'idle';
     setOrbState(nextOrb);
+    const respPersona: AssistantPersona = res.persona === 'noiro' ? 'noiro' : res.persona === 'orion' ? 'orion' : persona;
+    if (res.persona === 'noiro' || res.persona === 'orion') {
+      setPersona(res.persona);
+    }
     const msg: AssistantMessage = {
       id: `asst_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       role: 'assistant',
+      persona: respPersona,
+      mood: res.mood,
       text: res.message || 'Done.',
       card: res.card,
       followups: res.followups,
@@ -111,6 +155,9 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
     };
     setMessages((prev) => [...prev, msg]);
     refreshCapabilities();
+    if (respPersona === 'noiro' && nextOrb !== 'error' && noiroVoiceEnabled && res.message) {
+      void playNoiroAudio(res.message, res.mood);
+    }
   };
 
   const startTaskPolling = (taskId: string, initialProgress?: string) => {
@@ -183,8 +230,13 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
         session_id: sessionId,
         message: opts.message,
         action: opts.action,
+        persona,
       });
       if (!mountedRef.current) return;
+
+      if (res.persona === 'noiro' || res.persona === 'orion') {
+        setPersona(res.persona);
+      }
 
       if (res.status === 'running' && res.task_id) {
         startTaskPolling(res.task_id, res.latest_progress);
@@ -234,6 +286,7 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
     setLiveProgress(null);
     setMessages([]);
     setOrbState('idle');
+    setPersona('orion');
     setShowCapabilities(false);
     try {
       await resetAssistantSession(sessionId);
@@ -315,30 +368,56 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
 
   const hasConversation = messages.length > 0 || isBusy;
   const activeCount = capabilities?.active_trackers_count ?? 0;
+  const isNoiro = persona === 'noiro';
+  const noiroOnline = capabilities?.noiro_status?.online ?? false;
+
+  const switchPersona = (target: AssistantPersona) => {
+    if (isBusy || target === persona) return;
+    dispatchTurn({
+      action: { type: 'set_persona', payload: { persona: target } },
+      userLabel: target === 'noiro' ? 'Switch to Noiro' : 'Switch to Orion',
+    });
+  };
 
   return (
-    <section className="nexus-glass rounded-2xl p-4 md:p-5 flex flex-col min-h-[480px] max-h-[680px]">
+    <section
+      className={`nexus-glass rounded-2xl p-4 md:p-5 flex flex-col min-h-[480px] max-h-[680px] transition-colors ${
+        isNoiro ? 'border border-rose-500/35 shadow-[0_0_24px_rgba(244,63,94,0.12)]' : ''
+      }`}
+    >
       {/* Compact Header */}
-      <div className="flex items-center justify-between gap-2 pb-3 border-b border-sky-900/30 flex-shrink-0">
+      <div
+        className={`flex items-center justify-between gap-2 pb-3 border-b flex-shrink-0 ${
+          isNoiro ? 'border-rose-900/45' : 'border-sky-900/30'
+        }`}
+      >
         <div className="flex items-center space-x-2.5 min-w-0">
-          {hasConversation && <OrionSphereAvatar state={orbState} size={50} />}
+          {hasConversation && <OrionSphereAvatar state={orbState} persona={persona} size={50} />}
           <div className="min-w-0">
-            <h2 className="text-xs md:text-sm font-bold font-mono tracking-wider text-slate-100 uppercase truncate">
-              Orion Assistant &amp; Flights
+            <h2
+              className={`text-xs md:text-sm font-bold font-mono tracking-wider uppercase truncate ${
+                isNoiro ? 'text-rose-200' : 'text-slate-100'
+              }`}
+            >
+              {isNoiro ? 'Noiro — Local Unfiltered' : 'Orion Assistant & Flights'}
             </h2>
             <div className="flex items-center space-x-2 mt-0.5 text-[10px] font-mono">
               <span
                 className={`inline-flex items-center space-x-1 px-1.5 py-0.5 rounded border ${
-                  orbState === 'searching'
-                    ? 'bg-cyan-950/60 text-cyan-300 border-cyan-500/40'
-                    : orbState === 'awaiting_followup'
-                      ? 'bg-amber-950/50 text-amber-300 border-amber-500/40'
-                      : 'bg-emerald-950/40 text-emerald-300 border-emerald-600/30'
+                  isNoiro
+                    ? orbState === 'error'
+                      ? 'bg-rose-950/70 text-rose-300 border-rose-500/50'
+                      : 'bg-rose-950/50 text-rose-300 border-rose-500/40'
+                    : orbState === 'searching'
+                      ? 'bg-cyan-950/60 text-cyan-300 border-cyan-500/40'
+                      : orbState === 'awaiting_followup'
+                        ? 'bg-amber-950/50 text-amber-300 border-amber-500/40'
+                        : 'bg-emerald-950/40 text-emerald-300 border-emerald-600/30'
                 }`}
               >
                 <span>{statusBadgeText}</span>
               </span>
-              {activeCount > 0 && (
+              {!isNoiro && activeCount > 0 && (
                 <button
                   type="button"
                   onClick={() => dispatchTurn({ action: { type: 'list_trackers', payload: {} }, userLabel: 'List active trackers' })}
@@ -354,19 +433,80 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
         </div>
 
         <div className="flex items-center space-x-1.5 flex-shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowCapabilities((prev) => !prev)}
-            className={`inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg text-[11px] font-mono border transition ${
-              showCapabilities
-                ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/50'
-                : 'bg-slate-900/90 hover:bg-slate-800 text-slate-300 border-sky-900/40'
-            }`}
-            title="Show list of things you can say"
+          {/* ORION / NOIRO Toggle Pill */}
+          <div
+            className="inline-flex items-center rounded-lg bg-slate-950/90 border border-slate-800 p-0.5 text-[10px] font-mono"
+            role="group"
+            aria-label="Persona selector"
           >
-            <HelpCircle className="w-3.5 h-3.5 text-cyan-400" />
-            <span className="hidden sm:inline">Prompts</span>
-          </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => switchPersona('orion')}
+              className={`px-2 py-1 rounded-md transition ${
+                !isNoiro
+                  ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/40'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              ORION
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => switchPersona('noiro')}
+              title={noiroOnline ? 'Local Noiro server online' : 'Local Noiro server offline'}
+              className={`inline-flex items-center space-x-1 px-2 py-1 rounded-md transition ${
+                isNoiro
+                  ? 'bg-rose-500/25 text-rose-200 border border-rose-500/50'
+                  : 'text-slate-400 hover:text-rose-200'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  noiroOnline ? 'bg-emerald-400' : 'bg-rose-500/70'
+                }`}
+              />
+              <span>NOIRO</span>
+            </button>
+          </div>
+
+          {isNoiro && (
+            <button
+              type="button"
+              onClick={() => {
+                setNoiroVoiceEnabled((prev) => {
+                  const next = !prev;
+                  if (!next) stopNoiroAudio();
+                  return next;
+                });
+              }}
+              className={`inline-flex items-center space-x-1 px-2 py-1.5 rounded-lg text-[11px] font-mono border transition ${
+                noiroVoiceEnabled
+                  ? 'bg-rose-950/60 text-rose-200 border-rose-500/45 hover:bg-rose-900/60'
+                  : 'bg-slate-900/90 text-slate-400 border-slate-700 hover:text-slate-200'
+              }`}
+              title={noiroVoiceEnabled ? 'Mute Noiro local voice' : 'Unmute Noiro local voice'}
+            >
+              {noiroVoiceEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            </button>
+          )}
+
+          {!isNoiro && (
+            <button
+              type="button"
+              onClick={() => setShowCapabilities((prev) => !prev)}
+              className={`inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg text-[11px] font-mono border transition ${
+                showCapabilities
+                  ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/50'
+                  : 'bg-slate-900/90 hover:bg-slate-800 text-slate-300 border-sky-900/40'
+              }`}
+              title="Show list of things you can say"
+            >
+              <HelpCircle className="w-3.5 h-3.5 text-cyan-400" />
+              <span className="hidden sm:inline">Prompts</span>
+            </button>
+          )}
 
           {hasConversation && (
             <button
@@ -388,43 +528,74 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
           <div className="space-y-3">
             {!hasConversation && (
               <div className="flex flex-col items-center text-center pt-1 pb-2 space-y-1.5">
-                <OrionSphereAvatar state={orbState} size={126} />
-                <div className="text-xs font-mono font-bold text-cyan-300 tracking-wide flex items-center space-x-1">
+                <OrionSphereAvatar state={orbState} persona={persona} size={126} />
+                <div
+                  className={`text-xs font-mono font-bold tracking-wide flex items-center space-x-1 ${
+                    isNoiro ? 'text-rose-300' : 'text-cyan-300'
+                  }`}
+                >
                   <Sparkles className="w-3.5 h-3.5" />
-                  <span>WHAT CAN I HELP YOU WITH?</span>
+                  <span>{isNoiro ? 'NOIRO SANDBOX ACTIVE' : 'WHAT CAN I HELP YOU WITH?'}</span>
                 </div>
                 <p className="text-[11px] font-mono text-slate-400 max-w-sm">
-                  Pick a prompt below or ask naturally — I&apos;ll guide you with follow-ups for dates, duration, or tracking.
+                  {isNoiro
+                    ? 'Local unfiltered mode on pop-os-1. Use /search <query>, /stock <TICKER>, or /orion.'
+                    : "Pick a prompt below or ask naturally — I'll guide you with follow-ups for dates, duration, or tracking."}
                 </p>
               </div>
             )}
 
-            <div className="space-y-2.5">
-              {(capabilities?.groups || []).map((grp) => (
-                <div
-                  key={grp.id}
-                  className="rounded-xl bg-slate-950/65 border border-sky-900/35 p-2.5 space-y-1.5"
-                >
-                  <div className="flex items-center space-x-1.5 text-[11px] font-mono font-bold text-slate-200">
-                    {groupIcon(grp.id)}
-                    <span>{grp.title}</span>
+            {!isNoiro ? (
+              <div className="space-y-2.5">
+                {(capabilities?.groups || []).map((grp) => (
+                  <div
+                    key={grp.id}
+                    className="rounded-xl bg-slate-950/65 border border-sky-900/35 p-2.5 space-y-1.5"
+                  >
+                    <div className="flex items-center space-x-1.5 text-[11px] font-mono font-bold text-slate-200">
+                      {groupIcon(grp.id)}
+                      <span>{grp.title}</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {grp.items.map((item) => (
+                        <button
+                          key={item.label}
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleChipClick(item)}
+                          className="text-left px-2.5 py-1 rounded-lg bg-slate-900/90 hover:bg-cyan-950/60 border border-sky-800/40 hover:border-cyan-400/50 text-[11px] font-mono text-cyan-200 transition disabled:opacity-50"
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {grp.items.map((item) => (
-                      <button
-                        key={item.label}
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => handleChipClick(item)}
-                        className="text-left px-2.5 py-1 rounded-lg bg-slate-900/90 hover:bg-cyan-950/60 border border-sky-800/40 hover:border-cyan-400/50 text-[11px] font-mono text-cyan-200 transition disabled:opacity-50"
-                      >
-                        {item.label}
-                      </button>
-                    ))}
-                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="rounded-xl bg-slate-950/75 border border-rose-900/45 p-2.5 space-y-1.5">
+                <div className="text-[11px] font-mono font-bold text-rose-200">
+                  Noiro Sandbox Commands
                 </div>
-              ))}
-            </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: '/stock NVDA', message: '/stock NVDA' },
+                    { label: '/search latest AI chip news', message: '/search latest AI chip news' },
+                    { label: 'Switch back to Orion', action: { type: 'set_persona', payload: { persona: 'orion' } } },
+                  ].map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handleChipClick(item)}
+                      className="text-left px-2.5 py-1 rounded-lg bg-slate-900/90 hover:bg-rose-950/60 border border-rose-800/45 hover:border-rose-400/55 text-[11px] font-mono text-rose-200 transition disabled:opacity-50"
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -441,10 +612,27 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
               <div
                 className={`max-w-[94%] rounded-xl px-3.5 py-2.5 text-xs font-mono leading-relaxed ${
                   msg.role === 'user'
-                    ? 'bg-cyan-600/20 border border-cyan-500/40 text-cyan-100'
-                    : 'bg-slate-950/85 border border-sky-900/40 text-slate-200 w-full'
+                    ? isNoiro
+                      ? 'bg-rose-600/20 border border-rose-500/40 text-rose-100'
+                      : 'bg-cyan-600/20 border border-cyan-500/40 text-cyan-100'
+                    : msg.persona === 'noiro'
+                      ? 'bg-slate-950/90 border border-rose-500/40 text-rose-50 w-full'
+                      : 'bg-slate-950/85 border border-sky-900/40 text-slate-200 w-full'
                 }`}
               >
+                {msg.role === 'assistant' && (
+                  <div className="flex items-center justify-between mb-1">
+                    <span
+                      className={`text-[9px] font-bold tracking-widest uppercase px-1.5 py-0.5 rounded border ${
+                        msg.persona === 'noiro'
+                          ? 'bg-rose-950/70 text-rose-300 border-rose-500/40'
+                          : 'bg-cyan-950/60 text-cyan-300 border-cyan-500/30'
+                      }`}
+                    >
+                      {msg.persona === 'noiro' ? 'NOIRO' : 'ORION'}
+                    </span>
+                  </div>
+                )}
                 <div className="flex items-start justify-between gap-2">
                   <div className="whitespace-pre-wrap break-words flex-1">{msg.text}</div>
                   {msg.role === 'assistant' && (
@@ -485,7 +673,11 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
                       type="button"
                       disabled={isBusy}
                       onClick={() => handleChipClick(chip)}
-                      className="px-2.5 py-1 rounded-lg bg-sky-950/60 hover:bg-cyan-950/70 active:scale-95 border border-cyan-500/35 hover:border-cyan-400/70 text-[11px] font-mono text-cyan-200 transition disabled:opacity-50"
+                      className={`px-2.5 py-1 rounded-lg active:scale-95 border text-[11px] font-mono transition disabled:opacity-50 ${
+                        isNoiro
+                          ? 'bg-rose-950/50 hover:bg-rose-900/60 border-rose-500/40 hover:border-rose-400/70 text-rose-200'
+                          : 'bg-sky-950/60 hover:bg-cyan-950/70 border-cyan-500/35 hover:border-cyan-400/70 text-cyan-200'
+                      }`}
                     >
                       {chip.label}
                     </button>
@@ -513,7 +705,12 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
       </div>
 
       {/* Composer Bar */}
-      <form onSubmit={handleSubmit} className="pt-3 border-t border-sky-900/30 flex space-x-2 flex-shrink-0">
+      <form
+        onSubmit={handleSubmit}
+        className={`pt-3 border-t flex space-x-2 flex-shrink-0 ${
+          isNoiro ? 'border-rose-900/45' : 'border-sky-900/30'
+        }`}
+      >
         <input
           ref={inputRef}
           type="text"
@@ -521,16 +718,26 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
           onChange={(e) => setInput(e.target.value)}
           disabled={isBusy}
           placeholder={
-            orbState === 'awaiting_followup'
-              ? 'Reply or click a follow-up option above...'
-              : 'Ask about flights, price tracking, weather, or web...'
+            isNoiro
+              ? 'Speak freely with Noiro (local unfiltered — /search, /stock, /orion)...'
+              : orbState === 'awaiting_followup'
+                ? 'Reply or click a follow-up option above...'
+                : 'Ask about flights, price tracking, weather, or web...'
           }
-          className="flex-1 px-3.5 py-2.5 bg-slate-950 border border-sky-900/40 rounded-xl text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-cyan-500 disabled:opacity-60"
+          className={`flex-1 px-3.5 py-2.5 bg-slate-950 border rounded-xl text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none disabled:opacity-60 ${
+            isNoiro
+              ? 'border-rose-900/50 focus:border-rose-500'
+              : 'border-sky-900/40 focus:border-cyan-500'
+          }`}
         />
         <button
           type="submit"
           disabled={isBusy || !input.trim()}
-          className="px-3.5 py-2.5 bg-cyan-500/15 hover:bg-cyan-500/25 active:scale-95 text-cyan-300 border border-cyan-500/40 rounded-xl text-xs font-mono font-bold transition flex items-center space-x-1.5 disabled:opacity-45"
+          className={`px-3.5 py-2.5 active:scale-95 border rounded-xl text-xs font-mono font-bold transition flex items-center space-x-1.5 disabled:opacity-45 ${
+            isNoiro
+              ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border-rose-500/45'
+              : 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border-cyan-500/40'
+          }`}
           title="Send message"
         >
           {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}

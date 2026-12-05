@@ -104,3 +104,21 @@
 - [x] Phase 3: Build `orionVisagePaths.ts` and `OrionSphereAvatar.tsx` (obsidian sphere + projected cyan visage + two counter-rotating diagonal rings, zero particles).
 - [x] Phase 4: Build `OrionAssistantPanel.tsx`, `FlightResultCard.tsx`, `FlightTrackersCard.tsx`, move assistant to right column above Stocks in `App.tsx`, remove `QuickSearchCard.tsx`.
 - [x] Phase 5: Write backend + HTTP auth tests, run full pytest suite, build `frontend/dist`, and visually inspect desktop/mobile Playwright screenshots.
+
+---
+
+# Plan (Active): Noiro Abliterated Mode (Female Local Alter-Ego, Pass 1 — Phases 1–3)
+
+## Long-Running Task Specification
+- **Task ID:** ANUBIS-NOIRO-MODE-2026
+- **Plan Source:** `.claudedocs/plan/20261205/noiro_abliterated_mode_implementation_plan.md`
+- **Objective:** Add Noiro (Orion's female abliterated local alter-ego) across Dashboard PWA and Desktop Anubis backed by `pop-os-1:8080` (`models/qwen_options_abliterated-Q4_K_M-imat.gguf`), with zero new pip dependencies, crimson-obsidian avatar inversion, isolated history, and strictly read-only `/search` and `/stock` support.
+
+## Execution Epochs
+
+### Epoch 21: Noiro Mode Pass 1 (`noiro_client.py`, Dashboard PWA & Desktop HUD)
+- [x] Phase 1: Create `noiro_client.py` (`httpx`, `/no_think`, `parse_mood_and_text`, `NoiroOfflineError`) & `core/noiro_prompt.txt`, and add `launch_browser=False` option to `actions/stock_actions.py`.
+- [x] Phase 2: Integrate persona switching, isolated `noiro_history`, read-only `/search` & `/stock`, and `/api/assistant/noiro/health` into `dashboard_assistant.py` and `orion_dashboard.py`.
+- [x] Phase 3a: Update Dashboard React UI (`types/orion.ts`, `api/client.ts`, crimson `OrionSphereAvatar.tsx`, `OrionAssistantPanel.tsx` ORION/NOIRO toggle) and rebuild `frontend/dist`.
+- [x] Phase 3b: Integrate Desktop Anubis persona toggle, crimson 3D visage shader (`orion_visage.py`), HUD theme swap (`ui.py`), and `switch_persona` tool / mic pause (`main.py`).
+- [x] Phase 3c: Add `tests/test_noiro_mode.py`, run full Anubis pytest suite + Vite build + live `pop-os-1:8080` verification.

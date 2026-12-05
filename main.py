@@ -62,12 +62,16 @@ def _ensure_display_environment():
 
 _ensure_display_environment()
 
+import re
 import numpy as np
 from scipy import signal as dsp
 import sounddevice as sd
 from google import genai
 from google.genai import types
 from ui import JarvisUI
+from noiro_client import NoiroOfflineError, detect_persona_switch, noiro_client
+from core.noiro_stt import NoiroVoiceVAD, noiro_stt
+from core.noiro_voice import noiro_voice
 from config import (
     SUPPORTED_ORION_VOICES,
     get_gemini_live_model,
@@ -766,6 +770,26 @@ TOOL_DECLARATIONS = [
             "required": []
         }
     },
+    {
+        "name": "switch_persona",
+        "description": (
+            "Switches Desktop Anubis between 'orion' (default voice/tool mode) and 'noiro' "
+            "(Orion's female local unfiltered alter-ego running on pop-os-1 with read-only /search and /stock). "
+            "Call this IMMEDIATELY whenever the user asks to turn on, enable, activate, or switch to Noiro, "
+            "abliterated mode, obliterated mode, unfiltered mode, uncensored mode, or voice transcriptions like "
+            "'Neuro' or 'Neuron', and stay silent afterward. Call with 'orion' to switch back."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "persona": {
+                    "type": "STRING",
+                    "description": "Target persona mode: 'noiro' or 'orion'."
+                }
+            },
+            "required": ["persona"]
+        }
+    },
 ]
 
 
@@ -797,11 +821,20 @@ class JarvisLive:
         self._active_lang: str = get_orion_language_code()
         self._active_style: str = get_orion_accent_style()
         self._last_voice_switch_ts: float = 0.0
+        self._active_persona: str = "orion"
+        self._noiro_history: list[dict[str, str]] = []
+        self._noiro_lock = threading.Lock()
+        self._noiro_turn_lock = threading.Lock()
+        self._noiro_vad = NoiroVoiceVAD()
         self.ui.on_text_command = self._on_text_command
+        if hasattr(self.ui, "on_persona_toggle"):
+            self.ui.on_persona_toggle = self.toggle_persona
         if hasattr(self.ui, "_win"):
             win = self.ui._win
             self._capture_desired = bool(win.isVisible() and not win.isMinimized() and not self.ui.muted)
             win.on_audio_state_changed = self._set_audio_capture_enabled
+        else:
+            self._capture_desired = bool(not getattr(self.ui, "muted", False))
 
     def _set_audio_capture_enabled(self, enabled: bool):
         """Called from Qt thread when UI visibility or mute changes."""
@@ -903,7 +936,206 @@ class JarvisLive:
                 else:
                     self.set_thinking(False)
 
+    def set_persona(self, target: str) -> str:
+        """Switches Desktop Anubis between ORION and NOIRO (local unfiltered mode)."""
+        desired = "noiro" if str(target).strip().lower() == "noiro" else "orion"
+        if desired == "noiro":
+            health = noiro_client.check_health(timeout=1.5)
+            if not health.get("online"):
+                msg = (
+                    f"Noiro offline ({health.get('url')} unreachable: {health.get('error')}). "
+                    "Staying on ORION."
+                )
+                self.ui.write_log(f"SYS: {msg}")
+                return msg
+            self._active_persona = "noiro"
+            self._flush_out_queue()
+            self.stop_speaking()
+            self._noiro_vad.reset()
+            if hasattr(self.ui, "_win"):
+                win = self.ui._win
+                self._set_audio_capture_enabled(
+                    bool(win.isVisible() and not win.isMinimized() and not self.ui.muted)
+                )
+            else:
+                self._set_audio_capture_enabled(not getattr(self.ui, "muted", False))
+            if hasattr(self.ui, "set_persona"):
+                self.ui.set_persona("noiro")
+            self.ui.set_state("MUTED" if getattr(self.ui, "muted", False) else "LISTENING")
+            self.ui.write_log(
+                "SYS: N.O.I.R.O active — local voice mic & female TTS enabled (say 'back to Orion' or /orion to exit)."
+            )
+
+            def _warmup_and_greet():
+                self._noiro_vad.warmup()
+                noiro_stt.warmup()
+                if noiro_voice.warmup() and self._active_persona == "noiro":
+                    noiro_voice.speak_streaming(
+                        "Noiro online. Speak plainly.",
+                        mood="polite_cold",
+                        on_start=lambda: self.set_speaking(True),
+                        on_end=self._on_noiro_speech_end,
+                    )
+
+            threading.Thread(target=_warmup_and_greet, daemon=True).start()
+            return "Switched to Noiro mode. Gemini Live isolated; local voice active. Stay completely silent now."
+
+        noiro_voice.stop()
+        self._noiro_vad.reset()
+        self._active_persona = "orion"
+        if hasattr(self.ui, "set_persona"):
+            self.ui.set_persona("orion")
+        if hasattr(self.ui, "_win"):
+            win = self.ui._win
+            self._set_audio_capture_enabled(
+                bool(win.isVisible() and not win.isMinimized() and not self.ui.muted)
+            )
+        else:
+            self._set_audio_capture_enabled(not getattr(self.ui, "muted", False))
+        if not self.ui.muted:
+            self.ui.set_state("LISTENING")
+        self.ui.write_log("SYS: O.R.I.O.N restored.")
+        return "Switched back to Orion mode."
+
+    def toggle_persona(self) -> str:
+        next_persona = "orion" if self._active_persona == "noiro" else "noiro"
+        return self.set_persona(next_persona)
+
+    def _on_noiro_speech_end(self) -> None:
+        self._mic_unmute_after = time.monotonic() + 0.45
+        self._noiro_vad.reset()
+        self.set_speaking(False)
+        self.set_thinking(False)
+
+    def _handle_noiro_voice_utterance(self, audio_f32: np.ndarray) -> None:
+        """Transcribes local Noiro mic speech via Whisper and handles the turn without Gemini."""
+        if not self._noiro_turn_lock.acquire(blocking=False):
+            return
+        try:
+            if self._active_persona != "noiro":
+                return
+            self.set_thinking(True)
+            t0 = time.perf_counter()
+            transcript = noiro_stt.transcribe(audio_f32)
+            stt_ms = (time.perf_counter() - t0) * 1000.0
+            print(f"[NOIRO STT] 🎙️ {len(audio_f32)/16000:.2f}s audio -> {stt_ms:.0f}ms: {transcript!r}")
+            if not transcript or self._active_persona != "noiro":
+                self.set_thinking(False)
+                return
+            self.ui.write_log(f"You: {transcript}")
+            switch_target = detect_persona_switch(transcript)
+            if switch_target == "orion":
+                self.set_thinking(False)
+                self.set_persona("orion")
+                return
+            self._handle_noiro_desktop_text(transcript, speak_reply=True)
+        except Exception as exc:
+            print(f"[NOIRO VOICE] ⚠️ Utterance handling failed: {exc}")
+            self.set_thinking(False)
+        finally:
+            self._noiro_turn_lock.release()
+
+    def _handle_noiro_desktop_text(self, text: str, speak_reply: bool = True) -> str:
+        """Handles a Noiro turn in Desktop Anubis without Gemini Live or host-mutating tools."""
+        clean_msg = text.strip()
+        if not clean_msg:
+            return ""
+        self.set_thinking(True)
+        user_payload = clean_msg
+
+        stock_m = re.match(
+            r"^(?:/stock|(?:analyze|check|run)\s+stock(?:\s+analysis)?(?:\s+for|\s+on)?)\s+\$?([A-Za-z][A-Za-z0-9.\-]{0,7})\b",
+            clean_msg,
+            re.IGNORECASE,
+        )
+        search_m = re.match(r"^(?:/search|search(?:\s+the\s+web)?\s+for|look\s+up)\s+(.+)$", clean_msg, re.IGNORECASE)
+
+        try:
+            if stock_m:
+                from actions.stock_actions import get_stock_analysis
+                sym = stock_m.group(1).upper()
+                self.ui.write_log(f"SYS: Noiro pulling read-only stock analysis for {sym}...")
+                raw_analysis = get_stock_analysis(sym, launch_browser=False)
+                user_payload = (
+                    f"User asked about stock {sym}: {clean_msg}\n\n"
+                    f"Read-only stock-analyzer output:\n{raw_analysis}\n\n"
+                    "Deliver your sharp, blunt, concise assessment."
+                )
+            elif search_m:
+                from actions.web_search import _ddg_search, _format_ddg
+                query = search_m.group(1).strip()
+                results = _ddg_search(query, max_results=5)
+                snippets = _format_ddg(query, results) if results else "No web results returned."
+                user_payload = (
+                    f"Read-only web search query: {query}\n\n"
+                    f"Search Snippets:\n{snippets}\n\n"
+                    "Answer the user directly using these snippets."
+                )
+
+            with self._noiro_lock:
+                history = list(self._noiro_history)
+            msgs = history + [{"role": "user", "content": user_payload}]
+
+            reply = ""
+            mood = "polite_cold"
+            if speak_reply and self._active_persona == "noiro" and noiro_voice.is_available():
+                collected_parts: list[str] = []
+
+                def _stream_sentences():
+                    for s_mood, s_text in noiro_client.chat_multi_turn_stream(msgs):
+                        collected_parts.append(s_text)
+                        yield s_mood, s_text
+
+                spoke = noiro_voice.speak_sentence_stream(
+                    _stream_sentences(),
+                    on_start=lambda: (self.set_thinking(False), self.set_speaking(True)),
+                    on_end=self._on_noiro_speech_end,
+                )
+                reply = " ".join(collected_parts).strip()
+                if not reply and not spoke:
+                    mood, reply = noiro_client.chat_multi_turn(msgs)
+                    noiro_voice.speak_streaming(
+                        reply,
+                        mood=mood,
+                        on_start=lambda: (self.set_thinking(False), self.set_speaking(True)),
+                        on_end=self._on_noiro_speech_end,
+                    )
+            else:
+                mood, reply = noiro_client.chat_multi_turn(msgs)
+                if speak_reply and self._active_persona == "noiro":
+                    noiro_voice.speak_streaming(
+                        reply,
+                        mood=mood,
+                        on_start=lambda: (self.set_thinking(False), self.set_speaking(True)),
+                        on_end=self._on_noiro_speech_end,
+                    )
+
+            with self._noiro_lock:
+                self._noiro_history.append({"role": "user", "content": clean_msg[:900]})
+                self._noiro_history.append({"role": "assistant", "content": reply[:900]})
+                if len(self._noiro_history) > 16:
+                    self._noiro_history = self._noiro_history[-16:]
+
+            self.ui.write_log(f"Noiro: {reply}")
+            return reply
+        except NoiroOfflineError as exc:
+            err_msg = f"Noiro offline ({exc}). No silent cloud fallback used."
+            self.ui.write_log(f"ERR: {err_msg}")
+            return err_msg
+        finally:
+            self.set_thinking(False)
+            if not self._is_speaking and not getattr(self.ui, "muted", False):
+                self.ui.set_state("LISTENING")
+
     def _on_text_command(self, text: str):
+        switch_target = detect_persona_switch(text)
+        if switch_target in ("noiro", "orion"):
+            threading.Thread(target=self.set_persona, args=(switch_target,), daemon=True).start()
+            return
+        if self._active_persona == "noiro":
+            threading.Thread(target=self._handle_noiro_desktop_text, args=(text,), daemon=True).start()
+            return
+
         if not self._loop:
             return
         self._last_active_time = time.time()
@@ -951,6 +1183,7 @@ class JarvisLive:
 
     def stop_speaking(self):
         """Immediately drains incoming audio and silences speech."""
+        noiro_voice.stop()
         if self.audio_in_queue:
             while not self.audio_in_queue.empty():
                 try:
@@ -1424,6 +1657,9 @@ class JarvisLive:
                         )
                         asyncio.create_task(self._trigger_voice_reconnect())
                         result = f"Switching live audio now ({desc})."
+            elif name == "switch_persona":
+                target = str(args.get("persona") or "orion").strip().lower()
+                result = await loop.run_in_executor(None, lambda: self.set_persona(target))
             elif name == "shutdown_orion":
                 if getattr(self, '_is_shutting_down', False):
                     return types.FunctionResponse(id=fc.id, name=name, response={"result": "already shutting down"})
@@ -1457,6 +1693,8 @@ class JarvisLive:
     async def _send_realtime(self):
         while True:
             msg = await self.out_queue.get()
+            if self._active_persona == "noiro":
+                continue
             self._last_active_time = time.time()
             try:
                 await asyncio.wait_for(
@@ -1504,18 +1742,34 @@ class JarvisLive:
 
             ui_visible = self.ui._win.isVisible() if hasattr(self.ui, '_win') else True
 
-            if not busy and not self.ui.muted and ui_visible and self.out_queue:
+            if (
+                not busy
+                and not self.ui.muted
+                and ui_visible
+                and self._capture_desired
+            ):
                 chunk_f = indata[:, 0].astype(np.float32)
                 filtered, hp_zi = dsp.lfilter(hp_b, hp_a, chunk_f, zi=hp_zi)
                 # Boost weak signal (std dev ~200) by 2.5x so consonants and formants are clear
                 boosted = np.clip(filtered * 2.5, -32768, 32767).astype(np.int16)
-                data = boosted.tobytes()
-                loop.call_soon_threadsafe(
-                    _enqueue,
-                    {"data": data, "mime_type": f"audio/pcm;rate={SEND_SAMPLE_RATE}"}
-                )
+                if self._active_persona == "noiro":
+                    utterance = self._noiro_vad.process_frame(boosted)
+                    if utterance is not None:
+                        threading.Thread(
+                            target=self._handle_noiro_voice_utterance,
+                            args=(utterance,),
+                            daemon=True,
+                        ).start()
+                elif self.out_queue:
+                    data = boosted.tobytes()
+                    loop.call_soon_threadsafe(
+                        _enqueue,
+                        {"data": data, "mime_type": f"audio/pcm;rate={SEND_SAMPLE_RATE}"}
+                    )
 
         def _should_capture() -> bool:
+            if not self._capture_desired:
+                return False
             if hasattr(self.ui, '_win'):
                 w = self.ui._win
                 return bool(w.isVisible() and not w.isMinimized() and not self.ui.muted)
@@ -1535,6 +1789,7 @@ class JarvisLive:
                         )
                     if not self._mic_stream.active:
                         hp_zi = dsp.lfilter_zi(hp_b, hp_a) * 5940.0
+                        self._noiro_vad.reset()
                         self._mic_stream.start()
                         print("[ORION] 🎤 Mic stream ACTIVE.")
                 else:
@@ -1565,6 +1820,10 @@ class JarvisLive:
         try:
             while True:
                 async for response in live_response_guard(self.session):
+                    if self._active_persona == "noiro":
+                        out_buf.clear()
+                        in_buf.clear()
+                        continue
                     self._last_active_time = time.time()
 
                     if response.data:
@@ -1632,7 +1891,10 @@ class JarvisLive:
                                 self.ui.listener.start()
                                 print("🐺 [ANUBIS]: Wake-word listener resumed.")
 
-                            if full_in and len(full_in) > 5:
+                            voice_switch = detect_persona_switch(full_in) if full_in else None
+                            if voice_switch == "noiro" and self._active_persona != "noiro":
+                                threading.Thread(target=self.set_persona, args=("noiro",), daemon=True).start()
+                            elif full_in and len(full_in) > 5:
                                 threading.Thread(
                                     target=_update_memory_async,
                                     args=(full_in, full_out),
@@ -1760,8 +2022,9 @@ class JarvisLive:
                         self._session_ready.set()
 
                         print("[ORION] ✅ Connected.")
-                        self.ui.set_state("LISTENING")
-                        self.ui.write_log("SYS: ORION online.")
+                        if self._active_persona != "noiro":
+                            self.ui.set_state("LISTENING")
+                            self.ui.write_log("SYS: ORION online.")
                         if self._pending_voice_greeting:
                             greeting = self._pending_voice_greeting
                             self._pending_voice_greeting = None
@@ -1803,8 +2066,9 @@ class JarvisLive:
                     self._session_ready.clear()
                     self.session = None
 
-                self.set_speaking(False)
-                self.ui.set_state("THINKING")
+                if self._active_persona != "noiro":
+                    self.set_speaking(False)
+                    self.ui.set_state("THINKING")
                 print(f"[ORION] 🔄 Reconnecting in {reconnect_delay:.1f}s...")
                 await asyncio.sleep(reconnect_delay)
         finally:

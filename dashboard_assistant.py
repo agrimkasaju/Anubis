@@ -35,7 +35,9 @@ from actions.flight_tracker import (
     poll_all_active_trackers,
     poll_tracker,
 )
+from actions.stock_actions import get_stock_analysis
 from actions.web_search import _ddg_search, _format_ddg
+from noiro_client import NoiroOfflineError, detect_persona_switch, noiro_client
 from or_client import FALLBACK_MODEL, client
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -196,12 +198,13 @@ def get_capabilities() -> list[dict[str, Any]]:
 
 
 def get_capabilities_payload() -> dict[str, Any]:
-    """Returns capabilities plus current active tracker count and poller state."""
+    """Returns capabilities plus current active tracker count, poller state, and Noiro health."""
     active = get_active_trackers()
     return {
         "groups": get_capabilities(),
         "active_trackers_count": len(active),
         "poll_status": get_poll_status(),
+        "noiro_status": noiro_client.check_health(timeout=1.0),
     }
 
 
@@ -238,13 +241,31 @@ class SessionManager:
                 self._sessions[sid] = {
                     "session_id": sid,
                     "updated_at": now_ts,
+                    "persona": "orion",
                     "history": [],
+                    "noiro_history": [],
                     "pending_flow": None,
                     "last_flight_context": None,
                 }
             sess = self._sessions[sid]
             sess["updated_at"] = now_ts
             return sess
+
+    def get_persona(self, session_id: str) -> str:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            return str((sess or {}).get("persona") or "orion")
+
+    def set_persona(self, session_id: str, persona: str) -> str:
+        target = "noiro" if str(persona).strip().lower() == "noiro" else "orion"
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess:
+                sess["updated_at"] = time.time()
+                sess["persona"] = target
+                if target == "noiro":
+                    sess["pending_flow"] = None
+        return target
 
     def append_turn(self, session_id: str, role: str, text: str) -> None:
         with self._lock:
@@ -255,6 +276,16 @@ class SessionManager:
             sess["history"].append({"role": role, "text": text[:600]})
             if len(sess["history"]) > MAX_HISTORY_TURNS:
                 sess["history"] = sess["history"][-MAX_HISTORY_TURNS:]
+
+    def append_noiro_turn(self, session_id: str, role: str, text: str) -> None:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if not sess:
+                return
+            sess["updated_at"] = time.time()
+            sess["noiro_history"].append({"role": role, "content": text[:1600]})
+            if len(sess["noiro_history"]) > MAX_HISTORY_TURNS:
+                sess["noiro_history"] = sess["noiro_history"][-MAX_HISTORY_TURNS:]
 
     def set_pending_flow(self, session_id: str, flow: dict[str, Any] | None) -> None:
         with self._lock:
@@ -1081,6 +1112,42 @@ def _handle_action(
     a_type = str(action.get("type") or "").strip()
     payload = action.get("payload") if isinstance(action.get("payload"), dict) else {}
 
+    if a_type == "set_persona":
+        target = "noiro" if str(payload.get("persona") or "").strip().lower() == "noiro" else "orion"
+        _SESSIONS.set_persona(session_id, target)
+        if target == "noiro":
+            health = noiro_client.check_health(timeout=1.5)
+            if not health.get("online"):
+                return {
+                    "status": "completed",
+                    "assistant_state": "error",
+                    "persona": "noiro",
+                    "mood": "irritated_sharp",
+                    "message": (
+                        f"Noiro is offline — local server ({health.get('url')}) is unreachable. "
+                        "No silent cloud fallback was used."
+                    ),
+                    "followups": _noiro_followups(offline=True),
+                }
+            return {
+                "status": "completed",
+                "assistant_state": "idle",
+                "persona": "noiro",
+                "mood": "polite_cold",
+                "message": (
+                    "Noiro online. Speak plainly — I have no patience for polite fiction, "
+                    "and only read-only `/search` and `/stock` are wired here."
+                ),
+                "followups": _noiro_followups(offline=False),
+            }
+        return {
+            "status": "completed",
+            "assistant_state": "idle",
+            "persona": "orion",
+            "message": "Orion restored. All flight, tracker, and assistant systems are back online.",
+            "followups": _starter_chips(),
+        }
+
     if a_type == "cancel_flow":
         _SESSIONS.set_pending_flow(session_id, None)
         return {
@@ -1293,34 +1360,179 @@ def _handle_weather_or_web(message: str) -> dict[str, Any]:
     }
 
 
+def _noiro_followups(offline: bool = False) -> list[dict[str, Any]]:
+    chips: list[dict[str, Any]] = []
+    if offline:
+        chips.append(
+            {"label": "Retry Noiro connection", "action": {"type": "set_persona", "payload": {"persona": "noiro"}}}
+        )
+    else:
+        chips.extend([
+            {"label": "/stock NVDA", "message": "/stock NVDA"},
+            {"label": "/search latest AI chip news", "message": "/search latest AI chip news"},
+        ])
+    chips.append(
+        {"label": "Switch back to Orion", "action": {"type": "set_persona", "payload": {"persona": "orion"}}}
+    )
+    return chips
+
+
+def _detect_persona_switch(lower_msg: str) -> str | None:
+    return detect_persona_switch(lower_msg)
+
+
+def _extract_noiro_search_query(clean_msg: str) -> str | None:
+    m = re.match(r"^(?:/search|search(?:\s+the\s+web)?\s+for|look\s+up)\s+(.+)$", clean_msg, re.IGNORECASE)
+    return m.group(1).strip() if m else None
+
+
+def _extract_noiro_stock_symbol(clean_msg: str) -> str | None:
+    m = re.match(
+        r"^(?:/stock|(?:analyze|check|run)\s+stock(?:\s+analysis)?(?:\s+for|\s+on)?|stock\s+analysis(?:\s+for|\s+on)?)\s+\$?([A-Za-z][A-Za-z0-9.\-]{0,7})\b",
+        clean_msg,
+        re.IGNORECASE,
+    )
+    return m.group(1).upper() if m else None
+
+
+def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any]:
+    sid = session["session_id"]
+    history_snapshot = list(session.get("noiro_history") or [])
+
+    stock_sym = _extract_noiro_stock_symbol(clean_msg)
+    if stock_sym:
+        def _run_noiro_stock(on_progress: Callable[[str], None]) -> dict[str, Any]:
+            on_progress(f"Noiro: pulling read-only stock analysis for {stock_sym}...")
+            raw_analysis = get_stock_analysis(stock_sym, launch_browser=False)
+            on_progress(f"Noiro: synthesizing unfiltered read-out for {stock_sym}...")
+            prompt = (
+                f"User asked about stock {stock_sym}: {clean_msg}\n\n"
+                f"Read-only stock-analyzer output:\n{raw_analysis}\n\n"
+                "Deliver your sharp, blunt, concise assessment based on the data above."
+            )
+            msgs = history_snapshot + [{"role": "user", "content": prompt}]
+            try:
+                mood, reply = noiro_client.chat_multi_turn(msgs)
+            except NoiroOfflineError as exc:
+                return {
+                    "status": "completed",
+                    "assistant_state": "error",
+                    "persona": "noiro",
+                    "mood": "irritated_sharp",
+                    "message": f"Noiro is offline ({exc}). No silent cloud fallback was used.",
+                    "followups": _noiro_followups(offline=True),
+                }
+            _SESSIONS.append_noiro_turn(sid, "user", clean_msg)
+            _SESSIONS.append_noiro_turn(sid, "assistant", reply)
+            return {
+                "status": "completed",
+                "assistant_state": "success",
+                "persona": "noiro",
+                "mood": mood,
+                "message": reply,
+                "followups": _noiro_followups(offline=False),
+            }
+
+        task_id = _TASKS.start_task(sid, f"Noiro: analyzing {stock_sym}...", _run_noiro_stock)
+        return {
+            "status": "running",
+            "task_id": task_id,
+            "assistant_state": "searching",
+            "persona": "noiro",
+            "latest_progress": f"Noiro: analyzing {stock_sym}...",
+        }
+
+    search_q = _extract_noiro_search_query(clean_msg)
+    user_payload = clean_msg
+    if search_q:
+        results = _ddg_search(search_q, max_results=5)
+        snippets = _format_ddg(search_q, results)
+        if not snippets or not results:
+            snippets = "No web results returned."
+        today_str = datetime.now().strftime("%B %d, %Y")
+        user_payload = (
+            f"Today is {today_str}. Read-only web search query: {search_q}\n\n"
+            f"Search Snippets:\n{snippets}\n\n"
+            "Answer the user directly using these snippets without corporate disclaimers."
+        )
+
+    msgs = history_snapshot + [{"role": "user", "content": user_payload}]
+    try:
+        mood, reply = noiro_client.chat_multi_turn(msgs)
+    except NoiroOfflineError as exc:
+        return {
+            "status": "completed",
+            "assistant_state": "error",
+            "persona": "noiro",
+            "mood": "irritated_sharp",
+            "message": f"Noiro is offline ({exc}). No silent cloud fallback was used.",
+            "followups": _noiro_followups(offline=True),
+        }
+
+    _SESSIONS.append_noiro_turn(sid, "user", clean_msg)
+    _SESSIONS.append_noiro_turn(sid, "assistant", reply)
+    return {
+        "status": "completed",
+        "assistant_state": "success",
+        "persona": "noiro",
+        "mood": mood,
+        "message": reply,
+        "followups": _noiro_followups(offline=False),
+    }
+
+
 def handle_chat(
     session_id: str = "default",
     message: str = "",
     action: dict[str, Any] | None = None,
     today: datetime | None = None,
+    persona: str | None = None,
 ) -> dict[str, Any]:
     """Main entry point for Orion Dashboard assistant chat turns and UI actions."""
     now = (today or datetime.now()).replace(hour=0, minute=0, second=0, microsecond=0)
     session = _SESSIONS.get_or_create(session_id)
     sid = session["session_id"]
 
+    if persona in ("orion", "noiro") and not (action and action.get("type") == "set_persona"):
+        if _SESSIONS.get_persona(sid) != persona:
+            _SESSIONS.set_persona(sid, persona)
+
     if action and isinstance(action, dict) and action.get("type"):
         resp = _handle_action(session, action, now)
-        if resp.get("message"):
+        resp.setdefault("persona", _SESSIONS.get_persona(sid))
+        if resp.get("message") and resp.get("persona") == "orion":
             _SESSIONS.append_turn(sid, "assistant", resp["message"])
         return resp
 
     clean_msg = (message or "").strip()[:MAX_MESSAGE_LEN]
     if not clean_msg:
+        cur_persona = _SESSIONS.get_persona(sid)
+        if cur_persona == "noiro":
+            return {
+                "status": "completed",
+                "assistant_state": "idle",
+                "persona": "noiro",
+                "mood": "polite_cold",
+                "message": "Speak freely, or use `/search <query>`, `/stock <TICKER>`, or `/orion`.",
+                "followups": _noiro_followups(offline=False),
+            }
         return {
             "status": "completed",
             "assistant_state": "idle",
+            "persona": "orion",
             "message": "Ask me about flights, flight price tracking, live weather, or the web.",
             "followups": _starter_chips(),
         }
 
-    _SESSIONS.append_turn(sid, "user", clean_msg)
     lower = clean_msg.lower()
+    switch_target = _detect_persona_switch(lower)
+    if switch_target:
+        return _handle_action(session, {"type": "set_persona", "payload": {"persona": switch_target}}, now)
+
+    if _SESSIONS.get_persona(sid) == "noiro":
+        return _handle_noiro_turn(session, clean_msg)
+
+    _SESSIONS.append_turn(sid, "user", clean_msg)
     pending = session.get("pending_flow")
 
     # Tier 2: Active pending flow slot handling

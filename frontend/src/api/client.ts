@@ -12,6 +12,8 @@ import {
   AssistantChatResponse,
   AssistantTaskResponse,
   AssistantAction,
+  AssistantPersona,
+  NoiroHealthStatus,
   FlightTrackerItem,
   FlightPollStatus,
 } from '../types/orion';
@@ -384,10 +386,19 @@ export async function fetchAssistantCapabilities(): Promise<AssistantCapabilitie
   return res.json();
 }
 
+export async function fetchNoiroHealth(): Promise<NoiroHealthStatus> {
+  const token = getStoredToken();
+  const url = token ? `/api/assistant/noiro/health?token=${encodeURIComponent(token)}` : '/api/assistant/noiro/health';
+  const res = await fetch(url, { headers: getAuthHeaders() });
+  if (!res.ok) throw new Error(`Failed to check Noiro health (${res.status})`);
+  return res.json();
+}
+
 export async function sendAssistantChat(reqBody: {
   session_id: string;
   message?: string;
   action?: AssistantAction;
+  persona?: AssistantPersona;
 }): Promise<AssistantChatResponse> {
   const token = getStoredToken();
   const url = token ? `/api/assistant/chat?token=${encodeURIComponent(token)}` : '/api/assistant/chat';
@@ -468,4 +479,18 @@ export async function pollFlightTrackersApi(reqBody: {
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(payload.message || payload.error || `Failed to poll trackers (${res.status})`);
   return payload;
+}
+
+export async function fetchNoiroSpeech(text: string, mood?: string): Promise<Blob> {
+  const token = getStoredToken();
+  const url = token ? `/api/assistant/noiro/speak?token=${encodeURIComponent(token)}` : '/api/assistant/noiro/speak';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ text, mood: mood || 'polite_cold' }),
+  });
+  if (!res.ok) {
+    throw new Error(`Noiro TTS failed (${res.status})`);
+  }
+  return res.blob();
 }

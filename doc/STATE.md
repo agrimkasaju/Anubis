@@ -1,8 +1,8 @@
 # State: O.R.I.O.N Minimalist 3D Visage & Interactive Glassmorphic HUD
 
 ## Current Status
-- **Active Epoch:** Epoch 20 Complete (Orion Dashboard Guided Flight Assistant, Right-Hand Layout & Dual-Ring Spherical Avatar)
-- **Current Objective:** Replaced QuickSearchCard with a guided multi-turn flight/tracker/weather/web assistant docked at the top of the right-hand column above StockIntelligenceCard, wired to `actions/flight_finder.py` and `actions/flight_tracker.py` with async progress polling and a 3D dual-ring spherical Orion avatar.
+- **Active Epoch:** Epoch 23 Complete (Noiro Low-Latency CUDA GPU + Streaming LLM-to-TTS Pipeline)
+- **Current Objective:** Eliminated multi-second voice latency in Noiro (`onnxruntime-gpu` + `kokoro-v1.0.fp16-gpu.onnx` on RTX 3050 CUDA: `295 ms` first-sentence synthesis vs `3,527 ms` CPU before), SSE sentence streaming (`noiro_client.chat_multi_turn_stream`: `1,163 ms` TTFS), pipelined playback (`noiro_voice.speak_sentence_stream`), and tightened VAD hangover (`8` frames / `~512 ms`), cutting Time To First Audio to `~1.46s`.
 - **Current Blockers:** None.
 - **Runtime Environment:** Pop!_OS Linux (COSMIC Desktop, Wayland), Python 3.11, PyQt6, PyOpenGL 3.1.9, React 18 + Vite 5 + Tailwind 3.
 
@@ -17,4 +17,5 @@
 - `tests/test_calendar_job_sync.py`: 3/3 Passing
 - `tests/test_vitals.py`: 3/3 Passing
 - `tests/test_flight_finder_and_tracker.py`: 9/9 Passing
-- Entire Anubis Suite: 76/76 Passing in 8.60s
+- `tests/test_noiro_mode.py`: 18/18 Passing
+- Entire Anubis Suite: 153/153 Passing in 11.90s (`anubis.service` & `orion-dashboard.service` `active`; anti-repetition sampling + stream loop-breaker active; live `pop-os-1:8080` stream verified)
