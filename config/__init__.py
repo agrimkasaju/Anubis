@@ -80,8 +80,189 @@ def get_gemini_config(**kwargs):
     return types.GenerateContentConfig(**cfg_kwargs)
 
 
-DEFAULT_ORION_VOICE = "Orion"
+DEFAULT_ORION_VOICE = "Fenrir"
+SUPPORTED_ORION_VOICES = ("Fenrir", "Charon", "Puck", "Orion", "Orus", "Aoede", "Kore")
+DEFAULT_ORION_LIVE_TEMPERATURE = 0.9
+DEFAULT_ORION_AFFECTIVE_DIALOG = False
+
+_VOICE_PREFS_PATH = Path(__file__).parent.parent / "data" / "orion_voice_prefs.json"
+
+ACCENT_LOCALE_MAP: dict[str, tuple[str, str]] = {
+    "british": ("en-GB", "Dry British wit and crisp RP cadence"),
+    "uk": ("en-GB", "Dry British wit and crisp RP cadence"),
+    "english": ("en-GB", "Dry British wit and crisp RP cadence"),
+    "jarvis": ("en-GB", "Dry British wit and crisp RP cadence"),
+    "en-gb": ("en-GB", "Dry British wit and crisp RP cadence"),
+    "australian": ("en-AU", "Relaxed, quick-witted Australian cadence"),
+    "aussie": ("en-AU", "Relaxed, quick-witted Australian cadence"),
+    "au": ("en-AU", "Relaxed, quick-witted Australian cadence"),
+    "en-au": ("en-AU", "Relaxed, quick-witted Australian cadence"),
+    "indian": ("en-IN", "Expressive Indian English cadence"),
+    "india": ("en-IN", "Expressive Indian English cadence"),
+    "en-in": ("en-IN", "Expressive Indian English cadence"),
+    "american": ("en-US", ""),
+    "us": ("en-US", ""),
+    "neutral": ("en-US", ""),
+    "default": ("en-US", ""),
+    "normal": ("en-US", ""),
+    "en-us": ("en-US", ""),
+}
+
+
+def get_voice_prefs() -> dict:
+    if _VOICE_PREFS_PATH.exists():
+        try:
+            data = json.loads(_VOICE_PREFS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_orion_voice_prefs(
+    voice: str | None = None,
+    language_code: str | None = None,
+    accent_style: str | None = None,
+    temperature: float | None = None,
+    enable_affective_dialog: bool | None = None,
+) -> dict:
+    prefs = get_voice_prefs()
+    if voice is not None:
+        prefs["voice"] = voice
+    if language_code is not None:
+        if language_code:
+            prefs["language_code"] = language_code
+        else:
+            prefs.pop("language_code", None)
+    if accent_style is not None:
+        if accent_style:
+            prefs["accent_style"] = accent_style
+        else:
+            prefs.pop("accent_style", None)
+    if temperature is not None:
+        prefs["temperature"] = float(temperature)
+    if enable_affective_dialog is not None:
+        prefs["enable_affective_dialog"] = bool(enable_affective_dialog)
+
+    _VOICE_PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = _VOICE_PREFS_PATH.with_suffix(".tmp")
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(prefs, indent=2))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, _VOICE_PREFS_PATH)
+    return prefs
+
+
+def resolve_voice_and_accent(
+    voice: str | None = None,
+    accent: str | None = None,
+    style: str | None = None,
+) -> dict:
+    """Validates voice persona and maps accent/style inputs into BCP-47 locale + acting notes."""
+    voice_out: str | None = None
+    if voice is not None and str(voice).strip():
+        raw_v = str(voice).strip()
+        match = next((v for v in SUPPORTED_ORION_VOICES if v.lower() == raw_v.lower()), None)
+        if not match:
+            return {
+                "ok": False,
+                "error": (
+                    f"Unknown voice '{raw_v}'. Supported voices are: "
+                    + ", ".join(SUPPORTED_ORION_VOICES)
+                    + "."
+                ),
+            }
+        voice_out = match
+
+    lang_out: str | None = None
+    style_out: str | None = None
+    raw_accent = (accent or "").strip()
+    raw_style = (style or "").strip()
+    is_clear_style = raw_style.lower() in ("clear", "reset", "none", "default", "normal")
+
+    if raw_accent:
+        key = raw_accent.lower().replace("_", "-")
+        if key in ACCENT_LOCALE_MAP:
+            lang_out, default_style = ACCENT_LOCALE_MAP[key]
+            style_out = "" if is_clear_style else (raw_style or default_style)
+        else:
+            # Non-locale character/regional accent requested (e.g., Scottish, Pirate, French)
+            style_out = "" if is_clear_style else (
+                raw_style or f"Commit authentically to a {raw_accent} accent and cadence"
+            )
+    elif raw_style:
+        if is_clear_style:
+            lang_out = ""
+            style_out = ""
+        else:
+            style_out = raw_style
+
+    return {
+        "ok": True,
+        "voice": voice_out,
+        "language_code": lang_out,
+        "accent_style": style_out,
+    }
 
 
 def get_orion_voice(default: str | None = None) -> str:
-    return os.getenv("ORION_VOICE") or get_config().get("orion_voice") or default or DEFAULT_ORION_VOICE
+    return (
+        os.getenv("ORION_VOICE")
+        or get_voice_prefs().get("voice")
+        or get_config().get("orion_voice")
+        or default
+        or DEFAULT_ORION_VOICE
+    )
+
+
+def get_orion_language_code(default: str = "") -> str:
+    val = (
+        os.getenv("ORION_LANGUAGE_CODE")
+        or get_voice_prefs().get("language_code")
+        or get_config().get("orion_language_code")
+        or default
+    )
+    return str(val or "").strip()
+
+
+def get_orion_accent_style(default: str = "") -> str:
+    if "accent_style" in get_voice_prefs():
+        return str(get_voice_prefs().get("accent_style") or "").strip()
+    return str(os.getenv("ORION_ACCENT_STYLE") or get_config().get("orion_accent_style") or default).strip()
+
+
+def get_orion_live_temperature(default: float = DEFAULT_ORION_LIVE_TEMPERATURE) -> float:
+    raw = os.getenv("ORION_LIVE_TEMPERATURE")
+    if raw is not None:
+        try:
+            return max(0.0, min(2.0, float(raw)))
+        except ValueError:
+            pass
+    pref = get_voice_prefs().get("temperature")
+    if pref is not None:
+        try:
+            return max(0.0, min(2.0, float(pref)))
+        except (TypeError, ValueError):
+            pass
+    cfg = get_config().get("orion_live_temperature")
+    if cfg is not None:
+        try:
+            return max(0.0, min(2.0, float(cfg)))
+        except (TypeError, ValueError):
+            pass
+    return default
+
+
+def get_orion_affective_dialog(default: bool = DEFAULT_ORION_AFFECTIVE_DIALOG) -> bool:
+    raw = os.getenv("ORION_AFFECTIVE_DIALOG")
+    if raw is not None:
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    pref = get_voice_prefs().get("enable_affective_dialog")
+    if pref is not None:
+        return bool(pref)
+    cfg = get_config().get("orion_affective_dialog")
+    if cfg is not None:
+        return bool(cfg)
+    return default

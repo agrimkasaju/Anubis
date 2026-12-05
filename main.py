@@ -68,7 +68,17 @@ import sounddevice as sd
 from google import genai
 from google.genai import types
 from ui import JarvisUI
-from config import get_gemini_live_model, get_orion_voice
+from config import (
+    SUPPORTED_ORION_VOICES,
+    get_gemini_live_model,
+    get_orion_accent_style,
+    get_orion_affective_dialog,
+    get_orion_language_code,
+    get_orion_live_temperature,
+    get_orion_voice,
+    resolve_voice_and_accent,
+    save_orion_voice_prefs,
+)
 from memory.memory_manager import (
     load_memory, update_memory, format_memory_for_prompt,
     should_extract_memory, extract_memory
@@ -730,6 +740,32 @@ TOOL_DECLARATIONS = [
             "required": []
         }
     },
+    {
+        "name": "change_voice",
+        "description": (
+            "Switches Orion's live audio voice persona (Fenrir, Charon, Puck, Orion, Orus, Aoede, Kore) "
+            "and/or spoken accent/locale (british, australian, indian, american, or custom vocal acting style like scottish/pirate/clear), "
+            "persists the preference, and immediately reconnects the live audio stream with the new voice."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "voice": {
+                    "type": "STRING",
+                    "description": "Optional Gemini Live voice name: Fenrir (deep/Ultron), Charon (dry/deadpan), Puck (playful/comedic), Orion, Orus, Aoede, or Kore."
+                },
+                "accent": {
+                    "type": "STRING",
+                    "description": "Optional spoken accent or locale: 'british', 'australian', 'indian', 'american', or a character accent."
+                },
+                "style": {
+                    "type": "STRING",
+                    "description": "Optional vocal acting direction or 'clear' to reset accent/style."
+                }
+            },
+            "required": []
+        }
+    },
 ]
 
 
@@ -755,6 +791,12 @@ class JarvisLive:
         self._last_active_time = time.time()
         self._intentional_refresh = False
         self._spoke_before_tool_call = False
+        self._affective_dialog_override: bool | None = None
+        self._pending_voice_greeting: str | None = None
+        self._active_voice: str = get_orion_voice()
+        self._active_lang: str = get_orion_language_code()
+        self._active_style: str = get_orion_accent_style()
+        self._last_voice_switch_ts: float = 0.0
         self.ui.on_text_command = self._on_text_command
         if hasattr(self.ui, "_win"):
             win = self.ui._win
@@ -961,6 +1003,13 @@ class JarvisLive:
                         )
                     self.speak(prompt_msg)
 
+    async def _trigger_voice_reconnect(self):
+        """Waits briefly for the tool response to flush, then reconnects with updated speech config."""
+        await asyncio.sleep(0.25)
+        self._intentional_refresh = True
+        self._flush_out_queue()
+        await self._close_session_ws()
+
     def _build_config(self) -> types.LiveConnectConfig:
         from datetime import datetime
 
@@ -972,35 +1021,68 @@ class JarvisLive:
         time_str = now.strftime("%A, %B %d, %Y — %I:%M %p")
         time_ctx = (
             f"[CURRENT DATE & TIME]\n"
-            f"Right now it is: {time_str}\n"
+            f"Right now it is {time_str}.\n"
             f"Use this to calculate exact times for reminders.\n\n"
         )
 
+        voice_name = get_orion_voice()
+        language_code = get_orion_language_code()
+        accent_style = get_orion_accent_style()
+        temperature = get_orion_live_temperature()
+        self._active_voice = voice_name
+        self._active_lang = language_code
+        self._active_style = accent_style
+        use_affective = (
+            get_orion_affective_dialog()
+            if self._affective_dialog_override is None
+            else self._affective_dialog_override
+        )
+
         parts = [time_ctx]
+        if language_code or accent_style:
+            voice_lines = ["[ACTIVE VOICE & ACCENT]"]
+            if language_code:
+                voice_lines.append(f"Spoken locale: {language_code}.")
+            if accent_style:
+                voice_lines.append(
+                    f"Vocal delivery directive: {accent_style}. "
+                    "Commit to this cadence, phrasing, and phonetic delivery from the first syllable."
+                )
+            parts.append("\n".join(voice_lines) + "\n")
+
         if mem_str:
             parts.append(mem_str)
         parts.append(sys_prompt)
 
-        voice_name = get_orion_voice()
-        print(f"[ORION] 🎙️ Voice: {voice_name}")
+        print(
+            f"[ORION] 🎙️ Voice: {voice_name} | Locale: {language_code or 'default'} "
+            f"| Temp: {temperature:.2f} | Affective: {use_affective}"
+        )
 
-        return types.LiveConnectConfig(
-            response_modalities=["AUDIO"],
-            output_audio_transcription={},
-            input_audio_transcription=types.AudioTranscriptionConfig(
+        speech_kwargs: dict = {
+            "voice_config": types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+            )
+        }
+        if language_code:
+            speech_kwargs["language_code"] = language_code
+
+        cfg_kwargs: dict = {
+            "response_modalities": ["AUDIO"],
+            "output_audio_transcription": {},
+            "input_audio_transcription": types.AudioTranscriptionConfig(
                 language_codes=["en"]
             ),
-            system_instruction="\n".join(parts),
-            tools=[{"function_declarations": TOOL_DECLARATIONS}],
-            session_resumption=types.SessionResumptionConfig(),
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=voice_name
-                    )
-                )
-            ),
-        )
+            "system_instruction": "\n".join(parts),
+            "tools": [{"function_declarations": TOOL_DECLARATIONS}],
+            "session_resumption": types.SessionResumptionConfig(),
+            "temperature": temperature,
+            "speech_config": types.SpeechConfig(**speech_kwargs),
+        }
+        if use_affective:
+            cfg_kwargs["enable_affective_dialog"] = True
+
+        return types.LiveConnectConfig(**cfg_kwargs)
 
     def _play_progress_cue(self):
         """Plays a subtle non-blocking audio earcon so long-running scrapes never feel hung."""
@@ -1288,6 +1370,60 @@ class JarvisLive:
                     lambda: ai_job_search_action(parameters=args, player=self.ui, speak=None)
                 )
                 result = r or "Done."
+            elif name == "change_voice":
+                resolved = resolve_voice_and_accent(
+                    voice=args.get("voice"),
+                    accent=args.get("accent"),
+                    style=args.get("style"),
+                )
+                if not resolved.get("ok"):
+                    result = resolved.get("error", "Invalid voice configuration.")
+                else:
+                    target_voice = resolved.get("voice") or get_orion_voice()
+                    target_lang = (
+                        resolved["language_code"]
+                        if resolved.get("language_code") is not None
+                        else get_orion_language_code()
+                    )
+                    target_style = (
+                        resolved["accent_style"]
+                        if resolved.get("accent_style") is not None
+                        else get_orion_accent_style()
+                    )
+                    if (target_voice, target_lang, target_style) == (
+                        self._active_voice,
+                        self._active_lang,
+                        self._active_style,
+                    ):
+                        result = (
+                            "Already active with that voice and accent. "
+                            "Do NOT call change_voice again; speak directly to the user."
+                        )
+                    elif time.monotonic() - self._last_voice_switch_ts < 5.0:
+                        result = (
+                            "Voice switch just completed. "
+                            "Do NOT call change_voice again; speak directly to the user."
+                        )
+                    else:
+                        prefs = save_orion_voice_prefs(
+                            voice=resolved.get("voice"),
+                            language_code=resolved.get("language_code"),
+                            accent_style=resolved.get("accent_style"),
+                        )
+                        new_voice = prefs.get("voice") or get_orion_voice()
+                        new_lang = prefs.get("language_code") or "default"
+                        new_style = prefs.get("accent_style") or ""
+                        desc_bits = [f"voice={new_voice}", f"locale={new_lang}"]
+                        if new_style:
+                            desc_bits.append(f"style={new_style}")
+                        desc = ", ".join(desc_bits)
+                        self._last_voice_switch_ts = time.monotonic()
+                        self.ui.write_log(f"SYS: Switching voice ({desc})...")
+                        self._pending_voice_greeting = (
+                            "Do NOT call any tools. Speak one short, witty line to confirm you are back online."
+                        )
+                        asyncio.create_task(self._trigger_voice_reconnect())
+                        result = f"Switching live audio now ({desc})."
             elif name == "shutdown_orion":
                 if getattr(self, '_is_shutting_down', False):
                     return types.FunctionResponse(id=fc.id, name=name, response={"result": "already shutting down"})
@@ -1626,13 +1762,36 @@ class JarvisLive:
                         print("[ORION] ✅ Connected.")
                         self.ui.set_state("LISTENING")
                         self.ui.write_log("SYS: ORION online.")
+                        if self._pending_voice_greeting:
+                            greeting = self._pending_voice_greeting
+                            self._pending_voice_greeting = None
+                            tg.create_task(self._send_text_reliable(greeting))
 
                         tg.create_task(self._send_realtime())
                         tg.create_task(self._receive_audio())
                         tg.create_task(self._watchdog())
 
                 except Exception as e:
-                    if getattr(self, '_intentional_refresh', False):
+                    err_text = str(e)
+                    err_lower = err_text.lower()
+                    want_affective = (
+                        get_orion_affective_dialog()
+                        if self._affective_dialog_override is None
+                        else self._affective_dialog_override
+                    )
+                    if (
+                        want_affective
+                        and self._affective_dialog_override is None
+                        and ("1007" in err_text or "invalid argument" in err_lower)
+                    ):
+                        print(
+                            "[ORION] ⚠️ Model rejected enable_affective_dialog (1007); "
+                            "falling back gracefully without it."
+                        )
+                        self._affective_dialog_override = False
+                        self._intentional_refresh = True
+                        reconnect_delay = 0.2
+                    elif getattr(self, '_intentional_refresh', False):
                         print("[ORION] 🔄 Connection refresh completed. Reconnecting immediately...")
                         reconnect_delay = 0.2
                     else:
