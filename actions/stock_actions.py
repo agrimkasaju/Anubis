@@ -83,9 +83,9 @@ def ensure_llm_connected() -> bool:
         print(f"[StockAction] ⚠️ Failed to auto-connect LLM tunnel: {e}")
     return False
 
-def get_stock_analysis(symbol: str) -> str:
+def get_stock_analysis(symbol: str, launch_browser: bool = True) -> str:
     """
-    Calls the Docker microservice, launches the web dashboard, 
+    Calls the Docker microservice, optionally launches the web dashboard, 
     and returns the spoken analysis back to Orion.
     """
     ticker = symbol.upper().strip()
@@ -95,8 +95,9 @@ def get_stock_analysis(symbol: str) -> str:
     # 1. Automate connect-llm to link stock analyzer to local-LLM
     ensure_llm_connected()
 
-    # 2. Trigger the dashboard popup using xdg-open
-    open_dashboard()
+    # 2. Trigger the dashboard popup using xdg-open (skipped for headless/dashboard calls)
+    if launch_browser:
+        open_dashboard()
 
     # 3. Query the Docker microservice
     try:

@@ -11,6 +11,7 @@ config/scheduled_reminders.json
 data/
 memory/long_term.json
 *.onnx
+models/
 dashboard.log
 *.log
 .env

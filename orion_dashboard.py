@@ -118,6 +118,8 @@ from dashboard_assistant import (
     reset_session as reset_assistant_session,
     start_poll_trackers_task,
 )
+from noiro_client import noiro_client
+from core.noiro_voice import noiro_voice
 
 
 def get_or_create_token() -> str:
@@ -1866,6 +1868,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_bytes(self, body: bytes, content_type: str, status: int = 200):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self._send_cors_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_OPTIONS(self):
         self.send_response(200)
         self._send_cors_headers()
@@ -2394,6 +2404,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(e)}, status=500)
             return
 
+        if path == "/api/assistant/noiro/health":
+            try:
+                self._send_json(noiro_client.check_health(timeout=1.5))
+            except Exception as e:
+                self._send_json({"online": False, "error": str(e)}, status=500)
+            return
+
         if path == "/api/assistant/task":
             task_id = qs.get("id", [""])[0].strip()
             task = get_task_status(task_id)
@@ -2473,11 +2490,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
             message = str(body.get("message") or "")[:MAX_MESSAGE_LEN]
             action = body.get("action") if isinstance(body.get("action"), dict) else None
+            raw_persona = str(body.get("persona") or "").strip().lower()
+            persona = raw_persona if raw_persona in ("orion", "noiro") else None
             if not message.strip() and not action:
                 self._send_json({"error": "Provide a message or action."}, status=400)
                 return
             try:
-                res = handle_assistant_chat(session_id=session_id, message=message, action=action)
+                res = handle_assistant_chat(session_id=session_id, message=message, action=action, persona=persona)
                 self._send_json(res)
             except Exception as e:
                 self._send_json({"status": "error", "assistant_state": "error", "message": f"Assistant error: {e}"}, status=500)
@@ -2487,6 +2506,22 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
             reset_assistant_session(session_id)
             self._send_json({"ok": True, "session_id": session_id})
+            return
+
+        if path == "/api/assistant/noiro/speak":
+            text = str(body.get("text") or "").strip()[:1500]
+            mood = str(body.get("mood") or "polite_cold").strip().lower()
+            if not text:
+                self._send_json({"error": "Missing text."}, status=400)
+                return
+            if not noiro_voice.is_available():
+                self._send_json({"error": "Noiro local voice engine unavailable."}, status=503)
+                return
+            try:
+                wav_bytes = noiro_voice.synthesize_wav(text, mood=mood)
+                self._send_bytes(wav_bytes, "audio/wav", status=200)
+            except Exception as e:
+                self._send_json({"error": f"Noiro voice error: {e}"}, status=500)
             return
 
         if path == "/api/flights/trackers/cancel":
@@ -2885,11 +2920,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
             message = str(body.get("message") or "")[:MAX_MESSAGE_LEN]
             action = body.get("action") if isinstance(body.get("action"), dict) else None
+            raw_persona = str(body.get("persona") or "").strip().lower()
+            persona = raw_persona if raw_persona in ("orion", "noiro") else None
             if not message.strip() and not action:
                 self._send_json({"error": "Provide a message or action."}, status=400)
                 return
             try:
-                res = handle_assistant_chat(session_id=session_id, message=message, action=action)
+                res = handle_assistant_chat(session_id=session_id, message=message, action=action, persona=persona)
                 self._send_json(res)
             except Exception as e:
                 self._send_json({"status": "error", "assistant_state": "error", "message": f"Assistant error: {e}"}, status=500)
@@ -2899,6 +2936,22 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
             reset_assistant_session(session_id)
             self._send_json({"ok": True, "session_id": session_id})
+            return
+
+        if path == "/api/assistant/noiro/speak":
+            text = str(body.get("text") or "").strip()[:1500]
+            mood = str(body.get("mood") or "polite_cold").strip().lower()
+            if not text:
+                self._send_json({"error": "Missing text."}, status=400)
+                return
+            if not noiro_voice.is_available():
+                self._send_json({"error": "Noiro local voice engine unavailable."}, status=503)
+                return
+            try:
+                wav_bytes = noiro_voice.synthesize_wav(text, mood=mood)
+                self._send_bytes(wav_bytes, "audio/wav", status=200)
+            except Exception as e:
+                self._send_json({"error": f"Noiro voice error: {e}"}, status=500)
             return
 
         if path == "/api/flights/trackers/cancel":

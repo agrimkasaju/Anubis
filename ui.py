@@ -272,11 +272,12 @@ class VitalsToastOverlay(QFrame):
 
 
 class GlassHeaderWidget(QWidget):
-    """Glassmorphic header with live clock, subtle title, and window controls."""
+    """Glassmorphic header with live clock, subtle title, persona toggle, and window controls."""
 
     minimize_clicked = pyqtSignal()
     maximize_clicked = pyqtSignal()
     close_clicked = pyqtSignal()
+    persona_toggle_clicked = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -324,17 +325,31 @@ class GlassHeaderWidget(QWidget):
         lay.setContentsMargins(12, 0, 10, 0)
         lay.setSpacing(8)
 
-        title = QLabel("◈ O.R.I.O.N")
-        title.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
-        title.setStyleSheet("color: #00d4ff; letter-spacing: 1px;")
-        lay.addWidget(title)
+        self._title_lbl = QLabel("◈ O.R.I.O.N")
+        self._title_lbl.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        self._title_lbl.setStyleSheet("color: #00d4ff; letter-spacing: 1px;")
+        lay.addWidget(self._title_lbl)
 
-        sub = QLabel("MARK I")
-        sub.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
-        sub.setStyleSheet("color: #00d4ff;")
-        lay.addWidget(sub)
+        self._sub_lbl = QLabel("MARK I")
+        self._sub_lbl.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
+        self._sub_lbl.setStyleSheet("color: #00d4ff;")
+        lay.addWidget(self._sub_lbl)
 
         lay.addStretch()
+
+        self._persona_btn = QPushButton("ORION", self)
+        self._persona_btn.setObjectName("PersonaBtn")
+        self._persona_btn.setToolTip("Switch between ORION and NOIRO (local unfiltered)")
+        self._persona_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._persona_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._persona_btn.setFixedHeight(22)
+        self._persona_btn.setStyleSheet(
+            "QPushButton#PersonaBtn { background: rgba(0, 212, 255, 0.14); color: #59d4e6; "
+            "border: 1px solid rgba(0, 212, 255, 0.35); border-radius: 4px; padding: 1px 8px; } "
+            "QPushButton#PersonaBtn:hover { background: rgba(0, 212, 255, 0.28); color: #ffffff; }"
+        )
+        self._persona_btn.clicked.connect(self.persona_toggle_clicked.emit)
+        lay.addWidget(self._persona_btn)
 
         self._clock_lbl = QLabel("00:00:00")
         self._clock_lbl.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
@@ -368,6 +383,95 @@ class GlassHeaderWidget(QWidget):
         btn_close.setToolTip("Close to Background")
         btn_close.clicked.connect(self.close_clicked.emit)
         lay.addWidget(btn_close)
+
+    def set_persona(self, persona: str):
+        is_noiro = str(persona).strip().lower() == "noiro"
+        if is_noiro:
+            self._title_lbl.setText("◈ N.O.I.R.O")
+            self._title_lbl.setStyleSheet("color: #ff2a55; letter-spacing: 1px;")
+            self._sub_lbl.setText("UNFILTERED")
+            self._sub_lbl.setStyleSheet("color: #ff6680;")
+            self._clock_lbl.setStyleSheet("color: #ff2a55;")
+            self._date_lbl.setStyleSheet("color: #ff8ca0;")
+            self._persona_btn.setText("NOIRO")
+            self._persona_btn.setStyleSheet(
+                "QPushButton#PersonaBtn { background: rgba(255, 42, 85, 0.24); color: #ff8ca0; "
+                "border: 1px solid rgba(255, 42, 85, 0.65); border-radius: 4px; padding: 1px 8px; } "
+                "QPushButton#PersonaBtn:hover { background: rgba(255, 42, 85, 0.40); color: #ffffff; }"
+            )
+            self.setStyleSheet("""
+                QWidget#GlassHeader {
+                    background-color: rgba(20, 4, 10, 0.55);
+                    border: 1px solid rgba(255, 42, 85, 0.42);
+                    border-radius: 8px;
+                }
+                QPushButton.WinCtrlBtn {
+                    background: transparent;
+                    color: #ff8ca0;
+                    border: 1px solid rgba(255, 42, 85, 0.30);
+                    border-radius: 4px;
+                    font-family: 'Courier New', monospace;
+                    font-size: 11px;
+                    font-weight: bold;
+                    min-width: 26px;
+                    max-width: 26px;
+                    min-height: 24px;
+                    max-height: 24px;
+                }
+                QPushButton.WinCtrlBtn:hover {
+                    background-color: rgba(255, 42, 85, 0.28);
+                    color: #ffffff;
+                    border: 1px solid #ff2a55;
+                }
+                QPushButton#CloseBtn:hover {
+                    background-color: rgba(255, 51, 85, 0.55);
+                    border: 1px solid #ff3355;
+                    color: #ffffff;
+                }
+            """)
+        else:
+            self._title_lbl.setText("◈ O.R.I.O.N")
+            self._title_lbl.setStyleSheet("color: #00d4ff; letter-spacing: 1px;")
+            self._sub_lbl.setText("MARK I")
+            self._sub_lbl.setStyleSheet("color: #00d4ff;")
+            self._clock_lbl.setStyleSheet("color: #00d4ff;")
+            self._date_lbl.setStyleSheet("color: #7ec7d8;")
+            self._persona_btn.setText("ORION")
+            self._persona_btn.setStyleSheet(
+                "QPushButton#PersonaBtn { background: rgba(0, 212, 255, 0.14); color: #59d4e6; "
+                "border: 1px solid rgba(0, 212, 255, 0.35); border-radius: 4px; padding: 1px 8px; } "
+                "QPushButton#PersonaBtn:hover { background: rgba(0, 212, 255, 0.28); color: #ffffff; }"
+            )
+            self.setStyleSheet("""
+                QWidget#GlassHeader {
+                    background-color: rgba(2, 10, 18, 0.40);
+                    border: 1px solid rgba(0, 212, 255, 0.28);
+                    border-radius: 8px;
+                }
+                QPushButton.WinCtrlBtn {
+                    background: transparent;
+                    color: #59d4e6;
+                    border: 1px solid rgba(0, 212, 255, 0.25);
+                    border-radius: 4px;
+                    font-family: 'Courier New', monospace;
+                    font-size: 11px;
+                    font-weight: bold;
+                    min-width: 26px;
+                    max-width: 26px;
+                    min-height: 24px;
+                    max-height: 24px;
+                }
+                QPushButton.WinCtrlBtn:hover {
+                    background-color: rgba(0, 212, 255, 0.25);
+                    color: #ffffff;
+                    border: 1px solid #00d4ff;
+                }
+                QPushButton#CloseBtn:hover {
+                    background-color: rgba(255, 51, 85, 0.55);
+                    border: 1px solid #ff3355;
+                    color: #ffffff;
+                }
+            """)
 
         self._press_pos = None
 
@@ -913,6 +1017,7 @@ class MainWindow(QMainWindow):
     _log_sig   = pyqtSignal(str)
     _state_sig = pyqtSignal(str)
     _vitals_sig = pyqtSignal(dict)
+    _persona_sig = pyqtSignal(str)
     wake_signal = pyqtSignal()
     _EXPANDED_BG_COLOR = QColor(13, 15, 23, 209)
     _EXPANDED_BORDER_COLOR = QColor(0, 212, 255, 45)
@@ -932,6 +1037,8 @@ class MainWindow(QMainWindow):
         self.setStyleSheet("QMainWindow { background: transparent; border: none; }")
 
         self.on_text_command = None
+        self.on_persona_toggle = None
+        self._persona = "orion"
         self._muted = False
         self._current_file: str | None = None
         self._hud_expanded = False
@@ -952,6 +1059,7 @@ class MainWindow(QMainWindow):
         self._header.minimize_clicked.connect(lambda: self.set_hud_expanded(False))
         self._header.maximize_clicked.connect(self._toggle_maximize)
         self._header.close_clicked.connect(self.close)
+        self._header.persona_toggle_clicked.connect(self._on_persona_toggle_clicked)
         self._root_layout.addWidget(self._header)
 
         # 2. Main Body Container
@@ -996,6 +1104,7 @@ class MainWindow(QMainWindow):
         self._log_sig.connect(self._log.append_log)
         self._state_sig.connect(self._apply_state)
         self._vitals_sig.connect(self._vitals_toast.display)
+        self._persona_sig.connect(self._apply_persona)
         self.wake_signal.connect(self.bring_to_front)
 
         self._overlay: SetupOverlay | None = None
@@ -1526,6 +1635,59 @@ class MainWindow(QMainWindow):
         self.hud.state    = state
         self.hud.speaking = (state == "SPEAKING")
 
+    def _on_persona_toggle_clicked(self):
+        if self.on_persona_toggle:
+            threading.Thread(target=self.on_persona_toggle, daemon=True).start()
+        else:
+            self._apply_persona("noiro" if self._persona == "orion" else "orion")
+
+    def _apply_persona(self, persona: str):
+        target = "noiro" if str(persona).strip().lower() == "noiro" else "orion"
+        self._persona = target
+        self._header.set_persona(target)
+        self.hud.set_persona(target)
+        if target == "noiro":
+            self.setWindowTitle("N.O.I.R.O — UNFILTERED")
+            self._EXPANDED_BG_COLOR = QColor(22, 8, 14, 215)
+            self._EXPANDED_BORDER_COLOR = QColor(255, 42, 85, 65)
+            self._input.setPlaceholderText("Speak or type to Noiro (/search, /stock, /orion)…")
+            self._input.setStyleSheet("""
+                QLineEdit {
+                    background: rgba(35, 8, 18, 0.35);
+                    color: #ffe4eb;
+                    border: 1px solid rgba(255, 42, 85, 0.35);
+                    border-radius: 4px;
+                    padding: 3px 8px;
+                }
+                QLineEdit:focus {
+                    border: 1px solid #ff2a55;
+                    background: rgba(52, 10, 24, 0.50);
+                }
+            """)
+            if self.isVisible():
+                if not getattr(self, "_hud_expanded", False):
+                    self.set_hud_expanded(True)
+                self._input.setFocus()
+        else:
+            self.setWindowTitle("O.R.I.O.N — MARK I")
+            self._EXPANDED_BG_COLOR = QColor(13, 15, 23, 209)
+            self._EXPANDED_BORDER_COLOR = QColor(0, 212, 255, 45)
+            self._input.setPlaceholderText("Type a command or question…")
+            self._input.setStyleSheet("""
+                QLineEdit {
+                    background: rgba(0, 20, 35, 0.25);
+                    color: #d8f8ff;
+                    border: 1px solid rgba(0, 212, 255, 0.25);
+                    border-radius: 4px;
+                    padding: 3px 8px;
+                }
+                QLineEdit:focus {
+                    border: 1px solid #00d4ff;
+                    background: rgba(0, 35, 60, 0.40);
+                }
+            """)
+        self.update()
+
     def _check_config(self) -> bool:
         if not API_FILE.exists(): return False
         try:
@@ -1633,6 +1795,21 @@ class JarvisUI:
     @on_text_command.setter
     def on_text_command(self, cb):
         self._win.on_text_command = cb
+
+    @property
+    def on_persona_toggle(self):
+        return self._win.on_persona_toggle
+
+    @on_persona_toggle.setter
+    def on_persona_toggle(self, cb):
+        self._win.on_persona_toggle = cb
+
+    @property
+    def persona(self) -> str:
+        return self._win._persona
+
+    def set_persona(self, persona: str):
+        self._win._persona_sig.emit(persona)
 
     def set_state(self, state: str):
         self._win._state_sig.emit(state)

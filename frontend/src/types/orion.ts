@@ -203,10 +203,20 @@ export interface FlightPollStatus {
   schedule?: string[];
 }
 
+export type AssistantPersona = 'orion' | 'noiro';
+
+export interface NoiroHealthStatus {
+  online: boolean;
+  url: string;
+  model: string;
+  error?: string | null;
+}
+
 export interface AssistantCapabilitiesResponse {
   groups: CapabilityGroup[];
   active_trackers_count: number;
   poll_status: FlightPollStatus;
+  noiro_status?: NoiroHealthStatus;
 }
 
 export interface FlightTopDate {
@@ -305,6 +315,8 @@ export interface AssistantChatResponse {
   status: 'completed' | 'running' | 'error' | string;
   task_id?: string;
   assistant_state?: AssistantOrbState;
+  persona?: AssistantPersona;
+  mood?: string;
   latest_progress?: string;
   message?: string;
   card?: AssistantCardPayload;
@@ -324,6 +336,8 @@ export interface AssistantTaskResponse {
 export interface AssistantMessage {
   id: string;
   role: 'user' | 'assistant';
+  persona?: AssistantPersona;
+  mood?: string;
   text: string;
   card?: AssistantCardPayload;
   followups?: FollowupChip[];

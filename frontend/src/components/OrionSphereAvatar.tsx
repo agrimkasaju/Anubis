@@ -6,10 +6,13 @@ import {
   parseOrionSvgToSphere,
 } from '../utils/orionVisagePaths';
 
-export type AssistantOrbState = 'idle' | 'searching' | 'awaiting_followup' | 'success' | 'error';
+import { AssistantOrbState, AssistantPersona } from '../types/orion';
+
+export type { AssistantOrbState, AssistantPersona };
 
 interface OrionSphereAvatarProps {
   state: AssistantOrbState;
+  persona?: AssistantPersona;
   size?: number;
   className?: string;
 }
@@ -77,12 +80,15 @@ function rotateYawPitch(p: SpherePoint3D, yaw: number, pitch: number): SpherePoi
 
 export const OrionSphereAvatar: React.FC<OrionSphereAvatarProps> = ({
   state,
+  persona = 'orion',
   size = 124,
   className = '',
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef<AssistantOrbState>(state);
   stateRef.current = state;
+  const personaRef = useRef<AssistantPersona>(persona);
+  personaRef.current = persona;
 
   const visagePolys = useMemo(() => {
     return {
@@ -121,6 +127,7 @@ export const OrionSphereAvatar: React.FC<OrionSphereAvatarProps> = ({
       lastTs = nowTs;
       const tSec = nowTs / 1000;
       const curState = stateRef.current;
+      const isNoiro = personaRef.current === 'noiro';
 
       if (curState !== prevState) {
         if (curState === 'success' || curState === 'error') {
@@ -138,7 +145,7 @@ export const OrionSphereAvatar: React.FC<OrionSphereAvatarProps> = ({
             : 0.85;
       speed += (targetSpeed - speed) * Math.min(1, dt * 6);
       if (!reducedMotion) {
-        spinPhase += speed * dt;
+        spinPhase += (isNoiro ? -1 : 1) * speed * dt;
       }
 
       ctx.save();
@@ -155,22 +162,28 @@ export const OrionSphereAvatar: React.FC<OrionSphereAvatarProps> = ({
       const isErrorFlash = curState === 'error' && stateFlash > 0.05;
       const isSuccessFlash = curState === 'success' && stateFlash > 0.05;
 
-      const primaryRgb = isErrorFlash
-        ? '244, 63, 94'
-        : isSuccessFlash
-          ? '16, 185, 129'
+      const primaryRgb = isNoiro
+        ? isErrorFlash
+          ? '244, 63, 94'
           : isSearching
-            ? '0, 240, 255'
-            : isAwaiting
-              ? '56, 189, 248'
-              : '89, 212, 230';
+            ? '255, 75, 110'
+            : '255, 42, 85'
+        : isErrorFlash
+          ? '244, 63, 94'
+          : isSuccessFlash
+            ? '16, 185, 129'
+            : isSearching
+              ? '0, 240, 255'
+              : isAwaiting
+                ? '56, 189, 248'
+                : '89, 212, 230';
 
-      const secondaryRgb = isAwaiting ? '245, 158, 11' : primaryRgb;
+      const secondaryRgb = isNoiro ? '190, 18, 60' : isAwaiting ? '245, 158, 11' : primaryRgb;
 
       // 0. Subtle ambient corona behind the sphere
       const corona = ctx.createRadialGradient(cx, cy, spherePx * 0.45, cx, cy, unitScale * 1.12);
       corona.addColorStop(0, `rgba(${primaryRgb}, ${isSearching ? 0.24 : 0.14})`);
-      corona.addColorStop(0.72, 'rgba(11, 42, 66, 0.12)');
+      corona.addColorStop(0.72, isNoiro ? 'rgba(62, 10, 24, 0.14)' : 'rgba(11, 42, 66, 0.12)');
       corona.addColorStop(1, 'rgba(6, 9, 15, 0)');
       ctx.fillStyle = corona;
       ctx.beginPath();
@@ -275,10 +288,10 @@ export const OrionSphereAvatar: React.FC<OrionSphereAvatarProps> = ({
         cy,
         spherePx,
       );
-      sphereGrad.addColorStop(0, '#114e75');
-      sphereGrad.addColorStop(0.45, '#0c314d');
-      sphereGrad.addColorStop(0.84, '#071729');
-      sphereGrad.addColorStop(1, '#040b14');
+      sphereGrad.addColorStop(0, isNoiro ? '#4f0d20' : '#114e75');
+      sphereGrad.addColorStop(0.45, isNoiro ? '#2d0713' : '#0c314d');
+      sphereGrad.addColorStop(0.84, isNoiro ? '#140308' : '#071729');
+      sphereGrad.addColorStop(1, isNoiro ? '#070104' : '#040b14');
 
       ctx.fillStyle = sphereGrad;
       ctx.beginPath();
@@ -330,9 +343,9 @@ export const OrionSphereAvatar: React.FC<OrionSphereAvatarProps> = ({
         const scanNorm = ((tSec * 0.9) % 1.4) - 0.7;
         const scanY = cy - scanNorm * spherePx;
         const scanGrad = ctx.createLinearGradient(0, scanY - 8, 0, scanY + 8);
-        scanGrad.addColorStop(0, 'rgba(0, 240, 255, 0)');
-        scanGrad.addColorStop(0.5, 'rgba(200, 255, 255, 0.55)');
-        scanGrad.addColorStop(1, 'rgba(0, 240, 255, 0)');
+        scanGrad.addColorStop(0, isNoiro ? 'rgba(255, 42, 85, 0)' : 'rgba(0, 240, 255, 0)');
+        scanGrad.addColorStop(0.5, isNoiro ? 'rgba(255, 190, 205, 0.55)' : 'rgba(200, 255, 255, 0.55)');
+        scanGrad.addColorStop(1, isNoiro ? 'rgba(255, 42, 85, 0)' : 'rgba(0, 240, 255, 0)');
         ctx.fillStyle = scanGrad;
         ctx.fillRect(cx - spherePx, scanY - 8, spherePx * 2, 16);
       }
@@ -373,7 +386,7 @@ export const OrionSphereAvatar: React.FC<OrionSphereAvatarProps> = ({
     <div
       className={`relative flex items-center justify-center flex-shrink-0 select-none ${className}`}
       style={{ width: size, height: size }}
-      aria-label={`Orion spherical avatar (${state})`}
+      aria-label={`${persona === 'noiro' ? 'Noiro' : 'Orion'} spherical avatar (${state})`}
     >
       <canvas
         ref={canvasRef}
