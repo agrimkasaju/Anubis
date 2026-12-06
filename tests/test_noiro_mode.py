@@ -2111,3 +2111,41 @@ def test_noiro_natural_link_phrasings_extraction() -> None:
         assert nt.wants_direct_link(msg) is True, msg
         assert nt.extract_noiro_search_query(msg) == expected, msg
         assert nt.needs_llm_tool_decision(msg) is True, msg
+
+
+def test_ddg_search_retries_backend_on_empty_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+    from actions import web_search as ws
+
+    calls: list[str | None] = []
+
+    class FakeDDGS:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def text(self, q: str, max_results: int = 6, backend: str | None = None):
+            calls.append(backend)
+            if backend is None:
+                return []
+            if backend == "html":
+                return [
+                    {
+                        "title": "NVIDIA Newsroom",
+                        "href": "https://nvidianews.nvidia.com/",
+                        "body": "Official press releases.",
+                    }
+                ]
+            return []
+
+    fake_mod = types.ModuleType("ddgs")
+    fake_mod.DDGS = FakeDDGS  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ddgs", fake_mod)
+
+    res = ws._ddg_search("NVIDIA official newsroom", max_results=3)
+    assert calls == [None, "html"]
+    assert len(res) == 1
+    assert res[0]["url"] == "https://nvidianews.nvidia.com/"

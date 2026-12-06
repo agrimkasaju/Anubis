@@ -933,6 +933,8 @@ def _format_search_payload(
             f"Verified URL opened in the user's browser: {opened_url}\n"
             f"{instruction} Confirm the exact opened URL concisely."
         )
+    if (snippets or "").strip() == "No web results returned.":
+        instruction = f"{instruction} Do NOT guess or suggest example URLs."
     return (
         f"Today is {today_str}. Read-only web search query: {query}\n\n"
         f"Search Snippets:\n{snippets}\n\n"
