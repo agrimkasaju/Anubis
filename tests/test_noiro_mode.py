@@ -1894,3 +1894,220 @@ def test_noiro_client_stream_breaks_cross_turn_verbatim_repeat(monkeypatch: pyte
     out = list(client.chat_multi_turn_stream(messages))
     assert len(retry_calls) == 1
     assert out == [("polite_cold", "Blackwell Ultra volume ramping is the primary near-term catalyst.")]
+
+
+def test_noiro_open_public_url_in_browser_ssrf_and_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+    from core import noiro_tools as nt
+
+    popen_calls: list[list[str]] = []
+    monkeypatch.setattr(nt.subprocess, "Popen", lambda argv, **kw: popen_calls.append(list(argv)))
+
+    for bad_url in (
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "http://127.0.0.1:8080/secret",
+        "http://localhost:8000/",
+    ):
+        ok, _reason = nt.open_public_url_in_browser(bad_url)
+        assert ok is False
+    assert popen_calls == []
+
+    monkeypatch.setattr(
+        nt.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+    monkeypatch.setattr(nt.shutil, "which", lambda cmd: "/usr/bin/vivaldi" if cmd == "vivaldi" else None)
+    monkeypatch.setattr(nt.os.path, "exists", lambda p: p == "/usr/bin/vivaldi")
+
+    ok, launcher = nt.open_public_url_in_browser("https://www.reuters.com/technology/nvidia-update")
+    assert ok is True
+    assert launcher == "vivaldi"
+    assert popen_calls == [["/usr/bin/vivaldi", "https://www.reuters.com/technology/nvidia-update"]]
+
+
+def test_noiro_desktop_link_opening_and_followup_matching(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core import noiro_tools as nt
+
+    opened: list[str] = []
+    scraped: list[str] = []
+    recent: list[dict[str, str]] = []
+
+    def fake_opener(url: str) -> tuple[bool, str]:
+        opened.append(url)
+        return True, "vivaldi"
+
+    def fake_scrape(url: str, **kw) -> str:
+        scraped.append(url)
+        return f"URL: {url}\nTitle: NVIDIA Earnings Release\n\nRecord revenue reported."
+
+    def fake_ddg(q: str, max_results: int = 5):
+        return [
+            {
+                "title": "Reuters — NVIDIA Earnings",
+                "href": "https://www.reuters.com/tech/nvda-earnings",
+                "body": "Reuters breakdown of NVIDIA data center growth.",
+            },
+            {
+                "title": "CNBC — Chip Outlook",
+                "href": "https://www.cnbc.com/tech/nvda-outlook",
+                "body": "Analyst commentary on Blackwell margins.",
+            },
+        ]
+
+    # 1. Explicit URL + browser request scrapes AND opens in browser
+    links_1: list[dict[str, str]] = []
+    opened_1: list[str] = []
+    payload1, label1 = nt.resolve_noiro_tool_context(
+        "Go to https://nvidianews.nvidia.com/earnings and show me in my browser",
+        [],
+        noiro_client_obj=None,
+        stock_fn=lambda s, **kw: "",
+        ddg_search_fn=fake_ddg,
+        format_ddg_fn=lambda q, r: "",
+        scrape_fn=fake_scrape,
+        allow_open_browser=True,
+        links_out=links_1,
+        opened_urls_out=opened_1,
+        open_browser_fn=fake_opener,
+    )
+    assert label1 == "scrape:https://nvidianews.nvidia.com/earnings"
+    assert scraped == ["https://nvidianews.nvidia.com/earnings"]
+    assert opened_1 == ["https://nvidianews.nvidia.com/earnings"]
+    assert "Opened in the user's browser".lower() in payload1.lower()
+    assert links_1[0]["url"] == "https://nvidianews.nvidia.com/earnings"
+
+    # 2. Topic + "in my browser" searches and opens top verified result
+    links_2: list[dict[str, str]] = []
+    opened_2: list[str] = []
+    payload2, label2 = nt.resolve_noiro_tool_context(
+        "open the NVIDIA earnings page in my browser",
+        [],
+        noiro_client_obj=None,
+        stock_fn=lambda s, **kw: "",
+        ddg_search_fn=fake_ddg,
+        format_ddg_fn=lambda q, r: "1. Reuters\nhttps://www.reuters.com/tech/nvda-earnings",
+        scrape_fn=fake_scrape,
+        allow_open_browser=True,
+        links_out=links_2,
+        opened_urls_out=opened_2,
+        open_browser_fn=fake_opener,
+    )
+    assert label2 and label2.startswith("search:")
+    assert opened_2 == ["https://www.reuters.com/tech/nvda-earnings"]
+    assert len(links_2) == 2
+    assert "https://www.reuters.com/tech/nvda-earnings" in payload2
+    recent = list(links_2)
+
+    # 3. Follow-up "open that link" and "open the CNBC link" resolve from recent_links without re-searching
+    def fail_ddg(*a, **kw):
+        raise AssertionError("Follow-up on recent_links should not trigger DDG search")
+
+    links_3: list[dict[str, str]] = []
+    opened_3: list[str] = []
+    _p3, l3 = nt.resolve_noiro_tool_context(
+        "open that link",
+        [],
+        noiro_client_obj=None,
+        stock_fn=lambda s, **kw: "",
+        ddg_search_fn=fail_ddg,
+        format_ddg_fn=lambda q, r: "",
+        scrape_fn=fake_scrape,
+        allow_open_browser=True,
+        recent_links=recent,
+        links_out=links_3,
+        opened_urls_out=opened_3,
+        open_browser_fn=fake_opener,
+    )
+    assert l3 == "link:https://www.reuters.com/tech/nvda-earnings"
+    assert opened_3 == ["https://www.reuters.com/tech/nvda-earnings"]
+
+    links_4: list[dict[str, str]] = []
+    opened_4: list[str] = []
+    _p4, l4 = nt.resolve_noiro_tool_context(
+        "open the CNBC link",
+        [],
+        noiro_client_obj=None,
+        stock_fn=lambda s, **kw: "",
+        ddg_search_fn=fail_ddg,
+        format_ddg_fn=lambda q, r: "",
+        scrape_fn=fake_scrape,
+        allow_open_browser=True,
+        recent_links=recent,
+        links_out=links_4,
+        opened_urls_out=opened_4,
+        open_browser_fn=fake_opener,
+    )
+    assert l4 == "link:https://www.cnbc.com/tech/nvda-outlook"
+    assert opened_4 == ["https://www.cnbc.com/tech/nvda-outlook"]
+
+
+def test_dashboard_noiro_returns_web_links_cards_without_host_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    da.reset_session("s_noiro_links")
+    da.handle_chat("s_noiro_links", action={"type": "set_persona", "payload": {"persona": "noiro"}}, today=FIXED_TODAY)
+
+    from core import noiro_tools as nt
+
+    monkeypatch.setattr(
+        nt,
+        "open_public_url_in_browser",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Dashboard must not launch host browser")),
+    )
+    monkeypatch.setattr(
+        da,
+        "_ddg_search",
+        lambda q, max_results=5: [
+            {
+                "title": "Reuters — AI Chips",
+                "href": "https://www.reuters.com/tech/ai-chips",
+                "body": "Latest semiconductor supply notes.",
+            }
+        ],
+    )
+    monkeypatch.setattr(da, "_format_ddg", lambda q, r: "Reuters — AI Chips\nhttps://www.reuters.com/tech/ai-chips")
+    monkeypatch.setattr(da.noiro_client, "chat_multi_turn", lambda msgs, **kw: ("polite_cold", "Reviewed."))
+
+    # 1. /search produces web_links card
+    r_search = da.handle_chat("s_noiro_links", message="/search AI chips", today=FIXED_TODAY)
+    assert r_search["card"]["type"] == "web_links"
+    assert r_search["card"]["links"][0]["url"] == "https://www.reuters.com/tech/ai-chips"
+
+    # 2. Follow-up "give me that link" returns matching web_links card
+    r_follow = da.handle_chat("s_noiro_links", message="give me that link", today=FIXED_TODAY)
+    assert r_follow["card"]["type"] == "web_links"
+    assert r_follow["card"]["primary_label"] == "Direct Link"
+    assert r_follow["card"]["links"][0]["url"] == "https://www.reuters.com/tech/ai-chips"
+
+    # 3. /scrape produces web_links card with scraped URL
+    monkeypatch.setattr(da, "scrape_webpage", lambda u, **kw: f"URL: {u}\nTitle: Custom Article\n\nBody text.")
+    r_scrape = da.handle_chat("s_noiro_links", message="/scrape https://example.com/post", today=FIXED_TODAY)
+    assert r_scrape["status"] == "running"
+    t_scrape = _wait_for_task(r_scrape["task_id"])
+    assert t_scrape["result"]["card"]["type"] == "web_links"
+    assert t_scrape["result"]["card"]["links"][0]["url"] == "https://example.com/post"
+
+    # 4. /stock produces TradingView + Yahoo Finance links
+    monkeypatch.setattr(da, "get_stock_analysis", lambda sym, launch_browser=False: "=== STOCK ANALYSIS ===\nNVDA: BULLISH")
+    r_stock = da.handle_chat("s_noiro_links", message="/stock NVDA", today=FIXED_TODAY)
+    assert r_stock["status"] == "running"
+    t_stock = _wait_for_task(r_stock["task_id"])
+    urls = [item["url"] for item in t_stock["result"]["card"]["links"]]
+    assert "https://www.tradingview.com/symbols/NVDA/" in urls
+    assert "https://finance.yahoo.com/quote/NVDA/" in urls
+
+
+def test_noiro_natural_link_phrasings_extraction() -> None:
+    from core import noiro_tools as nt
+
+    cases = [
+        ("link me to NVIDIA earnings", "NVIDIA earnings"),
+        ("can you link me a page about Blackwell GPUs", "Blackwell GPUs"),
+        ("point me to the PyTorch install page", "PyTorch install page"),
+        ("find me an article about AI chips", "AI chips"),
+        ("share a link to FastAPI docs", "FastAPI docs"),
+    ]
+    for msg, expected in cases:
+        assert nt.wants_direct_link(msg) is True, msg
+        assert nt.extract_noiro_search_query(msg) == expected, msg
+        assert nt.needs_llm_tool_decision(msg) is True, msg

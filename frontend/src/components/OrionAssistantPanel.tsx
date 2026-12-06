@@ -35,6 +35,77 @@ import {
 import { OrionSphereAvatar } from './OrionSphereAvatar';
 import { FlightResultCard } from './FlightResultCard';
 import { FlightTrackersCard } from './FlightTrackersCard';
+import { WebLinksCard } from './WebLinksCard';
+
+function isSafeHttpUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  return null;
+}
+
+function renderMessageText(text: string, isNoiro: boolean): React.ReactNode {
+  if (!text) return null;
+  const linkClass = isNoiro
+    ? 'underline text-rose-300 hover:text-rose-200 break-all'
+    : 'underline text-cyan-300 hover:text-cyan-200 break-all';
+  const pattern = /(\[[^\]]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>"']+)/gi;
+  const nodes: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    let label = token;
+    let rawHref = token;
+    let trailing = '';
+
+    const mdMatch = /^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/i.exec(token);
+    if (mdMatch) {
+      label = mdMatch[1];
+      rawHref = mdMatch[2];
+    } else {
+      const punctMatch = /^(.*?)([.,!?;:)\]]+)$/.exec(rawHref);
+      if (punctMatch) {
+        rawHref = punctMatch[1];
+        trailing = punctMatch[2];
+        label = rawHref;
+      }
+    }
+
+    const safeHref = isSafeHttpUrl(rawHref);
+    if (safeHref) {
+      nodes.push(
+        <a
+          key={`${match.index}_${safeHref}`}
+          href={safeHref}
+          target="_blank"
+          rel="noopener noreferrer"
+          className={linkClass}
+        >
+          {label}
+        </a>
+      );
+      if (trailing) nodes.push(trailing);
+    } else {
+      nodes.push(token);
+    }
+    lastIndex = pattern.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return nodes.length > 0 ? nodes : text;
+}
 
 const SESSION_KEY = 'orion_dashboard_session_id';
 
@@ -539,7 +610,7 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
                 </div>
                 <p className="text-[11px] font-mono text-slate-400 max-w-sm">
                   {isNoiro
-                    ? 'Local unfiltered mode on pop-os-1. Use /search <query>, /stock <TICKER>, or /orion.'
+                    ? 'Local unfiltered mode on pop-os-1. Use /search <query>, /scrape <url>, /stock <TICKER>, or ask for a link.'
                     : "Pick a prompt below or ask naturally — I'll guide you with follow-ups for dates, duration, or tracking."}
                 </p>
               </div>
@@ -581,6 +652,8 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
                   {[
                     { label: '/stock NVDA', message: '/stock NVDA' },
                     { label: '/search latest AI chip news', message: '/search latest AI chip news' },
+                    { label: '/scrape ...', prefill: '/scrape https://' },
+                    { label: 'Give me a link to...', prefill: 'Give me a link to ' },
                     { label: 'Switch back to Orion', action: { type: 'set_persona', payload: { persona: 'orion' } } },
                   ].map((item) => (
                     <button
@@ -634,7 +707,9 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
                   </div>
                 )}
                 <div className="flex items-start justify-between gap-2">
-                  <div className="whitespace-pre-wrap break-words flex-1">{msg.text}</div>
+                  <div className="whitespace-pre-wrap break-words flex-1">
+                    {renderMessageText(msg.text, msg.persona === 'noiro')}
+                  </div>
                   {msg.role === 'assistant' && (
                     <button
                       type="button"
@@ -660,6 +735,15 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
                     isBusy={isBusy}
                     onPollNow={handlePollTrackers}
                     onCancelTracker={handleCancelTracker}
+                  />
+                )}
+
+                {msg.card?.type === 'web_links' && (
+                  <WebLinksCard
+                    links={msg.card.links}
+                    query={msg.card.query}
+                    primaryLabel={msg.card.primary_label}
+                    isNoiro={msg.persona === 'noiro'}
                   />
                 )}
               </div>
@@ -719,7 +803,7 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
           disabled={isBusy}
           placeholder={
             isNoiro
-              ? 'Speak freely with Noiro (local unfiltered — /search, /stock, /orion)...'
+              ? 'Speak freely with Noiro (/search, /scrape, /stock, /orion)...'
               : orbState === 'awaiting_followup'
                 ? 'Reply or click a follow-up option above...'
                 : 'Ask about flights, price tracking, weather, or web...'

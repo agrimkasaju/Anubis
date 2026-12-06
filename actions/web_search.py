@@ -170,6 +170,16 @@ def web_search(
         results = _ddg_search(query, max_results=5)
         search_snippets = _format_ddg(query, results)
         print(f"[WebSearch] 📡 Scraped {len(results)} live search snippets.")
+        if player and results:
+            logged = 0
+            for r in results:
+                u = str((r or {}).get("url") or "").strip()
+                if u.lower().startswith(("http://", "https://")):
+                    t = str((r or {}).get("title") or u).strip()
+                    player.write_log(f"[Link] {t}: {u}")
+                    logged += 1
+                    if logged >= 2:
+                        break
     except Exception as e:
         print(f"[WebSearch] ⚠️ DDG search failed: {e}")
 

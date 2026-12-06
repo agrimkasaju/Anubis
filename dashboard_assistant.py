@@ -19,7 +19,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from actions.flight_finder import (
+    DEFAULT_CURRENCY,
     _MONTH_MAP,
+    _build_google_flights_url,
+    _normalize_location,
     _parse_date,
     _parse_month_bounds,
     _parse_trip_days,
@@ -38,16 +41,22 @@ from actions.flight_tracker import (
 from actions.stock_actions import get_stock_analysis
 from actions.web_search import _ddg_search, _format_ddg
 from core.noiro_tools import (
+    _build_scraped_link_item,
+    _build_stock_links,
     _format_scrape_payload,
     _format_search_payload,
     _format_stock_payload,
     build_tool_history_digest,
+    clean_link_search_query,
+    extract_links_from_search_results,
     extract_noiro_scrape_url,
     extract_noiro_search_query,
     extract_noiro_stock_symbol,
+    match_recent_link,
     resolve_noiro_tool_context,
-    run_web_search,
     scrape_webpage,
+    wants_browser_open,
+    wants_direct_link,
 )
 from noiro_client import NoiroOfflineError, detect_persona_switch, noiro_client
 from or_client import FALLBACK_MODEL, client
@@ -256,6 +265,8 @@ class SessionManager:
                     "persona": "orion",
                     "history": [],
                     "noiro_history": [],
+                    "orion_recent_links": [],
+                    "noiro_recent_links": [],
                     "pending_flow": None,
                     "last_flight_context": None,
                 }
@@ -312,6 +323,24 @@ class SessionManager:
             if sess:
                 sess["updated_at"] = time.time()
                 sess["last_flight_context"] = ctx
+
+    def get_recent_links(self, session_id: str, persona: str = "orion") -> list[dict[str, str]]:
+        key = "noiro_recent_links" if persona == "noiro" else "orion_recent_links"
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if not sess:
+                return []
+            return list(sess.get(key) or [])
+
+    def set_recent_links(
+        self, session_id: str, persona: str, links: list[dict[str, str]]
+    ) -> None:
+        key = "noiro_recent_links" if persona == "noiro" else "orion_recent_links"
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess:
+                sess["updated_at"] = time.time()
+                sess[key] = list(links[:6])
 
     def reset(self, session_id: str) -> None:
         sid = (session_id or "default").strip()[:64] or "default"
@@ -1148,7 +1177,7 @@ def _handle_action(
                 "mood": "polite_cold",
                 "message": (
                     "Noiro online. Speak plainly — I have no patience for polite fiction, "
-                    "and only read-only `/search` and `/stock` are wired here."
+                    "and read-only `/search`, `/scrape`, `/stock`, and verified links are wired here."
                 ),
                 "followups": _noiro_followups(offline=False),
             }
@@ -1330,7 +1359,21 @@ def _handle_action(
     }
 
 
-def _handle_weather_or_web(message: str) -> dict[str, Any]:
+def _build_web_links_card(
+    links: list[dict[str, str]],
+    query: str = "",
+    direct_requested: bool = False,
+) -> dict[str, Any]:
+    """Builds a structured dashboard card displaying clickable verified URLs."""
+    return {
+        "type": "web_links",
+        "query": query,
+        "primary_label": "Direct Link" if direct_requested else "Verified Sources",
+        "links": list(links[:5]),
+    }
+
+
+def _handle_weather_or_web(message: str, session_id: str | None = None) -> dict[str, Any]:
     city = extract_weather_city(message)
     if city:
         live_weather = fetch_live_weather(city)
@@ -1345,13 +1388,54 @@ def _handle_weather_or_web(message: str) -> dict[str, Any]:
                 ],
             }
 
-    results = _ddg_search(message, max_results=5)
-    search_snippets = _format_ddg(message, results)
+    direct_req = wants_direct_link(message) or wants_browser_open(message)
+
+    scrape_url = extract_noiro_scrape_url(message)
+    if scrape_url:
+        page_text = scrape_webpage(scrape_url)
+        link_item = _build_scraped_link_item(scrape_url, page_text)
+        if session_id:
+            _SESSIONS.set_recent_links(session_id, "orion", [link_item])
+        today_str = datetime.now().strftime("%B %d, %Y")
+        sys_prompt = (
+            f"You are a concise web summarizer. Today is {today_str}. "
+            "Summarize the page content directly without <think> tags. Never invent URLs."
+        )
+        ans = client.chat(_format_scrape_payload(message, scrape_url, page_text), system=sys_prompt, max_tokens=500)
+        clean_ans = re.sub(r"<think>.*?</think>", "", ans or "", flags=re.DOTALL).strip()
+        return {
+            "status": "completed",
+            "assistant_state": "success",
+            "message": clean_ans or f"Direct link for {link_item['title']}: {scrape_url}",
+            "card": _build_web_links_card([link_item], scrape_url, True),
+            "followups": _starter_chips(),
+        }
+
+    if session_id and direct_req:
+        recent = _SESSIONS.get_recent_links(session_id, "orion")
+        matched = match_recent_link(message, recent)
+        if matched and matched.get("url"):
+            ordered = [matched] + [r for r in recent if r.get("url") != matched["url"]]
+            _SESSIONS.set_recent_links(session_id, "orion", ordered)
+            return {
+                "status": "completed",
+                "assistant_state": "success",
+                "message": f"Direct link for {matched.get('title') or matched.get('domain')}: {matched['url']}",
+                "card": _build_web_links_card(ordered, matched.get("title", ""), True),
+                "followups": _starter_chips(),
+            }
+
+    clean_q = (clean_link_search_query(message) if direct_req else message).strip() or message.strip()
+    results = _ddg_search(clean_q, max_results=5)
+    search_snippets = _format_ddg(clean_q, results)
+    links = extract_links_from_search_results(results, max_links=5)
+    if session_id and links:
+        _SESSIONS.set_recent_links(session_id, "orion", links)
     if not search_snippets or not results:
         return {
             "status": "completed",
             "assistant_state": "idle",
-            "message": f"No web results found for '{message}'.",
+            "message": f"No web results found for '{clean_q}'.",
             "followups": _starter_chips(),
         }
 
@@ -1359,17 +1443,21 @@ def _handle_weather_or_web(message: str) -> dict[str, Any]:
     sys_prompt = (
         f"You are a real-time web search summarizer. Today is {today_str}. "
         "Summarize the answer clearly and concisely based STRICTLY on the search results. "
+        "Cite only verified URLs from the results if helpful; never invent URLs. "
         "DO NOT use <think> tags. Output only the concise answer."
     )
     user_prompt = f"User Query: {message}\n\nSearch Results:\n{search_snippets}\n\nConcise Answer:"
     ans = client.chat(user_prompt, system=sys_prompt, max_tokens=600)
     clean_ans = re.sub(r"<think>.*?</think>", "", ans or "", flags=re.DOTALL).strip()
-    return {
+    resp: dict[str, Any] = {
         "status": "completed",
         "assistant_state": "success",
         "message": clean_ans or ans or search_snippets,
         "followups": _starter_chips(),
     }
+    if links:
+        resp["card"] = _build_web_links_card(links, clean_q, direct_req)
+    return resp
 
 
 def _noiro_followups(offline: bool = False) -> list[dict[str, Any]]:
@@ -1404,6 +1492,8 @@ def _extract_noiro_stock_symbol(clean_msg: str) -> str | None:
 def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any]:
     sid = session["session_id"]
     history_snapshot = list(session.get("noiro_history") or [])
+    recent_links_snapshot = _SESSIONS.get_recent_links(sid, "noiro")
+    direct_req = wants_direct_link(clean_msg) or wants_browser_open(clean_msg)
 
     stock_sym = _extract_noiro_stock_symbol(clean_msg)
     if stock_sym:
@@ -1428,7 +1518,10 @@ def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any
                 sid, "user", build_tool_history_digest(clean_msg, f"stock:{stock_sym}", prompt)
             )
             _SESSIONS.append_noiro_turn(sid, "assistant", reply)
-            return {
+            stock_links = _build_stock_links(stock_sym)
+            if stock_links:
+                _SESSIONS.set_recent_links(sid, "noiro", stock_links)
+            out: dict[str, Any] = {
                 "status": "completed",
                 "assistant_state": "success",
                 "persona": "noiro",
@@ -1436,6 +1529,9 @@ def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any
                 "message": reply,
                 "followups": _noiro_followups(offline=False),
             }
+            if stock_links:
+                out["card"] = _build_web_links_card(stock_links, f"{stock_sym} stock", direct_req)
+            return out
 
         task_id = _TASKS.start_task(sid, f"Noiro: analyzing {stock_sym}...", _run_noiro_stock)
         return {
@@ -1469,12 +1565,15 @@ def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any
                 sid, "user", build_tool_history_digest(clean_msg, f"scrape:{scrape_url}", prompt)
             )
             _SESSIONS.append_noiro_turn(sid, "assistant", reply)
+            scrape_links = [_build_scraped_link_item(scrape_url, page_text)]
+            _SESSIONS.set_recent_links(sid, "noiro", scrape_links)
             return {
                 "status": "completed",
                 "assistant_state": "success",
                 "persona": "noiro",
                 "mood": mood,
                 "message": reply,
+                "card": _build_web_links_card(scrape_links, scrape_url, True),
                 "followups": _noiro_followups(offline=False),
             }
 
@@ -1487,31 +1586,24 @@ def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any
             "latest_progress": f"Noiro: scraping {scrape_url}...",
         }
 
-    search_q = _extract_noiro_search_query(clean_msg)
-    user_payload = clean_msg
-    tool_label: str | None = None
-    if search_q:
-        snippets = run_web_search(
-            search_q,
-            ddg_search_fn=_ddg_search,
-            format_ddg_fn=_format_ddg,
-            scrape_fn=scrape_webpage,
-            scrape_top=True,
-        )
-        user_payload = _format_search_payload(search_q, snippets)
-        tool_label = f"search:{search_q}"
-    else:
-        user_payload, tool_label = resolve_noiro_tool_context(
-            clean_msg,
-            history_snapshot,
-            noiro_client_obj=noiro_client,
-            stock_fn=get_stock_analysis,
-            ddg_search_fn=_ddg_search,
-            format_ddg_fn=_format_ddg,
-            scrape_fn=scrape_webpage,
-            launch_browser=False,
-            scrape_top_search=True,
-        )
+    turn_links: list[dict[str, str]] = []
+    user_payload, tool_label = resolve_noiro_tool_context(
+        clean_msg,
+        history_snapshot,
+        noiro_client_obj=noiro_client,
+        stock_fn=get_stock_analysis,
+        ddg_search_fn=_ddg_search,
+        format_ddg_fn=_format_ddg,
+        scrape_fn=scrape_webpage,
+        launch_browser=False,
+        scrape_top_search=True,
+        allow_open_browser=False,
+        recent_links=recent_links_snapshot,
+        links_out=turn_links,
+    )
+
+    if turn_links:
+        _SESSIONS.set_recent_links(sid, "noiro", turn_links)
 
     msgs = history_snapshot + [{"role": "user", "content": user_payload}]
     try:
@@ -1528,7 +1620,7 @@ def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any
 
     _SESSIONS.append_noiro_turn(sid, "user", build_tool_history_digest(clean_msg, tool_label, user_payload))
     _SESSIONS.append_noiro_turn(sid, "assistant", reply)
-    return {
+    out: dict[str, Any] = {
         "status": "completed",
         "assistant_state": "success",
         "persona": "noiro",
@@ -1536,6 +1628,10 @@ def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any
         "message": reply,
         "followups": _noiro_followups(offline=False),
     }
+    if turn_links:
+        query_lbl = tool_label.split(":", 1)[1] if tool_label and ":" in tool_label else clean_msg
+        out["card"] = _build_web_links_card(turn_links, query_lbl, direct_req)
+    return out
 
 
 def handle_chat(
@@ -1647,10 +1743,135 @@ def handle_chat(
 
     if extract_weather_city(clean_msg):
         _SESSIONS.set_pending_flow(sid, None)
-        resp = _handle_weather_or_web(clean_msg)
+        resp = _handle_weather_or_web(clean_msg, session_id=sid)
         if resp.get("message"):
             _SESSIONS.append_turn(sid, "assistant", resp["message"])
         return resp
+
+    # Flight tracker direct link / navigation requests
+    if re.search(r"\b(?:flight\s+)?trackers?\b", lower) and (
+        wants_direct_link(clean_msg)
+        or wants_browser_open(clean_msg)
+        or re.search(r"\b(?:link|url|direct)\b", lower)
+    ):
+        _SESSIONS.set_pending_flow(sid, None)
+        active_trackers = list_flight_trackers_structured(include_expired=False)
+        selected = [
+            t for t in active_trackers
+            if (t.get("origin") and t["origin"].lower() in lower)
+            or (t.get("destination") and t["destination"].lower() in lower)
+        ]
+        if not selected:
+            all_trackers = list_flight_trackers_structured(include_expired=True)
+            matched_all = [
+                t for t in all_trackers
+                if (t.get("origin") and t["origin"].lower() in lower)
+                or (t.get("destination") and t["destination"].lower() in lower)
+            ]
+            selected = matched_all or active_trackers or all_trackers[:3]
+
+        if not selected:
+            msg = "You don't have any saved flight trackers yet. Track a route first or run a flight search."
+            _SESSIONS.append_turn(sid, "assistant", msg)
+            return {
+                "status": "completed",
+                "assistant_state": "idle",
+                "message": msg,
+                "card": {"type": "flight_trackers", "trackers": [], "poll_status": get_poll_status()},
+                "followups": _build_tracker_followups([]),
+            }
+
+        primary = selected[0]
+        p_url = primary.get("best_page_url") or ""
+        p_status = str(primary.get("status") or "ACTIVE")
+        status_note = " (expired tracker)" if p_status != "ACTIVE" else ""
+        msg = (
+            f"Direct Google Flights link for {primary.get('origin')} → {primary.get('destination')}"
+            f"{status_note}: {p_url}"
+            if p_url
+            else f"Showing your {primary.get('origin')} → {primary.get('destination')} flight tracker below."
+        )
+        _SESSIONS.append_turn(sid, "assistant", msg)
+        return {
+            "status": "completed",
+            "assistant_state": "success",
+            "message": msg,
+            "card": {
+                "type": "flight_trackers",
+                "trackers": selected,
+                "poll_status": get_poll_status(),
+            },
+            "followups": _build_tracker_followups(selected),
+        }
+
+    # Direct Google Flights link requests for a route or cached flight
+    if (wants_direct_link(clean_msg) or wants_browser_open(clean_msg)) and re.search(r"\bflights?\b", lower):
+        r_orig, r_dest = _parse_route_text(clean_msg)
+        if not r_orig or not r_dest:
+            cached_resp = _handle_action(session, {"type": "show_last_search", "payload": {}}, now)
+            if cached_resp.get("card"):
+                return cached_resp
+        else:
+            win = _parse_travel_window_text(clean_msg, today=now)
+            dur = _parse_trip_duration_text(clean_msg)
+            dep_date = win.get("date")
+            if not dep_date and win.get("search_month"):
+                bounds = _parse_month_bounds(str(win["search_month"]), today=now)
+                if bounds:
+                    dep_date = max(bounds[0], now).strftime("%Y-%m-%d")
+            if dep_date:
+                ret_date = win.get("return_date")
+                if not ret_date and dur.get("trip_type") != "one_way" and dur.get("trip_days"):
+                    ret_date = (
+                        datetime.strptime(dep_date, "%Y-%m-%d")
+                        + timedelta(days=int(dur["trip_days"]))
+                    ).strftime("%Y-%m-%d")
+                trip_type = dur.get("trip_type") or win.get("trip_type") or (
+                    "round_trip" if ret_date else "one_way"
+                )
+                orig_norm, _ = _normalize_location(r_orig)
+                dest_norm, _ = _normalize_location(r_dest)
+                gf_url = _build_google_flights_url(
+                    orig_norm or r_orig,
+                    dest_norm or r_dest,
+                    dep_date,
+                    return_date=None if trip_type == "one_way" else ret_date,
+                    trip_type=trip_type,
+                    currency=DEFAULT_CURRENCY,
+                )
+                title_date = f"{dep_date} → {ret_date}" if ret_date else f"{dep_date}, One-way"
+                link_item = {
+                    "title": f"Google Flights: {orig_norm or r_orig} → {dest_norm or r_dest} ({title_date})",
+                    "url": gf_url,
+                    "domain": "google.ca",
+                    "snippet": "Direct Google Flights link — click to inspect live airlines and booking times.",
+                }
+                _SESSIONS.set_recent_links(sid, "orion", [link_item])
+                _SESSIONS.set_pending_flow(sid, None)
+                scan_slots: dict[str, Any] = {
+                    "origin": orig_norm or r_orig,
+                    "destination": dest_norm or r_dest,
+                    **win,
+                    **dur,
+                }
+                msg = f"Direct Google Flights link for {orig_norm or r_orig} → {dest_norm or r_dest} ({title_date}): {gf_url}"
+                _SESSIONS.append_turn(sid, "assistant", msg)
+                return {
+                    "status": "completed",
+                    "assistant_state": "success",
+                    "message": msg,
+                    "card": _build_web_links_card([link_item], f"{r_orig} to {r_dest} flights", True),
+                    "followups": [
+                        {
+                            "label": "Run live fare scan",
+                            "action": {
+                                "type": "start_flow",
+                                "payload": {"intent": "flight_search", "slots": scan_slots},
+                            },
+                        },
+                        *_starter_chips()[:2],
+                    ],
+                }
 
     if re.search(r"\b(list|show|view|my)\b.*\b(flight\s+)?trackers?\b", lower):
         return _handle_action(session, {"type": "list_trackers", "payload": {}}, now)
@@ -1686,7 +1907,7 @@ def handle_chat(
         return _handle_action(session, {"type": "show_help", "payload": {}}, now)
     if intent == "weather":
         _SESSIONS.set_pending_flow(sid, None)
-        return _handle_weather_or_web(clean_msg)
+        return _handle_weather_or_web(clean_msg, session_id=sid)
     if intent == "flight_track_list":
         return _handle_action(session, {"type": "list_trackers", "payload": {}}, now)
     if intent == "flight_track_poll":
@@ -1720,7 +1941,7 @@ def handle_chat(
         return _execute_flight_search_async(sid, slots, now)
 
     _SESSIONS.set_pending_flow(sid, None)
-    resp = _handle_weather_or_web(clean_msg)
+    resp = _handle_weather_or_web(clean_msg, session_id=sid)
     if resp.get("message"):
         _SESSIONS.append_turn(sid, "assistant", resp["message"])
     return resp
