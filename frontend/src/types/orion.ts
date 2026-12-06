@@ -300,6 +300,13 @@ export interface FlightTrackerItem {
   history_count: number;
 }
 
+export interface WebLinkItem {
+  title: string;
+  url: string;
+  domain?: string;
+  snippet?: string;
+}
+
 export type AssistantCardPayload =
   | {
       type: 'flight_search';
@@ -309,6 +316,12 @@ export type AssistantCardPayload =
       type: 'flight_trackers';
       trackers: FlightTrackerItem[];
       poll_status?: FlightPollStatus;
+    }
+  | {
+      type: 'web_links';
+      query?: string;
+      primary_label?: string;
+      links: WebLinkItem[];
     };
 
 export interface AssistantChatResponse {

@@ -283,3 +283,81 @@ def test_dashboard_assistant_and_tracker_endpoints_enforce_auth(monkeypatch: pyt
 
     s5, _ = _invoke_handler("POST", "/api/assistant/reset", body={"session_id": "t"}, authed=True)
     assert s5 == 200
+
+
+def test_orion_dashboard_direct_web_tracker_and_flight_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    da.reset_session("s_links")
+
+    # 1. Direct web query returns web_links card with verified URLs and cleaned query
+    captured_ddg: list[str] = []
+
+    def fake_ddg(q: str, max_results: int = 5):
+        captured_ddg.append(q)
+        return [
+            {
+                "title": "CrowdStrike Security Advisory",
+                "href": "https://www.crowdstrike.com/security-advisory/",
+                "body": "Official remediation details and patch notes.",
+            },
+            {
+                "title": "NVD — CVE Overview",
+                "href": "https://nvd.nist.gov/vuln/detail/CVE-2026-0001",
+                "body": "Severity and affected versions.",
+            },
+        ]
+
+    monkeypatch.setattr(da.client, "chat_json", lambda *a, **kw: {"intent": "web_search", "slots": {"query": "CrowdStrike security advisory"}})
+    monkeypatch.setattr(da.client, "chat", lambda *a, **kw: "Official advisory published by CrowdStrike.")
+    monkeypatch.setattr(da, "_ddg_search", fake_ddg)
+
+    r_web = da.handle_chat("s_links", message="direct me to the CrowdStrike security advisory", today=FIXED_TODAY)
+    assert r_web["status"] == "completed"
+    assert captured_ddg[-1] == "CrowdStrike security advisory"
+    assert r_web["card"]["type"] == "web_links"
+    assert r_web["card"]["primary_label"] == "Direct Link"
+    assert r_web["card"]["links"][0]["url"] == "https://www.crowdstrike.com/security-advisory/"
+
+    # 2. Flight tracker link request returns flight_trackers card with fallback best_page_url
+    from actions import flight_tracker as ft
+
+    monkeypatch.setattr(
+        ft,
+        "_load_data",
+        lambda: {
+            "trackers": [
+                {
+                    "id": "ft_calgary",
+                    "status": "ACTIVE",
+                    "mode": "exact",
+                    "trip_type": "round_trip",
+                    "origin": "Ottawa",
+                    "destination": "Calgary",
+                    "date": "2026-12-19",
+                    "return_date": "2027-01-03",
+                    "baseline_price": 851,
+                    "lowest_seen_price": 686,
+                    "currency": "CAD",
+                    "best_airline": "Air Canada",
+                    "best_page_url": None,
+                    "created_at": "2026-12-01T10:00:00",
+                    "expires_at": "2026-12-30T23:59:59",
+                    "history": [],
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(ft, "get_active_trackers", lambda: [])
+
+    r_trk = da.handle_chat("s_links", message="give me the link for my Ottawa to Calgary flight tracker", today=FIXED_TODAY)
+    assert r_trk["status"] == "completed"
+    assert r_trk["card"]["type"] == "flight_trackers"
+    trk_url = r_trk["card"]["trackers"][0]["best_page_url"]
+    assert trk_url.startswith("https://www.google.ca/travel/flights")
+    assert trk_url in r_trk["message"]
+
+    # 3. Direct flight link for explicit route + date returns instant Google Flights web_links card
+    r_flt = da.handle_chat("s_links", message="give me a link to flights from Ottawa to Tokyo on May 10", today=FIXED_TODAY)
+    assert r_flt["status"] == "completed"
+    assert r_flt["card"]["type"] == "web_links"
+    assert r_flt["card"]["links"][0]["url"].startswith("https://www.google.ca/travel/flights")
+    assert any(chip["label"] == "Run live fare scan" for chip in r_flt["followups"])

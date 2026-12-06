@@ -840,6 +840,7 @@ class JarvisLive:
         self._last_voice_switch_ts: float = 0.0
         self._active_persona: str = "orion"
         self._noiro_history: list[dict[str, str]] = []
+        self._noiro_recent_links: list[dict[str, str]] = []
         self._noiro_lock = threading.Lock()
         self._noiro_state_lock = threading.Lock()
         self._noiro_exec_sem = threading.Semaphore(1)
@@ -1299,10 +1300,13 @@ class JarvisLive:
 
             with self._noiro_lock:
                 tool_history = list(self._noiro_history)
+                recent_links = list(self._noiro_recent_links)
             want_browser = any(
                 phrase in clean_msg.lower()
                 for phrase in ("open chart", "open dashboard", "show chart", "open stock")
             )
+            turn_links: list[dict[str, str]] = []
+            opened_urls: list[str] = []
             with self._noiro_state_lock:
                 self._noiro_tool_active = True
             try:
@@ -1317,10 +1321,20 @@ class JarvisLive:
                     launch_browser=want_browser,
                     scrape_top_search=True,
                     on_status=lambda msg: self.ui.write_log(f"SYS: {msg}"),
+                    allow_open_browser=True,
+                    recent_links=recent_links,
+                    links_out=turn_links,
+                    opened_urls_out=opened_urls,
                 )
             finally:
                 with self._noiro_state_lock:
                     self._noiro_tool_active = False
+            if turn_links:
+                with self._noiro_lock:
+                    self._noiro_recent_links = turn_links[:6]
+                self.ui.write_log(f"SYS: 🔗 Direct link: {turn_links[0]['url']}")
+            for opened_u in opened_urls:
+                self.ui.write_log(f"SYS: 🌐 Opened in browser: {opened_u}")
             if tool_label:
                 print(f"[NOIRO TOOLS] 🛠️ Resolved ({tool_label})")
 

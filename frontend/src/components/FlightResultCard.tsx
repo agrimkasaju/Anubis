@@ -28,6 +28,27 @@ function isSafeGoogleFlightsUrl(url?: string | null): url is string {
   }
 }
 
+function buildGoogleFlightsDateUrl(
+  origin: string,
+  destination: string,
+  date: string,
+  returnDate?: string | null,
+  tripType?: string,
+  currency: string = 'CAD'
+): string {
+  const isOneWay = tripType === 'one_way' || !returnDate;
+  const q = isOneWay
+    ? `One way flights from ${origin} to ${destination} on ${date}`
+    : `Flights from ${origin} to ${destination} on ${date} returning ${returnDate}`;
+  const params = new URLSearchParams({
+    q,
+    curr: currency || 'CAD',
+    gl: 'CA',
+    hl: 'en',
+  });
+  return `https://www.google.ca/travel/flights?${params.toString()}`;
+}
+
 export const FlightResultCard: React.FC<FlightResultCardProps> = ({ data }) => {
   const [expanded, setExpanded] = useState(false);
 
@@ -128,20 +149,34 @@ export const FlightResultCard: React.FC<FlightResultCardProps> = ({ data }) => {
                 <div className="space-y-1">
                   <div className="text-[10px] uppercase tracking-wider text-slate-500">Top Window Dates</div>
                   <div className="grid grid-cols-1 gap-1">
-                    {data.top_dates.map((d, idx) => (
-                      <div
-                        key={`${d.date}-${idx}`}
-                        className="flex items-center justify-between px-2 py-1 rounded bg-slate-900/70 border border-slate-800/70 text-[11px]"
-                      >
-                        <span className="text-slate-300">
-                          {d.date}
-                          {d.return_date ? ` → ${d.return_date}` : ''}
-                        </span>
-                        <span className="text-cyan-300 font-bold">
-                          ~${d.grid_price} {currency}
-                        </span>
-                      </div>
-                    ))}
+                    {data.top_dates.map((d, idx) => {
+                      const dateUrl = buildGoogleFlightsDateUrl(
+                        origin,
+                        destination,
+                        d.date,
+                        d.return_date,
+                        tripType,
+                        currency
+                      );
+                      return (
+                        <a
+                          key={`${d.date}-${idx}`}
+                          href={dateUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center justify-between px-2 py-1 rounded bg-slate-900/70 hover:bg-slate-800/80 border border-slate-800/70 hover:border-cyan-500/40 text-[11px] transition"
+                        >
+                          <span className="text-slate-300">
+                            {d.date}
+                            {d.return_date ? ` → ${d.return_date}` : ''}
+                          </span>
+                          <span className="inline-flex items-center space-x-1 text-cyan-300 font-bold">
+                            <span>~${d.grid_price} {currency}</span>
+                            <ExternalLink className="w-2.5 h-2.5 opacity-80" />
+                          </span>
+                        </a>
+                      );
+                    })}
                   </div>
                 </div>
               )}

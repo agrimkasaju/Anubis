@@ -31,6 +31,7 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from actions.flight_finder import (
+    _build_google_flights_url,
     _check_booking_horizon,
     _normalize_location,
     _parse_date,
@@ -777,33 +778,58 @@ def serialize_tracker(t: dict) -> dict:
     drop_total = 0
     if isinstance(baseline, (int, float)) and isinstance(lowest, (int, float)):
         drop_total = max(0, int(baseline) - int(lowest))
+    trip_type = t.get("trip_type", "round_trip" if t.get("return_date") else "one_way")
+    origin = t.get("origin", "")
+    destination = t.get("destination", "")
+    best_date = t.get("best_date") or t.get("date", "")
+    best_return_date = t.get("best_return_date") or t.get("return_date")
+    currency = t.get("currency", "CAD")
+    passengers = int(t.get("passengers") or 1)
+    cabin = str(t.get("cabin") or "economy")
+
+    best_page_url = t.get("best_page_url")
+    if not best_page_url and origin and destination and best_date:
+        try:
+            best_page_url = _build_google_flights_url(
+                origin,
+                destination,
+                best_date,
+                return_date=None if trip_type == "one_way" else best_return_date,
+                passengers=passengers,
+                cabin=cabin,
+                trip_type=trip_type,
+                currency=currency,
+            )
+        except Exception:
+            best_page_url = None
+
     return {
         "id": t.get("id", ""),
         "status": t.get("status", "ACTIVE"),
         "mode": t.get("mode", "exact"),
-        "trip_type": t.get("trip_type", "round_trip" if t.get("return_date") else "one_way"),
-        "origin": t.get("origin", ""),
-        "destination": t.get("destination", ""),
+        "trip_type": trip_type,
+        "origin": origin,
+        "destination": destination,
         "date": t.get("date", ""),
         "return_date": t.get("return_date"),
         "window_start": t.get("window_start") or t.get("date", ""),
         "window_end": t.get("window_end") or t.get("return_date") or t.get("date", ""),
         "trip_days": t.get("trip_days"),
-        "best_date": t.get("best_date") or t.get("date", ""),
-        "best_return_date": t.get("best_return_date") or t.get("return_date"),
+        "best_date": best_date,
+        "best_return_date": best_return_date,
         "baseline_price": baseline,
         "lowest_seen_price": lowest,
         "price_drop_total": drop_total,
         "price_band_low": t.get("price_band_low"),
         "price_band_high": t.get("price_band_high"),
-        "currency": t.get("currency", "CAD"),
+        "currency": currency,
         "best_airline": t.get("best_airline", "Unknown"),
-        "best_page_url": t.get("best_page_url"),
+        "best_page_url": best_page_url,
         "itinerary": t.get("itinerary", ""),
         "carry_on": t.get("carry_on", 0),
         "checked_bags": t.get("checked_bags", 0),
-        "cabin": t.get("cabin", "economy"),
-        "passengers": t.get("passengers", 1),
+        "cabin": cabin,
+        "passengers": passengers,
         "poll_times": t.get("poll_times", ["17:00", "20:30"]),
         "last_polled": t.get("last_polled"),
         "last_alerted": t.get("last_alerted"),

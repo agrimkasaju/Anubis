@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
+import shutil
 import socket
+import subprocess
+import webbrowser
 from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any, Callable
@@ -199,6 +203,7 @@ _WHAT_HAPPENED_RE = re.compile(
 _TOOL_DECISION_HINT_RE = re.compile(
     r"\b(?:stocks?|shares?|ticker|earnings|market\s+cap|valuation|price\s+of|scrape|webpage|website|article|"
     r"latest|recent|news|headlines|catalysts?|scandals?|allegations?|lawsuits?|"
+    r"link|links|url|urls|site|page|docs|documentation|github|reddit|youtube|"
     r"currently|today|who\s+won|score|weather\s+in)\b",
     re.IGNORECASE,
 )
@@ -297,6 +302,253 @@ def _is_public_url(url: str) -> tuple[bool, str]:
         if not _check_ip(ip_obj):
             return False, f"Blocked non-public resolved address '{ip_str}' for '{host}'."
     return True, "ok"
+
+
+def open_public_url_in_browser(url: str) -> tuple[bool, str]:
+    """Safely opens a validated public http/https URL in Vivaldi, xdg-open, or webbrowser."""
+    target = (url or "").strip()
+    allowed, reason = _is_public_url(target)
+    if not allowed:
+        return False, reason
+
+    vivaldi_bin = shutil.which("vivaldi") or shutil.which("vivaldi-stable") or "/usr/bin/vivaldi"
+    try:
+        if vivaldi_bin and os.path.exists(vivaldi_bin):
+            subprocess.Popen(
+                [vivaldi_bin, target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True, "vivaldi"
+        xdg_bin = shutil.which("xdg-open")
+        if xdg_bin:
+            subprocess.Popen(
+                [xdg_bin, target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True, "xdg-open"
+        if webbrowser.open_new_tab(target):
+            return True, "webbrowser"
+        return False, "No desktop browser launcher available."
+    except Exception as exc:
+        return False, str(exc)
+
+
+_AD_URL_MARKERS = ("bing.com/aclick", "googleadservices.com", "doubleclick.net")
+
+
+def _extract_domain(url: str) -> str:
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        host = ""
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def extract_links_from_search_results(
+    results: list[dict[str, Any]], max_links: int = 5
+) -> list[dict[str, str]]:
+    """Extracts deduplicated public http/https links with title, domain, and snippet."""
+    links: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in results or []:
+        if not isinstance(item, dict):
+            continue
+        raw_url = str(item.get("url") or item.get("href") or "").strip()
+        if not raw_url.lower().startswith(("http://", "https://")):
+            continue
+        low_u = raw_url.lower()
+        if any(ad in low_u for ad in _AD_URL_MARKERS):
+            continue
+        if raw_url in seen:
+            continue
+        seen.add(raw_url)
+        domain = _extract_domain(raw_url)
+        title = " ".join(str(item.get("title") or "").split()).strip() or domain or raw_url
+        snippet = " ".join(str(item.get("snippet") or item.get("body") or "").split()).strip()
+        links.append(
+            {
+                "title": title[:160],
+                "url": raw_url,
+                "domain": domain,
+                "snippet": snippet[:220],
+            }
+        )
+        if len(links) >= max_links:
+            break
+    return links
+
+
+_BROWSER_OPEN_RE = re.compile(
+    r"(?:"
+    r"\b(?:open|show(?:\s+me)?|pull\s+up|bring\s+up|load)\b.{0,70}\bin\s+(?:my|the)\s+browser\b"
+    r"|\bgo\s+to\b.{0,70}\band\s+show(?:\s+me)?\b"
+    r"|\bopen\s+(?:that|this|the|my|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)?\s*(?:[A-Za-z0-9.\-]+\s+){0,2}"
+    r"(?:link|url|article|page|site|website|chart|dashboard|flight|tracker)\b"
+    r"|\b(?:open|visit|go\s+to|pull\s+up)\s+https?://"
+    r"|\btake\s+me\s+to\b"
+    r"|\bopen\s+it\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_DIRECT_LINK_RE = re.compile(
+    r"(?:"
+    r"\blink\s+me(?:\s+to|\s+(?:a|an|the|some|this|that))?\b"
+    r"|\b(?:point|direct|navigate|guide)\s+me\s+to\b"
+    r"|\b(?:share|post|put)\s+(?:a|an|the|some|this|that)?\s*(?:direct\s+)?(?:link|url)s?\b"
+    r"|\b(?:give|send|get|find|grab|fetch|provide|drop)\s+me\s+(?:a|an|the|some|this|that)?\s*"
+    r"(?:direct\s+)?(?:link|url|website|site|page|webpage|article|source)s?\b"
+    r"|\b(?:direct\s+)?(?:link|url)\s+(?:for|to)\b"
+    r"|\bshow\s+me\s+(?:the|a|this|that)\s+(?:direct\s+)?(?:link|url)s?\b"
+    r"|\b(?:where(?:'s|\s+is)|what(?:'s|\s+is))\s+(?:a|the)\s+(?:direct\s+)?(?:link|url|website|site|page)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_DEICTIC_ONLY_RE = re.compile(
+    r"^(?:that|this|the|it|one|that\s+one|the\s+one|"
+    r"(?:that|this|the|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)?\s*"
+    r"(?:link|url|article|page|site|website|source|result|option))$",
+    re.IGNORECASE,
+)
+
+_LINK_FILLER_TOKENS = frozenset({
+    "the", "a", "an", "to", "for", "of", "on", "in", "my", "this", "that", "it",
+    "link", "links", "url", "urls", "article", "page", "site", "website", "source",
+    "browser", "open", "show", "me", "give", "send", "direct", "pull", "up", "go",
+    "please", "can", "could", "you", "one", "first", "1st", "second", "2nd",
+    "third", "3rd", "fourth", "4th", "fifth", "5th", "find", "get", "check",
+})
+
+
+def wants_browser_open(clean_msg: str) -> bool:
+    """Returns True when the user explicitly asks to open or show content in the browser."""
+    return bool(_BROWSER_OPEN_RE.search(clean_msg or ""))
+
+
+def wants_direct_link(clean_msg: str) -> bool:
+    """Returns True when the user explicitly asks for a link or URL."""
+    return bool(_DIRECT_LINK_RE.search(clean_msg or ""))
+
+
+def clean_link_search_query(clean_msg: str) -> str:
+    """Strips link/browser request framing so the remainder is a clean search query."""
+    q = (clean_msg or "").strip()
+    if not q:
+        return ""
+    q = re.sub(
+        r"^(?:can\s+you\s+|could\s+you\s+|would\s+you\s+|please\s+|hey\s+(?:noiro|orion)[,\s]+)+",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(
+        r"^(?:/search|search(?:\s+the\s+web)?(?:\s+for)?|web\s+search(?:\s+for)?|"
+        r"scrape(?:\s+the\s+web)?\s+for|look\s+up|google|"
+        r"link\s+me(?:\s+to|\s+(?:a|an|the|some|this|that)\s*(?:direct\s+)?(?:link|url|website|site|page|webpage|article|source)s?\s*(?:to|for|about|on)?)?|"
+        r"(?:point|direct|navigate|guide|take)\s+me\s+to|"
+        r"(?:share|post|put)\s+(?:a|an|the|some|this|that)?\s*(?:direct\s+)?(?:link|url)s?\s*(?:to|for|about|on)?|"
+        r"(?:give|send|get|find|grab|fetch|provide|drop)\s+me\s+(?:a|an|the|some|this|that)?\s*"
+        r"(?:direct\s+)?(?:link|url|website|site|page|webpage|article|source)s?\s*(?:to|for|about|on)?|"
+        r"(?:where(?:'s|\s+is)|what(?:'s|\s+is))\s+(?:a|the)\s+(?:direct\s+)?(?:link|url|website|site|page)\s*(?:for|to|about)?|"
+        r"show\s+me\s+(?:the|a|this|that)\s+(?:direct\s+)?(?:link|url)s?\s*(?:for|to)?|"
+        r"go\s+to\s+|open\s+|pull\s+up\s+|bring\s+up\s+)",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(
+        r"\s*(?:\band\s+show(?:\s+me)?(?:\s+it)?(?:\s+in\s+(?:my|the)\s+browser)?|"
+        r"\bin\s+(?:my|the)\s+browser)\s*$",
+        "",
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(r"^(?:the|a|an)\s+", "", q.strip(), flags=re.IGNORECASE)
+    q = re.sub(r"\s+", " ", q).strip(" ?.!,")
+    return q
+
+
+def match_recent_link(
+    clean_msg: str, recent_links: list[dict[str, str]] | None
+) -> dict[str, str] | None:
+    """Matches ordinal, domain/keyword follow-ups, or bare deictic link references against recent_links."""
+    if not recent_links:
+        return None
+    msg = (clean_msg or "").strip()
+    if not msg:
+        return None
+    low = msg.lower()
+
+    ordinals = [
+        (r"\b(?:first|1st)\b", 0),
+        (r"\b(?:second|2nd)\b", 1),
+        (r"\b(?:third|3rd)\b", 2),
+        (r"\b(?:fourth|4th)\b", 3),
+        (r"\b(?:fifth|5th)\b", 4),
+    ]
+    for pat, idx in ordinals:
+        if re.search(pat, low) and idx < len(recent_links):
+            return recent_links[idx]
+
+    # Domain match (e.g. "open the Reuters link" matches reuters.com)
+    for item in recent_links:
+        domain = str(item.get("domain") or "").lower()
+        if not domain:
+            continue
+        root = domain.split(".")[0]
+        if domain in low or (len(root) >= 3 and re.search(rf"\b{re.escape(root)}\b", low)):
+            return item
+
+    # Bare deictic reference (e.g. "open that link", "give me the link", "open it")
+    cleaned = clean_link_search_query(msg)
+    if not cleaned or _DEICTIC_ONLY_RE.fullmatch(cleaned):
+        return recent_links[0]
+
+    # Strict token overlap against title/domain: every meaningful content token must match
+    content_tokens = [
+        tok for tok in re.findall(r"[a-z0-9]{3,}", cleaned.lower())
+        if tok not in _LINK_FILLER_TOKENS
+    ]
+    if not content_tokens:
+        return recent_links[0]
+
+    best_item: dict[str, str] | None = None
+    best_hits = 0
+    for item in recent_links:
+        hay = f"{item.get('title', '')} {item.get('domain', '')} {item.get('snippet', '')}".lower()
+        hits = sum(1 for tok in content_tokens if tok in hay)
+        if hits == len(content_tokens) and hits > best_hits:
+            best_hits = hits
+            best_item = item
+    return best_item
+
+
+def _build_stock_links(symbol: str) -> list[dict[str, str]]:
+    """Builds verified public quote/chart URLs for stock/crypto symbols."""
+    sym = re.sub(r"[^A-Za-z0-9.\-]", "", (symbol or "").strip().upper())
+    if not sym:
+        return []
+    return [
+        {
+            "title": f"{sym} Live Chart — TradingView",
+            "url": f"https://www.tradingview.com/symbols/{sym}/",
+            "domain": "tradingview.com",
+            "snippet": f"Interactive chart and technicals for {sym}.",
+        },
+        {
+            "title": f"{sym} Quote & News — Yahoo Finance",
+            "url": f"https://finance.yahoo.com/quote/{sym}/",
+            "domain": "finance.yahoo.com",
+            "snippet": f"Market quote, financials, and latest headlines for {sym}.",
+        },
+    ]
 
 
 def scrape_webpage(url: str, max_chars: int = 3800, timeout: float = 8.0) -> str:
@@ -431,15 +683,29 @@ def extract_noiro_stock_symbol(clean_msg: str) -> str | None:
 
 
 def extract_noiro_search_query(clean_msg: str) -> str | None:
-    """Extracts search queries from explicit prefixes or natural live-news/research questions."""
+    """Extracts search queries from explicit prefixes, link/browser asks, or live-news questions."""
     msg = (clean_msg or "").strip()
     if not msg or _FLIGHT_GUARD_RE.search(msg) or _is_meta_capability_question(msg):
+        return None
+    if _URL_RE.search(msg):
         return None
 
     m_exp = _EXPLICIT_SEARCH_RE.match(msg)
     if m_exp:
         q = m_exp.group(1).strip().strip("?.!")
         return q or None
+
+    if wants_direct_link(msg) or wants_browser_open(msg):
+        cleaned = clean_link_search_query(msg)
+        if cleaned and not _DEICTIC_ONLY_RE.fullmatch(cleaned):
+            # Require at least one non-filler token so bare deictics stay unresolved
+            meaningful = [
+                tok for tok in re.findall(r"[a-z0-9.\-]+", cleaned.lower())
+                if tok not in _LINK_FILLER_TOKENS
+            ]
+            if meaningful:
+                return cleaned
+        return None
 
     if _LIVE_NEWS_RE.search(msg):
         q = re.sub(r"^(?:what\s+do\s+you\s+think\s+about\s+|tell\s+me\s+about\s+)", "", msg, flags=re.IGNORECASE)
@@ -538,12 +804,21 @@ def run_web_search(
     scrape_fn: Callable[..., str] | None = None,
     scrape_top: bool = False,
     max_scrapes: int = 2,
+    links_out: list[dict[str, str]] | None = None,
 ) -> str:
     """Runs DuckDuckGo search and optionally enriches snippets with up to `max_scrapes` scraped article excerpts."""
     results = ddg_search_fn(query, max_results=5)
     snippets = format_ddg_fn(query, results) if results else ""
     if not snippets or not results:
         return "No web results returned."
+
+    if links_out is not None:
+        extracted = extract_links_from_search_results(results, max_links=5)
+        seen_existing = {item.get("url") for item in links_out if item.get("url")}
+        for item in extracted:
+            if item["url"] not in seen_existing:
+                links_out.append(item)
+                seen_existing.add(item["url"])
 
     if scrape_top and scrape_fn and results and max_scrapes > 0:
         seen_urls: set[str] = set()
@@ -556,7 +831,7 @@ def run_web_search(
             if not top_url.startswith(("http://", "https://")) or top_url in seen_urls:
                 continue
             low_u = top_url.lower()
-            if any(ad in low_u for ad in ("bing.com/aclick", "googleadservices.com", "doubleclick.net")):
+            if any(ad in low_u for ad in _AD_URL_MARKERS):
                 continue
             seen_urls.add(top_url)
             excerpt = scrape_fn(top_url, max_chars=1400, timeout=4.0)
@@ -629,15 +904,35 @@ def build_tool_history_digest(
     return combined
 
 
-def _format_search_payload(query: str, snippets: str, is_followup: bool = False) -> str:
+def _format_search_payload(
+    query: str,
+    snippets: str,
+    is_followup: bool = False,
+    opened_url: str | None = None,
+    direct_link_requested: bool = False,
+) -> str:
     today_str = datetime.now().strftime("%B %d, %Y")
     if is_followup:
         instruction = (
             "Answer ONLY the user's latest follow-up question with concrete details from these NEW live web snippets "
-            "and scraped articles. Do NOT repeat your previous stock-analyzer overview."
+            "and scraped articles. Do NOT repeat your previous stock-analyzer overview. "
+            "Never invent URLs; cite only verified URLs from the snippets above."
         )
     else:
-        instruction = "Answer the user directly and concisely using these live snippets."
+        instruction = (
+            "Answer the user directly and concisely using these live snippets. "
+            "Never invent URLs; cite only verified URLs shown above."
+        )
+    if direct_link_requested:
+        instruction = (
+            f"{instruction} Include the top verified URL from the search snippets in your reply "
+            "(never altering or inventing URLs)."
+        )
+    if opened_url:
+        instruction = (
+            f"Verified URL opened in the user's browser: {opened_url}\n"
+            f"{instruction} Confirm the exact opened URL concisely."
+        )
     return (
         f"Today is {today_str}. Read-only web search query: {query}\n\n"
         f"Search Snippets:\n{snippets}\n\n"
@@ -645,13 +940,36 @@ def _format_search_payload(query: str, snippets: str, is_followup: bool = False)
     )
 
 
-def _format_scrape_payload(clean_msg: str, url: str, page_text: str) -> str:
+def _format_scrape_payload(
+    clean_msg: str,
+    url: str,
+    page_text: str,
+    opened_url: str | None = None,
+) -> str:
     today_str = datetime.now().strftime("%B %d, %Y")
+    tail = "Answer the user directly and concisely from this scraped page content. Never invent URLs."
+    if opened_url:
+        tail = f"Verified URL opened in the user's browser: {opened_url}\n{tail} Confirm concisely."
     return (
         f"Today is {today_str}. User request: {clean_msg}\n\n"
         f"Read-only scraped webpage ({url}):\n{page_text}\n\n"
-        "Answer the user directly and concisely from this scraped page content."
+        f"{tail}"
     )
+
+
+def _build_scraped_link_item(url: str, page_text: str) -> dict[str, str]:
+    domain = _extract_domain(url)
+    title = ""
+    for line in (page_text or "").splitlines():
+        if line.startswith("Title:"):
+            title = line.split("Title:", 1)[1].strip()
+            break
+    return {
+        "title": (title or domain or url)[:160],
+        "url": url,
+        "domain": domain,
+        "snippet": "",
+    }
 
 
 def resolve_noiro_tool_context(
@@ -666,15 +984,77 @@ def resolve_noiro_tool_context(
     launch_browser: bool = False,
     scrape_top_search: bool = True,
     on_status: Callable[[str], None] | None = None,
+    allow_open_browser: bool = False,
+    recent_links: list[dict[str, str]] | None = None,
+    links_out: list[dict[str, str]] | None = None,
+    opened_urls_out: list[str] | None = None,
+    open_browser_fn: Callable[[str], tuple[bool, str]] | None = None,
 ) -> tuple[str, str | None]:
     """Executes deterministic read-only tools first, then optional LLM-planned tool calls."""
-    # Step A1: Explicit URL scrape
+    opener = open_browser_fn or open_public_url_in_browser
+
+    def _append_links(items: list[dict[str, str]]) -> None:
+        if links_out is None:
+            return
+        seen = {x.get("url") for x in links_out if x.get("url")}
+        for item in items:
+            u = item.get("url")
+            if u and u not in seen:
+                links_out.append(item)
+                seen.add(u)
+
+    def _maybe_open_url(target_url: str) -> str | None:
+        if not (allow_open_browser and wants_browser_open(clean_msg) and target_url):
+            return None
+        ok, _info = opener(target_url)
+        if ok:
+            if opened_urls_out is not None and target_url not in opened_urls_out:
+                opened_urls_out.append(target_url)
+            return target_url
+        return None
+
+    # Step A1: Explicit URL scrape (and optional desktop browser launch)
     scrape_url = extract_noiro_scrape_url(clean_msg)
     if scrape_url:
         if on_status:
             on_status(f"Noiro scraping {scrape_url}...")
         page_text = scrape_fn(scrape_url)
-        return _format_scrape_payload(clean_msg, scrape_url, page_text), f"scrape:{scrape_url}"
+        _append_links([_build_scraped_link_item(scrape_url, page_text)])
+        opened_url = _maybe_open_url(scrape_url)
+        return (
+            _format_scrape_payload(clean_msg, scrape_url, page_text, opened_url=opened_url),
+            f"scrape:{scrape_url}",
+        )
+
+    # Step A1b: Follow-up against recent verified links (e.g. "open that link", "open the Reuters link")
+    if (
+        (wants_browser_open(clean_msg) or wants_direct_link(clean_msg))
+        and recent_links
+        and not extract_noiro_stock_symbol(clean_msg)
+        and not re.match(r"^/search\b", (clean_msg or "").strip(), re.IGNORECASE)
+        and not _FLIGHT_GUARD_RE.search(clean_msg)
+    ):
+        matched = match_recent_link(clean_msg, recent_links)
+        if matched and matched.get("url"):
+            target_url = matched["url"]
+            ordered = [matched] + [r for r in recent_links if r.get("url") != target_url]
+            _append_links(ordered)
+            opened_url = _maybe_open_url(target_url)
+            if opened_url:
+                payload = (
+                    f"User request: {clean_msg}\n\n"
+                    f"Verified URL opened in the user's browser: {opened_url}\n"
+                    f"Page title: {matched.get('title') or matched.get('domain')}\n\n"
+                    "Confirm concisely that you opened this exact verified URL in their browser."
+                )
+            else:
+                payload = (
+                    f"User request: {clean_msg}\n\n"
+                    f"Verified direct URL:\nTitle: {matched.get('title') or matched.get('domain')}\n"
+                    f"URL: {target_url}\n\n"
+                    "Give this exact verified URL concisely. Never invent or alter the URL."
+                )
+            return payload, f"link:{target_url}"
 
     # Step A2: Stock analyzer
     stock_sym = extract_noiro_stock_symbol(clean_msg)
@@ -682,6 +1062,7 @@ def resolve_noiro_tool_context(
         if on_status:
             on_status(f"Noiro pulling read-only stock analysis for {stock_sym}...")
         raw_analysis = stock_fn(stock_sym, launch_browser=launch_browser)
+        _append_links(_build_stock_links(stock_sym))
         return _format_stock_payload(clean_msg, stock_sym, raw_analysis), f"stock:{stock_sym}"
 
     # Step A3: Live web search (grounded with recent subject on ambiguous follow-ups)
@@ -696,24 +1077,39 @@ def resolve_noiro_tool_context(
         is_followup = bool(subject and grounded_q != search_q)
         if on_status:
             on_status(f"Noiro searching live web for {grounded_q}...")
+        found_links: list[dict[str, str]] = []
         snippets = run_web_search(
             grounded_q,
             ddg_search_fn=ddg_search_fn,
             format_ddg_fn=format_ddg_fn,
             scrape_fn=scrape_fn,
             scrape_top=scrape_top_search,
+            links_out=found_links,
         )
         if is_followup and snippets == "No web results returned." and subject:
             fallback_q = f"{subject} latest news"
+            found_links = []
             snippets = run_web_search(
                 fallback_q,
                 ddg_search_fn=ddg_search_fn,
                 format_ddg_fn=format_ddg_fn,
                 scrape_fn=scrape_fn,
                 scrape_top=scrape_top_search,
+                links_out=found_links,
             )
             grounded_q = fallback_q
-        return _format_search_payload(grounded_q, snippets, is_followup=is_followup), f"search:{grounded_q}"
+        _append_links(found_links)
+        opened_url = _maybe_open_url(found_links[0]["url"]) if found_links else None
+        return (
+            _format_search_payload(
+                grounded_q,
+                snippets,
+                is_followup=is_followup,
+                opened_url=opened_url,
+                direct_link_requested=wants_direct_link(clean_msg),
+            ),
+            f"search:{grounded_q}",
+        )
 
     # Step A3b: Follow-up research on recent topic (catalysts, risks, concerns, scandals)
     if (
@@ -725,15 +1121,28 @@ def resolve_noiro_tool_context(
         grounded_q = _enrich_query_with_subject(clean_msg, subject)
         if on_status:
             on_status(f"Noiro searching & scraping web for {grounded_q}...")
+        found_links: list[dict[str, str]] = []
         snippets = run_web_search(
             grounded_q,
             ddg_search_fn=ddg_search_fn,
             format_ddg_fn=format_ddg_fn,
             scrape_fn=scrape_fn,
             scrape_top=scrape_top_search,
+            links_out=found_links,
         )
         if snippets and snippets != "No web results returned.":
-            return _format_search_payload(grounded_q, snippets, is_followup=True), f"search:{grounded_q}"
+            _append_links(found_links)
+            opened_url = _maybe_open_url(found_links[0]["url"]) if found_links else None
+            return (
+                _format_search_payload(
+                    grounded_q,
+                    snippets,
+                    is_followup=True,
+                    opened_url=opened_url,
+                    direct_link_requested=wants_direct_link(clean_msg),
+                ),
+                f"search:{grounded_q}",
+            )
 
     # Step B: Native Qwen3.5 tool-calling fallback ONLY when message looks tool-bound
     if not needs_llm_tool_decision(clean_msg) or not hasattr(noiro_client_obj, "plan_tool_calls"):
@@ -748,6 +1157,7 @@ def resolve_noiro_tool_context(
 
     sections: list[str] = []
     labels: list[str] = []
+    planned_links: list[dict[str, str]] = []
     for call in planned[:2]:
         fn_name = str(call.get("name") or "").strip()
         args = call.get("arguments") or {}
@@ -764,6 +1174,7 @@ def resolve_noiro_tool_context(
             raw = stock_fn(sym, launch_browser=launch_browser)
             sections.append(f"[Stock Analysis: {sym}]\n{raw}")
             labels.append(f"stock:{sym}")
+            planned_links.extend(_build_stock_links(sym))
 
         elif fn_name == "web_search":
             q = str(args.get("query") or "").strip()
@@ -777,6 +1188,7 @@ def resolve_noiro_tool_context(
                 format_ddg_fn=format_ddg_fn,
                 scrape_fn=scrape_fn,
                 scrape_top=scrape_top_search,
+                links_out=planned_links,
             )
             sections.append(f"[Web Search: {q}]\n{snippets}")
             labels.append(f"search:{q}")
@@ -790,15 +1202,20 @@ def resolve_noiro_tool_context(
             page = scrape_fn(target_url)
             sections.append(f"[Scraped Webpage: {target_url}]\n{page}")
             labels.append(f"scrape:{target_url}")
+            planned_links.append(_build_scraped_link_item(target_url, page))
 
     if not sections:
         return clean_msg, None
 
+    _append_links(planned_links)
+    opened_url = _maybe_open_url(planned_links[0]["url"]) if planned_links else None
     today_str = datetime.now().strftime("%B %d, %Y")
     joined = "\n\n".join(sections)
+    opened_note = f"\nVerified URL opened in browser: {opened_url}\n" if opened_url else "\n"
     enriched = (
         f"Today is {today_str}. User request: {clean_msg}\n\n"
-        f"Live Read-Only Tool Data:\n{joined}\n\n"
-        "Answer the user directly and concisely using the live data above."
+        f"Live Read-Only Tool Data:\n{joined}\n"
+        f"{opened_note}"
+        "Answer the user directly and concisely using the live data above. Never invent URLs."
     )
     return enriched, ", ".join(labels)
