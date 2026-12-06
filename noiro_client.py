@@ -74,7 +74,7 @@ _EXIT_NOIRO_TRAIL_RE = re.compile(
     r"(?:\s+mode|\s+persona)?\s+off\b"
 )
 _SWITCH_TO_ORION_RE = re.compile(
-    r"\b(?:switch\s+to|go\s+back\s+to|back\s+to|return\s+to|restore|bring\s+back|activate|enable|turn\s+on)\s+"
+    r"\b(?:switch(?:\s+over)?\s+to|go\s+back\s+to|back\s+to|return\s+to|restore|bring\s+back|activate|enable|turn\s+on)\s+"
     r"(?:the\s+)?orion(?:\s+mode)?\b"
 )
 _NEGATION_OR_META_RE = re.compile(
@@ -97,12 +97,23 @@ _NOIRO_STOP_EXACT = frozenset({
     "stop",
     "okay stop",
     "ok stop",
+    "no stop",
+    "please stop",
     "stop talking",
     "stop speaking",
     "quiet",
     "be quiet",
     "shut up",
     "hold on",
+    "hold up",
+    "wait",
+    "okay wait",
+    "ok wait",
+    "no wait",
+    "wait a sec",
+    "wait a second",
+    "one sec",
+    "one second",
     "cancel",
     "nevermind",
     "never mind",
@@ -111,15 +122,17 @@ _NOIRO_STOP_EXACT = frozenset({
 
 
 _NOIRO_STOP_NEG_RE = re.compile(
-    r"\b(?:dont|do\s+not|never\s+stop|how|what|why|when|where|who|sign|signs|mean|means|work|works)\b"
+    r"\b(?:dont|do\s+not|never\s+stop|how|what|why|when|where|who|sign|signs|mean|means|work|works|waiting)\b"
 )
 _NOIRO_STOP_CMD_RE = re.compile(
-    r"^(?:hey\s+|ok(?:ay)?\s+|noiro\s+|wait\s+|please\s+|just\s+|and\s+|let'?s\s+(?:go\s+and\s+)?)*?"
-    r"(?:stop(?:\s+(?:it|talking|speaking|now|please))?|shut\s+up|be\s+quiet|quiet|hold\s+on|pause|"
+    r"^(?:hey\s+|ok(?:ay)?\s+|no\s+|noiro\s+|wait\s+|please\s+|just\s+|and\s+|let'?s\s+(?:go\s+and\s+)?)*?"
+    r"(?:stop(?:\s+(?:it|talking|speaking|now|please))?|shut\s+up|be\s+quiet|quiet|hold\s+(?:on|up)|"
+    r"wait(?:\s+a\s+(?:sec|second|minute))?|one\s+(?:sec|second)|pause|"
     r"cancel|never\s*mind|enough|silence)(?:\s+(?:noiro|please|now))?$"
 )
 _NOIRO_STOP_TAIL_RE = re.compile(
-    r"\b(?:and\s+stop|stop\s+talking|stop\s+speaking|stop\s+it|shut\s+up|be\s+quiet|hold\s+on)$"
+    r"\b(?:and\s+stop|stop\s+talking|stop\s+speaking|stop\s+it|shut\s+up|be\s+quiet|hold\s+(?:on|up)|"
+    r"wait\s+a\s+(?:sec|second|minute)|one\s+(?:sec|second))$"
 )
 
 
@@ -405,6 +418,76 @@ class NoiroClient:
             raise NoiroOfflineError(f"Local Noiro server unreachable: {exc}") from exc
         except Exception as exc:
             raise NoiroOfflineError(f"Local Noiro request failed: {exc}") from exc
+
+    def plan_tool_calls(
+        self,
+        messages: list[dict[str, str]],
+        tools: list[dict[str, Any]],
+        timeout: float = 12.0,
+    ) -> list[dict[str, Any]]:
+        """Uses non-streaming OpenAI tool calling on local llama-server to route read-only tools."""
+        if not tools:
+            return []
+        tool_sys = (
+            "/no_think\n"
+            "You are Noiro. Use the provided tools when asked about live stocks (get_stock_analysis), "
+            "recent news or live web facts (web_search), or specific webpage URLs (scrape_webpage)."
+        )
+        endpoint, headers, base_payload = self._build_chat_request(
+            messages,
+            system_prompt=tool_sys,
+            max_tokens=160,
+            temperature=0.2,
+            stream=False,
+        )
+        payload: dict[str, Any] = {
+            "model": base_payload["model"],
+            "messages": base_payload["messages"],
+            "tools": tools,
+            "tool_choice": "auto",
+            "max_tokens": 160,
+            "temperature": 0.2,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+
+        try:
+            resp = httpx.post(
+                endpoint,
+                json=payload,
+                headers=headers,
+                timeout=httpx.Timeout(timeout, connect=2.5),
+            )
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+            choices = data.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                return []
+            msg_obj = choices[0].get("message") or {}
+            raw_calls = msg_obj.get("tool_calls") or []
+            parsed: list[dict[str, Any]] = []
+            for item in raw_calls:
+                if not isinstance(item, dict):
+                    continue
+                fn = item.get("function") or {}
+                fn_name = str(fn.get("name") or "").strip()
+                if not fn_name:
+                    continue
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, dict):
+                    args_dict = raw_args
+                elif isinstance(raw_args, str):
+                    try:
+                        decoded = json.loads(raw_args) if raw_args.strip() else {}
+                        args_dict = decoded if isinstance(decoded, dict) else {}
+                    except Exception:
+                        args_dict = {}
+                else:
+                    args_dict = {}
+                parsed.append({"name": fn_name, "arguments": args_dict})
+            return parsed
+        except Exception:
+            return []
 
     def chat_multi_turn_stream(
         self,

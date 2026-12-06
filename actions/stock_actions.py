@@ -101,7 +101,7 @@ def get_stock_analysis(symbol: str, launch_browser: bool = True) -> str:
 
     # 3. Query the Docker microservice
     try:
-        response = requests.get(f"{STOCK_SERVER_URL}/analyze/{ticker}", timeout=60)
+        response = requests.get(f"{STOCK_SERVER_URL}/analyze/{ticker}", timeout=120)
         
         if response.status_code == 200:
             data = response.json()
@@ -139,12 +139,48 @@ def get_stock_analysis(symbol: str, launch_browser: bool = True) -> str:
             if not stance_line and lines:
                 stance_line = lines[-1]
 
+            exit_strat = data.get("exit_strategy") if isinstance(data.get("exit_strategy"), dict) else {}
+            trail = data.get("trailing_stop_level") if data.get("trailing_stop_level") is not None else exit_strat.get("trailing_stop_level")
+            inval = data.get("hard_invalidation_level") if data.get("hard_invalidation_level") is not None else exit_strat.get("hard_invalidation_level")
+            t1 = data.get("profit_target_t1") if data.get("profit_target_t1") is not None else exit_strat.get("profit_target_t1")
+            t2 = data.get("profit_target_t2") if data.get("profit_target_t2") is not None else exit_strat.get("profit_target_t2")
+
+            level_parts: list[str] = []
+            if data.get("macro_regime"):
+                level_parts.append(f"Regime: {data['macro_regime']}")
+            if data.get("rsi_14") is not None:
+                level_parts.append(f"RSI(14): {data['rsi_14']}")
+            if data.get("drawdown_2w_pct") is not None:
+                level_parts.append(f"2W Drawdown: {data['drawdown_2w_pct']}%")
+            if trail is not None:
+                level_parts.append(f"Trailing Stop: ${float(trail):.2f}")
+            if inval is not None:
+                level_parts.append(f"Hard Invalidation: ${float(inval):.2f}")
+            if t1 is not None:
+                t_str = f"Targets: T1 ${float(t1):.2f}"
+                if t2 is not None:
+                    t_str += f" / T2 ${float(t2):.2f}"
+                level_parts.append(t_str)
+            levels_block = f"KEY LEVELS: {' | '.join(level_parts)}\n" if level_parts else ""
+
+            qwen_syn = data.get("qwen_synthesis") if isinstance(data.get("qwen_synthesis"), dict) else {}
+            raw_catalysts = qwen_syn.get("key_catalysts") if isinstance(qwen_syn.get("key_catalysts"), list) else []
+            cat_bullets = [f"  - {str(c).strip()}" for c in raw_catalysts[:4] if str(c).strip()]
+            if cat_bullets:
+                catalysts_block = "KEY NEWS CATALYSTS:\n" + "\n".join(cat_bullets) + "\n"
+            elif local_summary:
+                catalysts_block = f"KEY NEWS CATALYSTS:\n{local_summary[:900]}\n"
+            else:
+                catalysts_block = ""
+
             news_source_label = data.get("news_source", "LOCAL MODEL").upper()
             return (
                 f"=== Stock Analysis for {data['ticker']} ===\n"
                 f"Current Price: ${data['current_price']:.2f} (2-Week Range: ${data['two_week_low']:.2f} - ${data['two_week_high']:.2f})\n"
+                f"{levels_block}"
                 f"FINAL OPERATIONAL VERDICT: {final_stance}\n"
                 f"{news_source_label} NEWS CALL: {stance_line or 'Neutral / No news'}\n"
+                f"{catalysts_block}"
                 f"NOTICE FOR ORION: Your final spoken recommendation MUST be '{final_stance}'. Do NOT recommend buying if the final stance is BEARISH or WAIT.\n"
                 f"-----------------------------------\n"
                 f"{analysis_text}"

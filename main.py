@@ -1233,34 +1233,37 @@ class JarvisLive:
         self.set_thinking(True)
         user_payload = clean_msg
 
-        stock_m = re.match(
-            r"^(?:/stock|(?:analyze|check|run)\s+stock(?:\s+analysis)?(?:\s+for|\s+on)?)\s+\$?([A-Za-z][A-Za-z0-9.\-]{0,7})\b",
-            clean_msg,
-            re.IGNORECASE,
-        )
-        search_m = re.match(r"^(?:/search|search(?:\s+the\s+web)?\s+for|look\s+up)\s+(.+)$", clean_msg, re.IGNORECASE)
-
         try:
-            if stock_m:
-                from actions.stock_actions import get_stock_analysis
-                sym = stock_m.group(1).upper()
-                self.ui.write_log(f"SYS: Noiro pulling read-only stock analysis for {sym}...")
-                raw_analysis = get_stock_analysis(sym, launch_browser=False)
-                user_payload = (
-                    f"User asked about stock {sym}: {clean_msg}\n\n"
-                    f"Read-only stock-analyzer output:\n{raw_analysis}\n\n"
-                    "Deliver your sharp, blunt, concise assessment."
-                )
-            elif search_m:
-                from actions.web_search import _ddg_search, _format_ddg
-                query = search_m.group(1).strip()
-                results = _ddg_search(query, max_results=5)
-                snippets = _format_ddg(query, results) if results else "No web results returned."
-                user_payload = (
-                    f"Read-only web search query: {query}\n\n"
-                    f"Search Snippets:\n{snippets}\n\n"
-                    "Answer the user directly using these snippets."
-                )
+            from actions.stock_actions import get_stock_analysis
+            from actions.web_search import _ddg_search, _format_ddg
+            from core.noiro_tools import (
+                build_tool_history_digest,
+                resolve_noiro_tool_context,
+                scrape_webpage,
+            )
+
+            tool_label: str | None = None
+
+            with self._noiro_lock:
+                tool_history = list(self._noiro_history)
+            want_browser = any(
+                phrase in clean_msg.lower()
+                for phrase in ("open chart", "open dashboard", "show chart", "open stock")
+            )
+            user_payload, tool_label = resolve_noiro_tool_context(
+                clean_msg,
+                tool_history,
+                noiro_client_obj=noiro_client,
+                stock_fn=get_stock_analysis,
+                ddg_search_fn=_ddg_search,
+                format_ddg_fn=_format_ddg,
+                scrape_fn=scrape_webpage,
+                launch_browser=want_browser,
+                scrape_top_search=True,
+                on_status=lambda msg: self.ui.write_log(f"SYS: {msg}"),
+            )
+            if tool_label:
+                print(f"[NOIRO TOOLS] 🛠️ Resolved ({tool_label})")
 
             if my_gen != self._noiro_turn_gen or my_abort.is_set() or self._active_persona != "noiro":
                 return ""
@@ -1327,8 +1330,9 @@ class JarvisLive:
                     with self._noiro_state_lock:
                         self._noiro_pending_user_prefix = ""
                         self._noiro_pending_user_ts = 0.0
+                history_user_entry = build_tool_history_digest(clean_msg, tool_label, user_payload)
                 with self._noiro_lock:
-                    self._noiro_history.append({"role": "user", "content": clean_msg[:900]})
+                    self._noiro_history.append({"role": "user", "content": history_user_entry})
                     self._noiro_history.append({"role": "assistant", "content": reply[:900]})
                     if len(self._noiro_history) > 16:
                         self._noiro_history = self._noiro_history[-16:]

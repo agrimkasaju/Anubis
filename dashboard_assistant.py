@@ -37,6 +37,18 @@ from actions.flight_tracker import (
 )
 from actions.stock_actions import get_stock_analysis
 from actions.web_search import _ddg_search, _format_ddg
+from core.noiro_tools import (
+    _format_scrape_payload,
+    _format_search_payload,
+    _format_stock_payload,
+    build_tool_history_digest,
+    extract_noiro_scrape_url,
+    extract_noiro_search_query,
+    extract_noiro_stock_symbol,
+    resolve_noiro_tool_context,
+    run_web_search,
+    scrape_webpage,
+)
 from noiro_client import NoiroOfflineError, detect_persona_switch, noiro_client
 from or_client import FALLBACK_MODEL, client
 
@@ -1382,17 +1394,11 @@ def _detect_persona_switch(lower_msg: str) -> str | None:
 
 
 def _extract_noiro_search_query(clean_msg: str) -> str | None:
-    m = re.match(r"^(?:/search|search(?:\s+the\s+web)?\s+for|look\s+up)\s+(.+)$", clean_msg, re.IGNORECASE)
-    return m.group(1).strip() if m else None
+    return extract_noiro_search_query(clean_msg)
 
 
 def _extract_noiro_stock_symbol(clean_msg: str) -> str | None:
-    m = re.match(
-        r"^(?:/stock|(?:analyze|check|run)\s+stock(?:\s+analysis)?(?:\s+for|\s+on)?|stock\s+analysis(?:\s+for|\s+on)?)\s+\$?([A-Za-z][A-Za-z0-9.\-]{0,7})\b",
-        clean_msg,
-        re.IGNORECASE,
-    )
-    return m.group(1).upper() if m else None
+    return extract_noiro_stock_symbol(clean_msg)
 
 
 def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any]:
@@ -1405,11 +1411,7 @@ def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any
             on_progress(f"Noiro: pulling read-only stock analysis for {stock_sym}...")
             raw_analysis = get_stock_analysis(stock_sym, launch_browser=False)
             on_progress(f"Noiro: synthesizing unfiltered read-out for {stock_sym}...")
-            prompt = (
-                f"User asked about stock {stock_sym}: {clean_msg}\n\n"
-                f"Read-only stock-analyzer output:\n{raw_analysis}\n\n"
-                "Deliver your sharp, blunt, concise assessment based on the data above."
-            )
+            prompt = _format_stock_payload(clean_msg, stock_sym, raw_analysis)
             msgs = history_snapshot + [{"role": "user", "content": prompt}]
             try:
                 mood, reply = noiro_client.chat_multi_turn(msgs)
@@ -1422,7 +1424,9 @@ def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any
                     "message": f"Noiro is offline ({exc}). No silent cloud fallback was used.",
                     "followups": _noiro_followups(offline=True),
                 }
-            _SESSIONS.append_noiro_turn(sid, "user", clean_msg)
+            _SESSIONS.append_noiro_turn(
+                sid, "user", build_tool_history_digest(clean_msg, f"stock:{stock_sym}", prompt)
+            )
             _SESSIONS.append_noiro_turn(sid, "assistant", reply)
             return {
                 "status": "completed",
@@ -1442,18 +1446,71 @@ def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any
             "latest_progress": f"Noiro: analyzing {stock_sym}...",
         }
 
+    scrape_url = extract_noiro_scrape_url(clean_msg)
+    if scrape_url:
+        def _run_noiro_scrape(on_progress: Callable[[str], None]) -> dict[str, Any]:
+            on_progress(f"Noiro: scraping {scrape_url}...")
+            page_text = scrape_webpage(scrape_url)
+            on_progress("Noiro: summarizing extracted page...")
+            prompt = _format_scrape_payload(clean_msg, scrape_url, page_text)
+            msgs = history_snapshot + [{"role": "user", "content": prompt}]
+            try:
+                mood, reply = noiro_client.chat_multi_turn(msgs)
+            except NoiroOfflineError as exc:
+                return {
+                    "status": "completed",
+                    "assistant_state": "error",
+                    "persona": "noiro",
+                    "mood": "irritated_sharp",
+                    "message": f"Noiro is offline ({exc}). No silent cloud fallback was used.",
+                    "followups": _noiro_followups(offline=True),
+                }
+            _SESSIONS.append_noiro_turn(
+                sid, "user", build_tool_history_digest(clean_msg, f"scrape:{scrape_url}", prompt)
+            )
+            _SESSIONS.append_noiro_turn(sid, "assistant", reply)
+            return {
+                "status": "completed",
+                "assistant_state": "success",
+                "persona": "noiro",
+                "mood": mood,
+                "message": reply,
+                "followups": _noiro_followups(offline=False),
+            }
+
+        task_id = _TASKS.start_task(sid, f"Noiro: scraping {scrape_url}...", _run_noiro_scrape)
+        return {
+            "status": "running",
+            "task_id": task_id,
+            "assistant_state": "searching",
+            "persona": "noiro",
+            "latest_progress": f"Noiro: scraping {scrape_url}...",
+        }
+
     search_q = _extract_noiro_search_query(clean_msg)
     user_payload = clean_msg
+    tool_label: str | None = None
     if search_q:
-        results = _ddg_search(search_q, max_results=5)
-        snippets = _format_ddg(search_q, results)
-        if not snippets or not results:
-            snippets = "No web results returned."
-        today_str = datetime.now().strftime("%B %d, %Y")
-        user_payload = (
-            f"Today is {today_str}. Read-only web search query: {search_q}\n\n"
-            f"Search Snippets:\n{snippets}\n\n"
-            "Answer the user directly using these snippets without corporate disclaimers."
+        snippets = run_web_search(
+            search_q,
+            ddg_search_fn=_ddg_search,
+            format_ddg_fn=_format_ddg,
+            scrape_fn=scrape_webpage,
+            scrape_top=True,
+        )
+        user_payload = _format_search_payload(search_q, snippets)
+        tool_label = f"search:{search_q}"
+    else:
+        user_payload, tool_label = resolve_noiro_tool_context(
+            clean_msg,
+            history_snapshot,
+            noiro_client_obj=noiro_client,
+            stock_fn=get_stock_analysis,
+            ddg_search_fn=_ddg_search,
+            format_ddg_fn=_format_ddg,
+            scrape_fn=scrape_webpage,
+            launch_browser=False,
+            scrape_top_search=True,
         )
 
     msgs = history_snapshot + [{"role": "user", "content": user_payload}]
@@ -1469,7 +1526,7 @@ def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any
             "followups": _noiro_followups(offline=True),
         }
 
-    _SESSIONS.append_noiro_turn(sid, "user", clean_msg)
+    _SESSIONS.append_noiro_turn(sid, "user", build_tool_history_digest(clean_msg, tool_label, user_payload))
     _SESSIONS.append_noiro_turn(sid, "assistant", reply)
     return {
         "status": "completed",
