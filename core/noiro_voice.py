@@ -56,7 +56,7 @@ class MoodVoicePreset:
 MOOD_PRESETS: dict[str, MoodVoicePreset] = {
     "polite_cold": MoodVoicePreset(
         blend=(("bf_emma", 0.70), ("af_nicole", 0.30)),
-        speed=0.95,
+        speed=1.20,
         semitones=-1.0,
         comb_wet=0.09,
         comb_ms=7.5,
@@ -69,7 +69,7 @@ MOOD_PRESETS: dict[str, MoodVoicePreset] = {
     ),
     "amused_scheming": MoodVoicePreset(
         blend=(("bf_emma", 0.50), ("af_nicole", 0.50)),
-        speed=0.91,
+        speed=1.15,
         semitones=-1.5,
         comb_wet=0.13,
         comb_ms=8.0,
@@ -82,7 +82,7 @@ MOOD_PRESETS: dict[str, MoodVoicePreset] = {
     ),
     "menacing_calm": MoodVoicePreset(
         blend=(("bf_emma", 0.60), ("bf_isabella", 0.40)),
-        speed=0.85,
+        speed=1.08,
         semitones=-2.5,
         comb_wet=0.20,
         comb_ms=9.0,
@@ -95,7 +95,7 @@ MOOD_PRESETS: dict[str, MoodVoicePreset] = {
     ),
     "irritated_sharp": MoodVoicePreset(
         blend=(("bf_emma", 0.80), ("af_kore", 0.20)),
-        speed=1.04,
+        speed=1.28,
         semitones=-0.5,
         comb_wet=0.16,
         comb_ms=6.5,
@@ -223,6 +223,14 @@ def apply_ultron_dsp(audio: np.ndarray, sr: int, preset: MoodVoicePreset) -> np.
     if peak > 1e-6:
         x = x * (0.84 / peak)
 
+    # 6. Trim excess leading/trailing silence while keeping a 35 ms natural pad
+    active = np.flatnonzero(np.abs(x) > 0.01)
+    if active.size > 0:
+        pad = int(sr * 0.035)
+        start = max(0, int(active[0]) - pad)
+        end = min(x.size, int(active[-1]) + 1 + pad)
+        x = x[start:end]
+
     return x.astype(np.float32)
 
 
@@ -328,7 +336,7 @@ class NoiroVoiceEngine:
     def _synthesize_chunk_pcm(self, chunk: str, mood: str) -> tuple[np.ndarray, int]:
         preset = get_mood_preset(mood)
         pitch_ratio = 2.0 ** (preset.semitones / 12.0)
-        kokoro_speed = max(0.65, min(1.35, preset.speed / pitch_ratio))
+        kokoro_speed = max(0.65, min(1.70, preset.speed / pitch_ratio))
         voice_style = self._blends.get(mood)
         if voice_style is None:
             voice_style = self._blends["polite_cold"]
