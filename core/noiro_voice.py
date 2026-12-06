@@ -35,7 +35,7 @@ KOKORO_GPU_MODEL_PATH = MODELS_DIR / "kokoro-v1.0.fp16-gpu.onnx"
 KOKORO_VOICES_PATH = MODELS_DIR / "voices-v1.0.bin"
 
 TARGET_SAMPLE_RATE = 24000
-STREAM_BLOCK_SAMPLES = 2400  # 100 ms blocks at 24 kHz
+STREAM_BLOCK_SAMPLES = 1200  # 50 ms blocks at 24 kHz for snappy mid-speech abort
 
 
 @dataclass(frozen=True)
@@ -507,12 +507,19 @@ class NoiroVoiceEngine:
                 print(f"[NOIRO VOICE] ⚠️ Playback failed: {exc}")
                 return False
             finally:
+                was_aborted = _is_aborted()
                 self.current_playback_rms = 0.0
                 self._abort_event.set()
                 prod_thread.join(timeout=1.0)
                 if stream is not None:
                     try:
-                        stream.stop()
+                        if was_aborted and hasattr(stream, "abort"):
+                            try:
+                                stream.abort()
+                            except Exception:
+                                stream.stop()
+                        else:
+                            stream.stop()
                         stream.close()
                     except Exception:
                         pass

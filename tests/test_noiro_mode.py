@@ -885,9 +885,17 @@ def test_noiro_stop_command_and_generation_semaphore_serialization(monkeypatch: 
     assert nc.is_noiro_stop_command("Hey Noiro, stop.") is True
     assert nc.is_noiro_stop_command("Wait, hold on.") is True
     assert nc.is_noiro_stop_command("Please stop talking") is True
+    assert nc.is_noiro_stop_command("Okay, wait.") is True
+    assert nc.is_noiro_stop_command("No, wait.") is True
+    assert nc.is_noiro_stop_command("Wait.") is True
+    assert nc.is_noiro_stop_command("Hold up") is True
+    assert nc.is_noiro_stop_command("No, stop.") is True
     assert nc.is_noiro_stop_command("Tell me how stop signs work") is False
     assert nc.is_noiro_stop_command("Don't stop yet") is False
     assert nc.is_noiro_stop_command("What does stop mean?") is False
+    assert nc.is_noiro_stop_command("How long do I wait?") is False
+    assert nc.is_noiro_stop_command("Don't wait") is False
+    assert nc.is_noiro_stop_command("What are we waiting for?") is False
 
     logged: list[str] = []
     fake_ui = SimpleNamespace(
@@ -1350,3 +1358,286 @@ def test_jarvis_live_thinking_reiteration_merges_pending_user_prefix(monkeypatch
     monkeypatch.setattr(anubis_main.noiro_stt, "transcribe", lambda audio: "Stop.")
     jl._handle_noiro_voice_utterance(np.zeros(4800, dtype=np.float32))
     assert jl._noiro_pending_user_prefix == ""
+
+
+def test_noiro_tools_natural_extraction_and_persona_switch() -> None:
+    from core import noiro_tools as nt
+
+    assert nt.extract_noiro_stock_symbol("Could you analyze Nvidia stocks?") == "NVDA"
+    assert nt.extract_noiro_stock_symbol("I mean, Nvidia stocks.") == "NVDA"
+    assert nt.extract_noiro_stock_symbol("Check Apple stock") == "AAPL"
+    assert nt.extract_noiro_stock_symbol("$TSLA stock") == "TSLA"
+    assert nt.extract_noiro_stock_symbol("Don't you have access to my stock analyzer?") is None
+
+    sq = nt.extract_noiro_search_query("What do you think about the recent NVIDIA security headlines?")
+    assert sq is not None and "NVIDIA security headlines" in sq
+
+    assert nt.extract_noiro_search_query("find flights from Ottawa to Dubai") is None
+    assert nt.needs_llm_tool_decision("find flights from Ottawa to Dubai") is False
+    assert nc.detect_persona_switch("Okay, you may switch over to Orion now.") == "orion"
+
+
+def test_noiro_scrape_webpage_ssrf_guard_and_html_extraction(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core import noiro_tools as nt
+
+    for blocked_url in (
+        "http://127.0.0.1:8080/",
+        "http://localhost:8000/",
+        "http://169.254.169.254/latest/meta-data/",
+        "file:///etc/passwd",
+    ):
+        res = nt.scrape_webpage(blocked_url)
+        assert res.startswith(("Scrape blocked", "Scrape error")), f"Expected SSRF block for {blocked_url}: {res}"
+
+    import socket
+
+    monkeypatch.setattr(
+        nt.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+
+    sample_html = (
+        b"<html><head><title>Example Article</title>"
+        b"<script>window.secret='bad';</script><style>body{color:red;}</style>"
+        b"</head><body><nav>Menu</nav><main><p>Clean readable body content here.</p></main></body></html>"
+    )
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url):
+            return SimpleNamespace(
+                status_code=200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                content=sample_html,
+                encoding="utf-8",
+            )
+
+    monkeypatch.setattr(nt.httpx, "Client", FakeClient)
+    out = nt.scrape_webpage("https://example.com/news")
+    assert "Title: Example Article" in out
+    assert "Clean readable body content here." in out
+    assert "window.secret" not in out
+    assert "color:red" not in out
+    assert "Menu" not in out
+
+
+def test_noiro_plan_tool_calls_and_step_b_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core import noiro_tools as nt
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        assert json and json.get("tools")
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "function": {
+                                        "name": "get_stock_analysis",
+                                        "arguments": '{"symbol": "INTU"}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(nc.httpx, "post", fake_post)
+    calls = nc.noiro_client.plan_tool_calls([{"role": "user", "content": "Analyze Intuit stock"}], nt.NOIRO_TOOL_SCHEMAS)
+    assert calls == [{"name": "get_stock_analysis", "arguments": {"symbol": "INTU"}}]
+
+    stock_calls: list[tuple[str, bool]] = []
+
+    def fake_stock(sym: str, launch_browser: bool = False) -> str:
+        stock_calls.append((sym, launch_browser))
+        return "INTU: BULLISH | Current Price: $610.00"
+
+    payload, label = nt.resolve_noiro_tool_context(
+        "Analyze Intuit earnings and valuation",
+        [],
+        noiro_client_obj=nc.noiro_client,
+        stock_fn=fake_stock,
+        ddg_search_fn=lambda q, max_results=5: [],
+        format_ddg_fn=lambda q, r: "",
+        launch_browser=False,
+    )
+    assert stock_calls == [("INTU", False)]
+    assert label == "stock:INTU"
+    assert "INTU: BULLISH | Current Price: $610.00" in payload
+
+
+def test_desktop_noiro_natural_nvidia_stock_and_scrape_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    import actions.stock_actions as sa
+    import actions.web_search as ws
+
+    logged: list[str] = []
+    seen_prompts: list[str] = []
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: logged.append(txt),
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "is_available", lambda: False)
+    jl.set_persona("noiro")
+
+    stock_calls: list[tuple[str, bool]] = []
+
+    def fake_stock(sym: str, launch_browser: bool = True) -> str:
+        stock_calls.append((sym, launch_browser))
+        return "=== Stock Analysis for NVDA ===\nCurrent Price: $138.00\nFINAL OPERATIONAL VERDICT: BULLISH"
+
+    def fake_chat(msgs, **kw):
+        seen_prompts.append(msgs[-1]["content"])
+        return ("polite_cold", "NVDA sits at $138.00 with a BULLISH verdict.")
+
+    monkeypatch.setattr(sa, "get_stock_analysis", fake_stock)
+    monkeypatch.setattr(ws, "_ddg_search", lambda q, max_results=5: [])
+    monkeypatch.setattr(ws, "_format_ddg", lambda q, r: "")
+    monkeypatch.setattr(anubis_main.noiro_client, "chat_multi_turn", fake_chat)
+
+    reply = jl._handle_noiro_desktop_text("Could you analyze Nvidia stocks?", speak_reply=False)
+    assert stock_calls == [("NVDA", False)]
+    assert "Current Price: $138.00" in seen_prompts[-1]
+    assert "NVDA sits at $138.00" in reply
+
+
+def test_stock_actions_timeout_levels_and_catalysts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import actions.stock_actions as sa
+
+    captured_calls: list[dict] = []
+
+    def fake_get(url, timeout=None, **kw):
+        captured_calls.append({"url": url, "timeout": timeout})
+        return SimpleNamespace(
+            status_code=200,
+            text="",
+            json=lambda: {
+                "ticker": "NVDA",
+                "current_price": 138.81,
+                "two_week_low": 124.30,
+                "two_week_high": 171.23,
+                "macro_regime": "Death Cross (50 < 200)",
+                "rsi_14": 34.6,
+                "drawdown_2w_pct": -18.9,
+                "trailing_stop_level": 134.20,
+                "hard_invalidation_level": 122.68,
+                "profit_target_t1": 171.23,
+                "profit_target_t2": 184.41,
+                "news_source": "LOCAL QWEN 9B",
+                "news_summary": "3. News-Based Directional Stance: UP (HIGH)",
+                "qwen_synthesis": {
+                    "key_catalysts": [
+                        "[TODAY] IBD: Nvidia accounting adds to stock market concerns.",
+                        "[TODAY] GuruFocus: Hidden AI concentration risk vs Anthropic.",
+                    ]
+                },
+                "analysis": "**Final Operational Stance:** BULLISH\nMean reversion setup.",
+            },
+        )
+
+    monkeypatch.setattr(sa, "ensure_llm_connected", lambda: True)
+    monkeypatch.setattr(sa.requests, "get", fake_get)
+
+    report = sa.get_stock_analysis("NVDA", launch_browser=False)
+    assert captured_calls[0]["timeout"] == 120
+    assert "KEY LEVELS:" in report
+    assert "RSI(14): 34.6" in report
+    assert "Trailing Stop: $134.20" in report
+    assert "Hard Invalidation: $122.68" in report
+    assert "KEY NEWS CATALYSTS:" in report
+    assert "Nvidia accounting adds to stock market concerns" in report
+    assert "Hidden AI concentration risk" in report
+
+
+def test_noiro_tools_error_guard_and_followup_history_retention(monkeypatch: pytest.MonkeyPatch) -> None:
+    import actions.stock_actions as sa
+    import actions.web_search as ws
+    from core import noiro_tools as nt
+
+    err_prompt = nt._format_stock_payload(
+        "Analyze Nvidia stock",
+        "NVDA",
+        "Sir, the quantitative reasoning model timed out while evaluating the chart.",
+    )
+    assert "Do NOT invent prices, ranges, or financial advice." in err_prompt
+
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: None,
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "is_available", lambda: False)
+    jl.set_persona("noiro")
+
+    monkeypatch.setattr(
+        sa,
+        "get_stock_analysis",
+        lambda sym, launch_browser=False: (
+            "=== Stock Analysis for NVDA ===\n"
+            "Current Price: $138.81 (2-Week Range: $124.30 - $171.23)\n"
+            "KEY LEVELS: RSI(14): 34.6 | Trailing Stop: $134.20 | Hard Invalidation: $122.68\n"
+            "FINAL OPERATIONAL VERDICT: BULLISH\n"
+            "KEY NEWS CATALYSTS:\n"
+            "  - IBD: Nvidia accounting scrutiny headline.\n"
+        ),
+    )
+    monkeypatch.setattr(ws, "_ddg_search", lambda q, max_results=5: [])
+    monkeypatch.setattr(ws, "_format_ddg", lambda q, r: "")
+
+    captured_msgs: list[list[dict[str, str]]] = []
+
+    def fake_chat(msgs, **kw):
+        captured_msgs.append(list(msgs))
+        if len(captured_msgs) == 1:
+            return ("polite_cold", "NVDA sits at $138.81 with accounting scrutiny risk.")
+        return ("polite_cold", "Trailing stop is $134.20 and IBD noted accounting scrutiny.")
+
+    monkeypatch.setattr(anubis_main.noiro_client, "chat_multi_turn", fake_chat)
+
+    jl._handle_noiro_desktop_text("Analyze Nvidia stocks", speak_reply=False)
+    jl._handle_noiro_desktop_text("What specific risk did it flag?", speak_reply=False)
+
+    assert len(captured_msgs) == 2
+    followup_history_user = captured_msgs[1][0]["content"]
+    assert "$138.81" in followup_history_user
+    assert "Trailing Stop: $134.20" in followup_history_user
+    assert "Nvidia accounting scrutiny" in followup_history_user
