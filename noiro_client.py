@@ -287,7 +287,23 @@ def _normalize_sentence_key(sentence: str) -> str:
     return re.sub(r"\s+", " ", (sentence or "").strip().lower()).rstrip(".!?")
 
 
-def dedupe_repeated_sentences(text: str) -> str:
+def _extract_prior_assistant_sentences(messages: list[dict[str, str]]) -> set[str]:
+    """Collects normalized multi-word sentences from the last 2 assistant turns."""
+    keys: set[str] = set()
+    assistant_msgs = [
+        str(m.get("content") if "content" in m else m.get("text") or "").strip()
+        for m in messages
+        if str(m.get("role") or "").strip().lower() == "assistant"
+    ][-2:]
+    for txt in assistant_msgs:
+        for part in re.split(r"(?<=[.!?])\s+|\n+", txt):
+            key = _normalize_sentence_key(part)
+            if len(key) >= 24:
+                keys.add(key)
+    return keys
+
+
+def dedupe_repeated_sentences(text: str, prior_sentences: set[str] | None = None) -> str:
     """Stops non-streaming output before a repeated multi-word sentence loop."""
     parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+|\n+", (text or "").strip()) if p.strip()]
     if len(parts) <= 1:
@@ -299,7 +315,11 @@ def dedupe_repeated_sentences(text: str) -> str:
         if len(key) >= 18 and key in seen:
             break
         seen.add(key)
+        if prior_sentences and len(key) >= 24 and key in prior_sentences:
+            continue
         kept.append(part)
+    if not kept:
+        return " ".join(parts).strip()
     return " ".join(kept).strip()
 
 
@@ -363,8 +383,8 @@ class NoiroClient:
             "temperature": temperature,
             "top_p": 0.85,
             "min_p": 0.05,
-            "repeat_penalty": 1.05,
-            "repeat_last_n": 64,
+            "repeat_penalty": 1.08,
+            "repeat_last_n": 256,
             "reasoning_effort": "none",
             "reasoning_format": "none",
             "chat_template_kwargs": {"enable_thinking": False},
@@ -408,7 +428,7 @@ class NoiroClient:
                 msg_obj = choices[0].get("message") or {}
                 raw_content = str(msg_obj.get("content") or "").strip()
             mood, clean_text = parse_mood_and_text(raw_content)
-            clean_text = dedupe_repeated_sentences(clean_text)
+            clean_text = dedupe_repeated_sentences(clean_text, _extract_prior_assistant_sentences(messages))
             if not clean_text:
                 raise NoiroOfflineError("Local Noiro server returned an empty response.")
             return mood, clean_text
@@ -514,6 +534,9 @@ class NoiroClient:
         text_buf = ""
         yielded_any = False
         seen_sentences: set[str] = set()
+        prior_sentences = _extract_prior_assistant_sentences(messages)
+        skipped_prior_repeat = False
+        consecutive_prior_repeats = 0
         loop_broken = False
 
         try:
@@ -625,6 +648,15 @@ class NoiroClient:
                             text_buf = ""
                             break
                         seen_sentences.add(key)
+                        if prior_sentences and len(key) >= 24 and key in prior_sentences:
+                            skipped_prior_repeat = True
+                            consecutive_prior_repeats += 1
+                            if consecutive_prior_repeats >= 2:
+                                loop_broken = True
+                                text_buf = ""
+                                break
+                            continue
+                        consecutive_prior_repeats = 0
                         yielded_any = True
                         yield mood, sent
 
@@ -641,11 +673,34 @@ class NoiroClient:
                         tail_clean = _THINK_BLOCK_RE.sub("", tail_raw).strip()
                     if tail_clean:
                         key = _normalize_sentence_key(tail_clean)
-                        if not (len(key) >= 18 and key in seen_sentences):
+                        is_prior = bool(prior_sentences and len(key) >= 24 and key in prior_sentences)
+                        if is_prior:
+                            skipped_prior_repeat = True
+                        if not is_prior and not (len(key) >= 18 and key in seen_sentences):
                             yielded_any = True
                             yield mood, tail_clean
 
             if not yielded_any and not was_aborted:
+                if skipped_prior_repeat:
+                    nudge_msgs = list(messages) + [
+                        {
+                            "role": "user",
+                            "content": "(Do not repeat your previous reply; give a fresh 1-2 sentence answer to my latest question.)",
+                        }
+                    ]
+                    try:
+                        retry_mood, retry_text = self.chat_multi_turn(
+                            nudge_msgs,
+                            system_prompt=system_prompt,
+                            max_tokens=resolved_max,
+                            temperature=0.80,
+                            timeout=timeout,
+                        )
+                        if retry_text:
+                            yield retry_mood, retry_text
+                            return
+                    except NoiroOfflineError:
+                        pass
                 raise NoiroOfflineError("Local Noiro server returned an empty response.")
         except NoiroOfflineError:
             raise

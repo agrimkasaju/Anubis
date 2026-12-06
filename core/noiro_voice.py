@@ -454,35 +454,7 @@ class NoiroVoiceEngine:
                     if _is_aborted():
                         break
                     if stream is None:
-                        try:
-                            stream = sd.OutputStream(
-                                samplerate=sr,
-                                channels=1,
-                                dtype="float32",
-                                blocksize=STREAM_BLOCK_SAMPLES,
-                                device=self.output_device,
-                            )
-                            stream.start()
-                        except Exception as dev_exc:
-                            if self.output_device is None:
-                                raise
-                            if stream is not None:
-                                try:
-                                    stream.close()
-                                except Exception:
-                                    pass
-                                stream = None
-                            print(
-                                f"[NOIRO VOICE] ⚠️ AEC output device unavailable ({dev_exc}), falling back to default"
-                            )
-                            self.output_device = None
-                            stream = sd.OutputStream(
-                                samplerate=sr,
-                                channels=1,
-                                dtype="float32",
-                                blocksize=STREAM_BLOCK_SAMPLES,
-                            )
-                            stream.start()
+                        stream = self._open_output_stream(sd, sr)
                     if not started:
                         started = True
                         if on_start:
@@ -526,12 +498,50 @@ class NoiroVoiceEngine:
                 if on_end:
                     on_end()
 
+    def _open_output_stream(self, sd: Any, sr: int) -> Any:
+        """Opens a low-latency OutputStream with safe fallbacks for unsupported device/latency."""
+        candidates = (
+            [(self.output_device, "low"), (self.output_device, None), (None, None)]
+            if self.output_device is not None
+            else [(None, "low"), (None, None)]
+        )
+        last_exc: Exception | None = None
+        for dev, lat in candidates:
+            kwargs: dict[str, Any] = {
+                "samplerate": sr,
+                "channels": 1,
+                "dtype": "float32",
+                "blocksize": STREAM_BLOCK_SAMPLES,
+            }
+            if dev is not None:
+                kwargs["device"] = dev
+            if lat is not None:
+                kwargs["latency"] = lat
+            st = None
+            try:
+                st = sd.OutputStream(**kwargs)
+                st.start()
+                if dev is None and self.output_device is not None:
+                    print("[NOIRO VOICE] ⚠️ AEC output device unavailable, falling back to default")
+                    self.output_device = None
+                return st
+            except Exception as exc:
+                last_exc = exc
+                if st is not None:
+                    try:
+                        st.close()
+                    except Exception:
+                        pass
+        assert last_exc is not None
+        raise last_exc
+
     def speak_streaming(
         self,
         text: str,
         mood: str = "polite_cold",
         on_start: Callable[[], None] | None = None,
         on_end: Callable[[], None] | None = None,
+        abort_event: threading.Event | None = None,
     ) -> bool:
         chunks = split_sentences(text)
         if not chunks:
@@ -542,6 +552,7 @@ class NoiroVoiceEngine:
             ((mood, chunk) for chunk in chunks),
             on_start=on_start,
             on_end=on_end,
+            abort_event=abort_event,
         )
 
 
