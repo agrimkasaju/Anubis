@@ -719,8 +719,8 @@ def test_orion_dashboard_noiro_speak_auth_and_wav(monkeypatch: pytest.MonkeyPatc
 def test_noiro_client_anti_repetition_and_stream_loop_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
     client = nc.NoiroClient()
     _, _, payload = client._build_chat_request([{"role": "user", "content": "Test"}])
-    assert payload["repeat_penalty"] == 1.05
-    assert payload["repeat_last_n"] == 64
+    assert payload["repeat_penalty"] == 1.08
+    assert payload["repeat_last_n"] == 256
     assert payload["top_p"] == 0.85
     assert payload["min_p"] == 0.05
     assert "presence_penalty" not in payload
@@ -1641,3 +1641,256 @@ def test_noiro_tools_error_guard_and_followup_history_retention(monkeypatch: pyt
     assert "$138.81" in followup_history_user
     assert "Trailing Stop: $134.20" in followup_history_user
     assert "Nvidia accounting scrutiny" in followup_history_user
+
+
+def test_noiro_vad_silero_rejects_low_rms_noise_even_with_high_prob(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    from core.noiro_stt import NoiroVoiceVAD
+
+    vad = NoiroVoiceVAD(pre_roll_frames=2, hangover_frames=3, min_utterance_samples=4096, use_silero=True)
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.85)
+
+    t = np.arange(1024, dtype=np.float32) / 16000.0
+    # Quiet room noise (~75 RMS int16) must NOT enter speech even when Silero fires high prob
+    quiet_noise = (106.0 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.int16)
+    for _ in range(10):
+        assert vad.process_frame(quiet_noise) is None
+    assert vad.is_in_speech is False
+
+    # Normal speech (~450 RMS int16) starts, accumulates, and finalizes cleanly on trailing silence
+    speech = (640.0 * np.sin(2.0 * np.pi * 300.0 * t)).astype(np.int16)
+    for _ in range(5):
+        assert vad.process_frame(speech) is None
+    assert vad.is_in_speech is True
+
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.05)
+    quiet = np.full(1024, 5, dtype=np.int16)
+    emitted = None
+    for _ in range(5):
+        res = vad.process_frame(quiet)
+        if res is not None:
+            emitted = res
+            break
+    assert emitted is not None
+    assert len(emitted) >= 4096
+
+
+def test_jarvis_live_noise_during_active_tool_does_not_abort_stock_pull(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+
+    logged: list[str] = []
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: logged.append(txt),
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    jl.set_persona("noiro")
+    jl._capture_desired = True
+
+    jl._noiro_tool_active = True
+    orig_gen = jl._noiro_turn_gen
+    orig_abort = jl._noiro_active_abort
+
+    # Filtered noise returning empty transcript during tool pull must NOT abort or bump generation
+    monkeypatch.setattr(anubis_main.noiro_stt, "transcribe", lambda audio: "")
+    jl._handle_noiro_voice_utterance(np.zeros(4800, dtype=np.float32))
+    assert jl._noiro_turn_gen == orig_gen
+    assert orig_abort.is_set() is False
+
+    # Explicit "Stop." during active tool pull MUST cancel the running tool
+    monkeypatch.setattr(anubis_main.noiro_stt, "transcribe", lambda audio: "Stop.")
+    jl._handle_noiro_voice_utterance(np.zeros(4800, dtype=np.float32))
+    assert orig_abort.is_set() is True
+
+
+def test_noiro_followup_catalysts_triggers_subject_grounded_web_search_and_scrape() -> None:
+    from core import noiro_tools as nt
+
+    history = [
+        {
+            "role": "user",
+            "content": "Analyze NVIDIA stock\n[Tool Context (stock:NVDA)]\nCurrent Price: $138.81",
+        },
+        {"role": "assistant", "content": "NVDA closed at $138.81."},
+    ]
+
+    ddg_queries: list[str] = []
+    scraped_urls: list[str] = []
+
+    def fake_ddg(q: str, max_results: int = 5):
+        ddg_queries.append(q)
+        return [
+            {"title": "Ad Link", "snippet": "Ad tracker", "url": "https://www.bing.com/aclick?ld=adtracker"},
+            {"title": "NVDA Catalyst 1", "snippet": "Blackwell Ultra ramp", "url": "https://example.com/nvda-1"},
+            {"title": "NVDA Catalyst 2", "snippet": "Export rules update", "url": "https://example.com/nvda-2"},
+            {"title": "NVDA Catalyst 3", "snippet": "Skipped third scrape", "url": "https://example.com/nvda-3"},
+        ]
+
+    def fake_scrape(url: str, **kw) -> str:
+        scraped_urls.append(url)
+        return f"Full article text from {url}: key NVIDIA catalyst details."
+
+    # Follow-up "What are the new catalysts?" must enrich search query, skip ad URLs, scrape top 2 articles, and never call stock_fn
+    payload, label = nt.resolve_noiro_tool_context(
+        "What are the new catalysts?",
+        history,
+        noiro_client_obj=nc.noiro_client,
+        stock_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("stock_fn must not re-run on catalysts")),
+        ddg_search_fn=fake_ddg,
+        format_ddg_fn=lambda q, res: "\n".join(r["snippet"] for r in res),
+        scrape_fn=fake_scrape,
+        scrape_top_search=True,
+    )
+    assert ddg_queries and ("NVIDIA" in ddg_queries[-1] or "NVDA" in ddg_queries[-1])
+    assert "catalysts" in ddg_queries[-1].lower()
+    assert ddg_queries[-1] != "What are the new catalysts?"
+    assert scraped_urls == ["https://example.com/nvda-1", "https://example.com/nvda-2"]
+    assert "Scraped Article Excerpts:" in payload
+    assert "Do NOT repeat your previous stock-analyzer overview" in payload
+    assert label and label.startswith("search:")
+
+    # Step A3b: "What are the risks and concerns with this?" triggers grounded search + scrape when DDG succeeds
+    ddg_queries.clear()
+    scraped_urls.clear()
+    payload2, label2 = nt.resolve_noiro_tool_context(
+        "What are the risks and concerns with this?",
+        history,
+        noiro_client_obj=nc.noiro_client,
+        stock_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("stock_fn must not re-run on risks")),
+        ddg_search_fn=fake_ddg,
+        format_ddg_fn=lambda q, res: "\n".join(r["snippet"] for r in res),
+        scrape_fn=fake_scrape,
+        scrape_top_search=True,
+    )
+    assert ddg_queries and ("NVIDIA" in ddg_queries[-1] or "NVDA" in ddg_queries[-1]) and "risks" in ddg_queries[-1].lower()
+    assert scraped_urls == ["https://example.com/nvda-1", "https://example.com/nvda-2"]
+    assert label2 and label2.startswith("search:")
+
+    # Unrelated follow-up naming another company must NOT inherit NVDA
+    ddg_queries.clear()
+    nt.resolve_noiro_tool_context(
+        "What do you think about the recent AMD security news?",
+        history,
+        noiro_client_obj=nc.noiro_client,
+        stock_fn=lambda *a, **kw: "",
+        ddg_search_fn=fake_ddg,
+        format_ddg_fn=lambda q, res: "ok",
+        scrape_fn=fake_scrape,
+        scrape_top_search=False,
+    )
+    assert ddg_queries and "AMD" in ddg_queries[-1] and "NVDA" not in ddg_queries[-1]
+
+    # Empty DDG results in A3b fall back gracefully to stored history rather than returning empty search
+    fallback_payload, fallback_label = nt.resolve_noiro_tool_context(
+        "What are the risks and concerns with this?",
+        history,
+        noiro_client_obj=nc.noiro_client,
+        stock_fn=lambda *a, **kw: "",
+        ddg_search_fn=lambda q, max_results=5: [],
+        format_ddg_fn=lambda q, res: "",
+        scrape_fn=fake_scrape,
+        scrape_top_search=True,
+    )
+    assert fallback_label is None
+    assert fallback_payload == "What are the risks and concerns with this?"
+
+    # Broadened follow-up news regex catches Whisper mishearings like "What other news can list is there?"
+    ddg_queries.clear()
+    payload3, label3 = nt.resolve_noiro_tool_context(
+        "What other news can list is there?",
+        history,
+        noiro_client_obj=nc.noiro_client,
+        stock_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("stock_fn must not re-run")),
+        ddg_search_fn=fake_ddg,
+        format_ddg_fn=lambda q, res: "\n".join(r["snippet"] for r in res),
+        scrape_fn=fake_scrape,
+        scrape_top_search=False,
+    )
+    assert ddg_queries and "NVIDIA" in ddg_queries[-1]
+    assert label3 and label3.startswith("search:")
+
+
+def test_noiro_vad_aec_fast_single_frame_stop_and_consonant_dip_barge_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+    from core.noiro_stt import NoiroVoiceVAD
+
+    t = np.arange(1024, dtype=np.float32) / 16000.0
+    echo_frame = (150.0 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.int16)
+    stop_frame = (460.0 * np.sin(2.0 * np.pi * 320.0 * t)).astype(np.int16)  # ~325 RMS
+    soft_voice = (310.0 * np.sin(2.0 * np.pi * 320.0 * t)).astype(np.int16)  # ~219 RMS
+    consonant_dip = np.full(1024, 5, dtype=np.int16)
+
+    # 1. Single crisp "Stop!" frame triggers immediately on frame 1 (64 ms)
+    vad = NoiroVoiceVAD(use_silero=True, min_utterance_samples=4096, min_voiced_frames=4, hangover_frames=3)
+    vad.begin_playback_barge_in()
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.15)
+    for _ in range(5):
+        assert vad.process_playback_frame(echo_frame, playback_rms=0.18, aec_active=True) is False
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.85)
+    assert vad.process_playback_frame(stop_frame, playback_rms=0.18, aec_active=True) is True
+    assert vad.is_in_speech is True
+
+    # 2. 2-of-3 window survives a 1-frame voiceless consonant dip (hit -> dip -> hit)
+    vad2 = NoiroVoiceVAD(use_silero=True, min_utterance_samples=4096, min_voiced_frames=4, hangover_frames=3)
+    vad2.begin_playback_barge_in()
+    monkeypatch.setattr(vad2, "_score_silero", lambda f: 0.15)
+    for _ in range(5):
+        assert vad2.process_playback_frame(echo_frame, playback_rms=0.18, aec_active=True) is False
+    monkeypatch.setattr(vad2, "_score_silero", lambda f: 0.62)
+    assert vad2.process_playback_frame(soft_voice, playback_rms=0.18, aec_active=True) is False
+    monkeypatch.setattr(vad2, "_score_silero", lambda f: 0.12)
+    assert vad2.process_playback_frame(consonant_dip, playback_rms=0.18, aec_active=True) is False
+    monkeypatch.setattr(vad2, "_score_silero", lambda f: 0.62)
+    assert vad2.process_playback_frame(soft_voice, playback_rms=0.18, aec_active=True) is True
+
+
+def test_noiro_client_stream_breaks_cross_turn_verbatim_repeat(monkeypatch: pytest.MonkeyPatch) -> None:
+    prior_reply = "NVDA sits at $138.81 with a Death Cross and RSI at 34.6."
+    messages = [
+        {"role": "user", "content": "Analyze NVDA"},
+        {"role": "assistant", "content": prior_reply},
+        {"role": "user", "content": "What are the new catalysts?"},
+    ]
+    sse_tokens = [f"[MOOD: polite_cold] {prior_reply} "]
+
+    class FakeStreamResp:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def iter_lines(self):
+            for tok in sse_tokens:
+                yield "data: " + json.dumps({"choices": [{"delta": {"content": tok}}]})
+            yield "data: [DONE]"
+
+    retry_calls: list[dict] = []
+    client = nc.NoiroClient()
+    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: FakeStreamResp())
+
+    def fake_retry(msgs, **kw):
+        retry_calls.append({"msgs": msgs, "kw": kw})
+        return ("polite_cold", "Blackwell Ultra volume ramping is the primary near-term catalyst.")
+
+    monkeypatch.setattr(client, "chat_multi_turn", fake_retry)
+
+    out = list(client.chat_multi_turn_stream(messages))
+    assert len(retry_calls) == 1
+    assert out == [("polite_cold", "Blackwell Ultra volume ramping is the primary near-term catalyst.")]

@@ -77,6 +77,20 @@ COMPANY_TICKERS: dict[str, str] = {
     "solana": "SOL-USD",
 }
 
+
+def _build_ticker_company_names() -> dict[str, str]:
+    best: dict[str, str] = {}
+    for name, sym in COMPANY_TICKERS.items():
+        if name.upper() == sym:
+            continue
+        prev = best.get(sym, "")
+        if len(name) > len(prev):
+            best[sym] = "NVIDIA" if name == "nvidia" else name.title()
+    return best
+
+
+_TICKER_COMPANY_NAMES: dict[str, str] = _build_ticker_company_names()
+
 NOIRO_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -163,8 +177,15 @@ _EXPLICIT_SEARCH_RE = re.compile(
     re.IGNORECASE,
 )
 _LIVE_NEWS_RE = re.compile(
-    r"\b(?:recent|latest|today'?s|current|breaking|live)\b.{0,45}\b"
-    r"(?:news|headlines?|updates?|events?|price|earnings|release|status|vulnerabilit(?:y|ies)|security|outage|score|results?)\b",
+    r"\b(?:new|recent|latest|today'?s|current|breaking|live)\b.{0,45}\b"
+    r"(?:news|headlines?|catalysts?|risks?|concerns?|headwinds?|scandals?|allegations?|lawsuits?|"
+    r"updates?|events?|price|earnings|release|status|vulnerabilit(?:y|ies)|security|outage|score|results?)\b",
+    re.IGNORECASE,
+)
+_FOLLOWUP_WEB_RESEARCH_RE = re.compile(
+    r"\b(?:catalysts?|risks?|concerns?|headwinds?|scandals?|allegations?|lawsuits?|geopolitical|accounting|"
+    r"news|headlines?|updates?|dig\s+deeper|more\s+details?|scrape\s+(?:the\s+)?web|"
+    r"check\s+(?:the\s+)?web|search\s+(?:the\s+)?web)\b",
     re.IGNORECASE,
 )
 _NEWS_ABOUT_RE = re.compile(
@@ -177,7 +198,8 @@ _WHAT_HAPPENED_RE = re.compile(
 )
 _TOOL_DECISION_HINT_RE = re.compile(
     r"\b(?:stocks?|shares?|ticker|earnings|market\s+cap|valuation|price\s+of|scrape|webpage|website|article|"
-    r"latest|recent|news|headlines|currently|today|who\s+won|score|weather\s+in)\b",
+    r"latest|recent|news|headlines|catalysts?|scandals?|allegations?|lawsuits?|"
+    r"currently|today|who\s+won|score|weather\s+in)\b",
     re.IGNORECASE,
 )
 
@@ -444,6 +466,70 @@ def needs_llm_tool_decision(clean_msg: str) -> bool:
     return bool(_TOOL_DECISION_HINT_RE.search(msg))
 
 
+def _extract_recent_subject(history: list[dict[str, str]]) -> str | None:
+    """Extracts the most recent stock ticker/company or search topic from tool history digests."""
+    for msg in reversed(history[-6:]):
+        content = str(msg.get("content") or msg.get("text") or "")
+        if not content:
+            continue
+        m_stock = re.search(r"\[Tool Context \(stock:([A-Z0-9.\-]+)\)\]", content)
+        if m_stock:
+            sym = m_stock.group(1).strip()
+            comp = _TICKER_COMPANY_NAMES.get(sym, "")
+            return comp or sym
+        m_search = re.search(r"\[Tool Context \(search:([^\)\]]+)\)\]", content)
+        if m_search:
+            return m_search.group(1).strip()[:60]
+    return None
+
+
+def _is_ambiguous_followup_query(query: str, raw_msg: str) -> bool:
+    """Returns True when a search query lacks an explicit entity and should inherit conversation subject."""
+    if re.match(r"^/search\b", (raw_msg or "").strip(), re.IGNORECASE):
+        tokens = re.findall(r"[A-Za-z0-9.\-]+", query)
+        low = query.lower()
+        if any(re.search(rf"\b{re.escape(k)}\b", low) for k in COMPANY_TICKERS):
+            return False
+        if len(tokens) >= 2:
+            return False
+    low_q = (query or "").lower()
+    if any(re.search(rf"\b{re.escape(k)}\b", low_q) for k in COMPANY_TICKERS):
+        return False
+    words = re.findall(r"\b[A-Za-z][A-Za-z0-9.\-]*\b", (query or "").strip())
+    for idx, tok in enumerate(words):
+        if tok.isupper() and len(tok) >= 2 and tok not in _STOCK_STOPWORDS:
+            return False
+        if idx > 0 and tok[0].isupper() and len(tok) >= 3 and tok.upper() not in _STOCK_STOPWORDS:
+            return False
+    return True
+
+
+def _enrich_query_with_subject(query: str, subject: str | None) -> str:
+    """Prepends recent conversation subject to vague follow-up queries for crisp DDG hits."""
+    cleaned = re.sub(
+        r"^(?:what\s+(?:are|is)\s+(?:the\s+)?|tell\s+me\s+(?:about\s+)?|give\s+me\s+(?:an?\s+examples?\s+of\s+)?)",
+        "",
+        (query or "").strip(),
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\b(?:with\s+this|about\s+this|for\s+this|on\s+this|of\s+this)\b",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip("?.!")
+    if not cleaned:
+        cleaned = (query or "").strip().rstrip("?.!")
+    if not subject:
+        return cleaned
+    low = cleaned.lower()
+    subject_tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9.\-]+", subject) if len(tok) >= 3]
+    if any(tok in low for tok in subject_tokens):
+        return cleaned
+    return f"{subject} {cleaned}".strip()
+
+
 def run_web_search(
     query: str,
     *,
@@ -451,20 +537,35 @@ def run_web_search(
     format_ddg_fn: Callable[[str, list[dict[str, Any]]], str],
     scrape_fn: Callable[..., str] | None = None,
     scrape_top: bool = False,
+    max_scrapes: int = 2,
 ) -> str:
-    """Runs DuckDuckGo search and optionally enriches snippets with a scraped top article excerpt."""
+    """Runs DuckDuckGo search and optionally enriches snippets with up to `max_scrapes` scraped article excerpts."""
     results = ddg_search_fn(query, max_results=5)
     snippets = format_ddg_fn(query, results) if results else ""
     if not snippets or not results:
         return "No web results returned."
 
-    if scrape_top and scrape_fn and results and isinstance(results[0], dict):
-        # Only auto-scrape live results with explicit 'url' key (avoids tripping minimal test stubs).
-        top_url = str(results[0].get("url") or "").strip()
-        if top_url.startswith(("http://", "https://")):
-            excerpt = scrape_fn(top_url, max_chars=1600, timeout=4.0)
+    if scrape_top and scrape_fn and results and max_scrapes > 0:
+        seen_urls: set[str] = set()
+        excerpts: list[str] = []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            # Only auto-scrape live results with explicit 'url' key (avoids tripping minimal test stubs).
+            top_url = str(item.get("url") or "").strip()
+            if not top_url.startswith(("http://", "https://")) or top_url in seen_urls:
+                continue
+            low_u = top_url.lower()
+            if any(ad in low_u for ad in ("bing.com/aclick", "googleadservices.com", "doubleclick.net")):
+                continue
+            seen_urls.add(top_url)
+            excerpt = scrape_fn(top_url, max_chars=1400, timeout=4.0)
             if excerpt and not excerpt.startswith(("Scrape error", "Scrape blocked")):
-                snippets = f"{snippets}\n\nTop Article Excerpt:\n{excerpt}"
+                excerpts.append(excerpt)
+            if len(excerpts) >= max_scrapes:
+                break
+        if excerpts:
+            snippets = f"{snippets}\n\nScraped Article Excerpts:\n" + "\n\n---\n".join(excerpts)
     return snippets
 
 
@@ -528,12 +629,19 @@ def build_tool_history_digest(
     return combined
 
 
-def _format_search_payload(query: str, snippets: str) -> str:
+def _format_search_payload(query: str, snippets: str, is_followup: bool = False) -> str:
     today_str = datetime.now().strftime("%B %d, %Y")
+    if is_followup:
+        instruction = (
+            "Answer ONLY the user's latest follow-up question with concrete details from these NEW live web snippets "
+            "and scraped articles. Do NOT repeat your previous stock-analyzer overview."
+        )
+    else:
+        instruction = "Answer the user directly and concisely using these live snippets."
     return (
         f"Today is {today_str}. Read-only web search query: {query}\n\n"
         f"Search Snippets:\n{snippets}\n\n"
-        "Answer the user directly and concisely using these live snippets."
+        f"{instruction}"
     )
 
 
@@ -576,19 +684,56 @@ def resolve_noiro_tool_context(
         raw_analysis = stock_fn(stock_sym, launch_browser=launch_browser)
         return _format_stock_payload(clean_msg, stock_sym, raw_analysis), f"stock:{stock_sym}"
 
-    # Step A3: Live web search
+    # Step A3: Live web search (grounded with recent subject on ambiguous follow-ups)
+    subject = _extract_recent_subject(history)
     search_q = extract_noiro_search_query(clean_msg)
     if search_q:
+        grounded_q = (
+            _enrich_query_with_subject(search_q, subject)
+            if (subject and _is_ambiguous_followup_query(search_q, clean_msg))
+            else search_q
+        )
+        is_followup = bool(subject and grounded_q != search_q)
         if on_status:
-            on_status(f"Noiro searching live web for {search_q}...")
+            on_status(f"Noiro searching live web for {grounded_q}...")
         snippets = run_web_search(
-            search_q,
+            grounded_q,
             ddg_search_fn=ddg_search_fn,
             format_ddg_fn=format_ddg_fn,
             scrape_fn=scrape_fn,
             scrape_top=scrape_top_search,
         )
-        return _format_search_payload(search_q, snippets), f"search:{search_q}"
+        if is_followup and snippets == "No web results returned." and subject:
+            fallback_q = f"{subject} latest news"
+            snippets = run_web_search(
+                fallback_q,
+                ddg_search_fn=ddg_search_fn,
+                format_ddg_fn=format_ddg_fn,
+                scrape_fn=scrape_fn,
+                scrape_top=scrape_top_search,
+            )
+            grounded_q = fallback_q
+        return _format_search_payload(grounded_q, snippets, is_followup=is_followup), f"search:{grounded_q}"
+
+    # Step A3b: Follow-up research on recent topic (catalysts, risks, concerns, scandals)
+    if (
+        subject
+        and _FOLLOWUP_WEB_RESEARCH_RE.search(clean_msg)
+        and not _is_meta_capability_question(clean_msg)
+        and not _FLIGHT_GUARD_RE.search(clean_msg)
+    ):
+        grounded_q = _enrich_query_with_subject(clean_msg, subject)
+        if on_status:
+            on_status(f"Noiro searching & scraping web for {grounded_q}...")
+        snippets = run_web_search(
+            grounded_q,
+            ddg_search_fn=ddg_search_fn,
+            format_ddg_fn=format_ddg_fn,
+            scrape_fn=scrape_fn,
+            scrape_top=scrape_top_search,
+        )
+        if snippets and snippets != "No web results returned.":
+            return _format_search_payload(grounded_q, snippets, is_followup=True), f"search:{grounded_q}"
 
     # Step B: Native Qwen3.5 tool-calling fallback ONLY when message looks tool-bound
     if not needs_llm_tool_decision(clean_msg) or not hasattr(noiro_client_obj, "plan_tool_calls"):

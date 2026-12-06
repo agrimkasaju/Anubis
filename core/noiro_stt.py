@@ -49,7 +49,7 @@ class NoiroVoiceVAD:
         sample_rate: int = 16000,
         pre_roll_frames: int = 5,
         hangover_frames: int | None = None,
-        min_speech_rms: float = 160.0,
+        min_speech_rms: float = 180.0,
         noise_multiplier: float = 2.5,
         min_utterance_samples: int = 8000,
         max_utterance_samples: int = 16000 * 15,
@@ -81,11 +81,13 @@ class NoiroVoiceVAD:
         self._utterance_chunks: list[np.ndarray] = []
         self._utterance_samples = 0
         self._voiced_frames = 0
+        self._peak_voiced_rms = 0.0
         self._noise_rms = 35.0
         self._in_speech = False
         self._hangover = 0
 
         self._barge_preroll: deque[np.ndarray] = deque(maxlen=8)
+        self._barge_recent_hits: deque[bool] = deque(maxlen=3)
         self._barge_frames = 0
         self._active_bleed_frames = 0
         self._barge_hits = 0
@@ -131,9 +133,11 @@ class NoiroVoiceVAD:
         self._utterance_chunks.clear()
         self._utterance_samples = 0
         self._voiced_frames = 0
+        self._peak_voiced_rms = 0.0
         self._in_speech = False
         self._hangover = 0
         self._barge_preroll.clear()
+        self._barge_recent_hits.clear()
         self._barge_frames = 0
         self._active_bleed_frames = 0
         self._barge_hits = 0
@@ -146,10 +150,12 @@ class NoiroVoiceVAD:
         """Resets adaptive bleed calibration and Silero RNN state when Noiro starts speaking."""
         with self._state_lock:
             self._barge_preroll.clear()
+            self._barge_recent_hits.clear()
             self._barge_frames = 0
             self._active_bleed_frames = 0
             self._barge_hits = 0
             self._bleed_rms = 0.0
+            self._peak_voiced_rms = 0.0
             self._silero_h.fill(0.0)
             self._silero_c.fill(0.0)
             self._silero_ctx.fill(0.0)
@@ -192,9 +198,35 @@ class NoiroVoiceVAD:
                 if prob is None or prob < 0.45:
                     self._bleed_rms = min(250.0, 0.85 * self._bleed_rms + 0.15 * mic_rms)
 
-                rms_thresh = max(180.0, self._bleed_rms * 1.45)
-                prob_thresh = 0.62
-                needed_hits = 2
+                rms_thresh = max(160.0, self._bleed_rms * 1.35)
+                prob_thresh = 0.58
+                fast_interrupt = (
+                    prob is not None
+                    and prob >= 0.80
+                    and mic_rms >= max(240.0, self._bleed_rms * 1.8)
+                )
+                is_user_interrupt = (
+                    (prob >= prob_thresh and mic_rms >= rms_thresh)
+                    if prob is not None
+                    else (mic_rms >= rms_thresh)
+                )
+                self._barge_recent_hits.append(bool(is_user_interrupt))
+                triggered = fast_interrupt or (sum(self._barge_recent_hits) >= 2)
+                if triggered:
+                    self._utterance_chunks = list(self._barge_preroll)
+                    self._utterance_samples = sum(c.size for c in self._utterance_chunks)
+                    self._voiced_frames = max(2, self.min_voiced_frames)
+                    self._peak_voiced_rms = max(
+                        self._peak_voiced_rms, mic_rms, self.min_speech_rms * 1.2
+                    )
+                    self._in_speech = True
+                    self._hangover = self.hangover_frames
+                    self._pre_roll.clear()
+                    self._barge_preroll.clear()
+                    self._barge_hits = 0
+                    self._barge_recent_hits.clear()
+                    return True
+                return False
             else:
                 if speaker_active:
                     self._active_bleed_frames += 1
@@ -229,6 +261,7 @@ class NoiroVoiceVAD:
                 self._utterance_chunks = list(self._barge_preroll)
                 self._utterance_samples = sum(c.size for c in self._utterance_chunks)
                 self._voiced_frames = max(self._barge_hits, self.min_voiced_frames)
+                self._peak_voiced_rms = max(self._peak_voiced_rms, mic_rms)
                 self._in_speech = True
                 self._hangover = self.hangover_frames
                 self._pre_roll.clear()
@@ -271,6 +304,7 @@ class NoiroVoiceVAD:
             not self._utterance_chunks
             or self._utterance_samples < self.min_utterance_samples
             or self._voiced_frames < self.min_voiced_frames
+            or self._peak_voiced_rms < (self.min_speech_rms * 1.15)
         ):
             self._reset_locked()
             return None
@@ -284,13 +318,14 @@ class NoiroVoiceVAD:
             return None
 
         with self._state_lock:
+            rms = self.compute_ac_rms(frame)
             prob = self._score_silero(frame)
             if prob is not None:
-                thresh = self.end_threshold if self._in_speech else self.start_threshold
-                is_voiced = prob >= thresh
-                rms = 0.0
+                if self._in_speech:
+                    is_voiced = prob >= self.end_threshold
+                else:
+                    is_voiced = (prob >= self.start_threshold) and (rms >= self.min_speech_rms)
             else:
-                rms = self.compute_ac_rms(frame)
                 speech_thresh = max(self.min_speech_rms, self._noise_rms * self.noise_multiplier)
                 is_voiced = rms >= speech_thresh
 
@@ -299,6 +334,7 @@ class NoiroVoiceVAD:
                 if is_voiced:
                     self._in_speech = True
                     self._voiced_frames = 1
+                    self._peak_voiced_rms = rms
                     self._hangover = self.hangover_frames
                     self._utterance_chunks = list(self._pre_roll)
                     self._utterance_samples = sum(c.size for c in self._utterance_chunks)
@@ -311,9 +347,15 @@ class NoiroVoiceVAD:
             self._utterance_samples += frame.size
             if is_voiced:
                 self._voiced_frames += 1
+                if rms > self._peak_voiced_rms:
+                    self._peak_voiced_rms = rms
                 self._hangover = self.hangover_frames
             else:
                 self._hangover -= 1
+
+            if self._hangover <= 0 or self._utterance_samples >= self.max_utterance_samples:
+                return self._finalize_utterance()
+            return None
 
             if self._hangover <= 0 or self._utterance_samples >= self.max_utterance_samples:
                 return self._finalize_utterance()
@@ -367,7 +409,7 @@ class NoiroSTTEngine:
             beam_size=3,
             vad_filter=False,
             condition_on_previous_text=False,
-            initial_prompt="Noiro, Orion, stop, back to Orion.",
+            initial_prompt="Noiro, Orion, Nvidia, NVDA, stock analyzer, catalysts, stop, back to Orion.",
         )
         kept: list[str] = []
         max_no_speech = 0.0
