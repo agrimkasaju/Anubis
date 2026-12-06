@@ -549,7 +549,7 @@ def test_jarvis_live_noiro_voice_pipeline_and_gemini_isolation(monkeypatch: pyte
     monkeypatch.setattr(
         anubis_main.noiro_voice,
         "speak_sentence_stream",
-        lambda items, on_start=None, on_end=None: (
+        lambda items, on_start=None, on_end=None, abort_event=None: (
             on_start() if on_start else None,
             [spoken.append((txt, m)) for m, txt in items],
             on_end() if on_end else None,
@@ -719,8 +719,12 @@ def test_orion_dashboard_noiro_speak_auth_and_wav(monkeypatch: pytest.MonkeyPatc
 def test_noiro_client_anti_repetition_and_stream_loop_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
     client = nc.NoiroClient()
     _, _, payload = client._build_chat_request([{"role": "user", "content": "Test"}])
-    for key in ("repeat_penalty", "repeat_last_n", "presence_penalty", "frequency_penalty", "top_p", "min_p"):
-        assert key in payload
+    assert payload["repeat_penalty"] == 1.05
+    assert payload["repeat_last_n"] == 64
+    assert payload["top_p"] == 0.85
+    assert payload["min_p"] == 0.05
+    assert "presence_penalty" not in payload
+    assert "frequency_penalty" not in payload
 
     deduped = nc.dedupe_repeated_sentences(
         "Magnetic fields confine hot plasma cleanly. "
@@ -757,3 +761,592 @@ def test_noiro_client_anti_repetition_and_stream_loop_breaker(monkeypatch: pytes
         ("polite_cold", "Plasma containment requires intense magnetic fields."),
         ("polite_cold", "Superconductors sustain that field efficiently."),
     ]
+
+
+def test_noiro_client_stream_abort_event_cancels_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    abort = threading.Event()
+    sse_tokens = [
+        "[MOOD: polite_cold] First direct sentence. ",
+        "Second sentence should be aborted before arriving. ",
+    ]
+
+    class FakeStreamResp:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def iter_lines(self):
+            for idx, tok in enumerate(sse_tokens):
+                yield "data: " + json.dumps({"choices": [{"delta": {"content": tok}}]})
+                if idx == 0:
+                    abort.set()
+            yield "data: [DONE]"
+
+    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: FakeStreamResp())
+    client = nc.NoiroClient()
+    out = list(client.chat_multi_turn_stream([{"role": "user", "content": "Hi"}], abort_event=abort))
+    assert out == [("polite_cold", "First direct sentence.")]
+
+    # Even if aborted before sentence 1 completes, returns cleanly without raising empty error
+    abort2 = threading.Event()
+    abort2.set()
+    assert list(client.chat_multi_turn_stream([{"role": "user", "content": "Hi"}], abort_event=abort2)) == []
+
+
+def test_noiro_vad_adaptive_barge_in_ignores_bleed_and_triggers_on_user_voice(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    from core.noiro_stt import NoiroVoiceVAD
+
+    vad = NoiroVoiceVAD(use_silero=True, hangover_frames=5)
+    vad.begin_playback_barge_in()
+
+    # Speaker bleed (~250 RMS) with ambiguous prob 0.45 must NOT self-trigger
+    t = np.arange(1024, dtype=np.float32) / 16000.0
+    bleed_frame = (350.0 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.int16)
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.45)
+    for _ in range(10):
+        assert vad.process_playback_frame(bleed_frame, playback_rms=0.25) is False
+    assert vad._in_speech is False
+
+    # Clear user voice overriding bleed (~2500 RMS, prob 0.90) triggers after 3 consecutive hits
+    user_frame = (3500.0 * np.sin(2.0 * np.pi * 320.0 * t)).astype(np.int16)
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.90)
+    triggered = False
+    for _ in range(4):
+        if vad.process_playback_frame(user_frame, playback_rms=0.25):
+            triggered = True
+            break
+    assert triggered is True
+    assert vad._in_speech is True
+    assert len(vad._utterance_chunks) >= 3
+
+
+def test_jarvis_live_interrupt_noiro_and_ui_escape_interrupt(qapp: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    assert qapp is not None
+
+    win = anubis_ui.MainWindow()
+    win._apply_persona("noiro")
+    win.hud.speaking = True
+    win._hud_expanded = True
+
+    esc_calls: list[str] = []
+    win.on_interrupt = lambda: esc_calls.append("interrupted")
+    win._handle_escape()
+    assert esc_calls == ["interrupted"]
+    assert win._hud_expanded is True  # Escape interrupted Noiro speech without collapsing HUD
+    win.close()
+
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: None,
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(anubis_main.noiro_client, "check_health", lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"})
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    jl.set_persona("noiro")
+
+    # preserve_vad=True retains interrupting chunks across matching _on_noiro_speech_end
+    jl._noiro_vad._utterance_chunks = [np.ones(1024, dtype=np.int16)]
+    jl._noiro_vad._in_speech = True
+    prev_abort = jl._noiro_active_abort
+    jl.interrupt_noiro(preserve_vad=True)
+    assert prev_abort.is_set()
+    assert jl._noiro_active_abort.is_set()
+    jl._on_noiro_speech_end(turn_gen=jl._noiro_turn_gen)
+    assert jl._noiro_vad._in_speech is True
+    assert len(jl._noiro_vad._utterance_chunks) == 1
+
+    # preserve_vad=False clears VAD buffer immediately
+    jl.interrupt_noiro(preserve_vad=False)
+    assert jl._noiro_vad._in_speech is False
+    assert len(jl._noiro_vad._utterance_chunks) == 0
+
+
+def test_noiro_stop_command_and_generation_semaphore_serialization(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import numpy as np
+
+    assert nc.is_noiro_stop_command("Okay, stop.") is True
+    assert nc.is_noiro_stop_command("stop talking") is True
+    assert nc.is_noiro_stop_command("Let's go and stop.") is True
+    assert nc.is_noiro_stop_command("Hey Noiro, stop.") is True
+    assert nc.is_noiro_stop_command("Wait, hold on.") is True
+    assert nc.is_noiro_stop_command("Please stop talking") is True
+    assert nc.is_noiro_stop_command("Tell me how stop signs work") is False
+    assert nc.is_noiro_stop_command("Don't stop yet") is False
+    assert nc.is_noiro_stop_command("What does stop mean?") is False
+
+    logged: list[str] = []
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: logged.append(txt),
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(anubis_main.noiro_client, "check_health", lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"})
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "is_available", lambda: False)
+    jl.set_persona("noiro")
+
+    # Stop command must NOT hit noiro_client
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "chat_multi_turn",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Stop command must not query LLM")),
+    )
+    assert jl._handle_noiro_desktop_text("Okay, stop.") == ""
+
+    # Generation counter + Semaphore(1) serialization under concurrent overlapping turns
+    t1_entered = threading.Event()
+    t1_release = threading.Event()
+    ran_prompts: list[str] = []
+
+    def fake_turn_chat(msgs, **kw):
+        text = msgs[-1]["content"]
+        ran_prompts.append(text)
+        if text == "Turn 1":
+            t1_entered.set()
+            t1_release.wait(timeout=2.0)
+        return ("polite_cold", f"Reply to {text}")
+
+    monkeypatch.setattr(anubis_main.noiro_client, "chat_multi_turn", fake_turn_chat)
+
+    th1 = threading.Thread(target=jl._handle_noiro_desktop_text, args=("Turn 1", False), daemon=True)
+    th1.start()
+    assert t1_entered.wait(timeout=2.0)
+    gen1_abort = jl._noiro_active_abort
+
+    # While Turn 1 is still inside _noiro_exec_sem, interrupt and spawn Turn 2 + Turn 3 back-to-back
+    th2 = threading.Thread(target=jl._handle_noiro_desktop_text, args=("Turn 2", False), daemon=True)
+    th2.start()
+    time.sleep(0.02)
+    th3 = threading.Thread(target=jl._handle_noiro_desktop_text, args=("Turn 3", False), daemon=True)
+    th3.start()
+    time.sleep(0.02)
+
+    # Turn 1's abort event must stay permanently set even though Turn 2 & Turn 3 started
+    assert gen1_abort.is_set() is True
+
+    # Stale Turn 1 callback must NOT wipe active VAD buffer
+    jl._noiro_vad._in_speech = True
+    jl._noiro_vad._utterance_chunks = [np.ones(512, dtype=np.int16)]
+    jl._on_noiro_speech_end(turn_gen=jl._noiro_turn_gen - 2)
+    assert jl._noiro_vad._in_speech is True
+
+    # Release Turn 1 -> Turn 2 should skip as superseded (latest-wins), Turn 3 runs cleanly
+    t1_release.set()
+    th1.join(timeout=2.0)
+    th2.join(timeout=2.0)
+    th3.join(timeout=2.0)
+
+    assert "Turn 1" in ran_prompts
+    assert "Turn 3" in ran_prompts
+    assert "Turn 2" not in ran_prompts
+
+
+def test_is_noiro_self_echo_filters_echo_but_allows_stop_and_new_queries() -> None:
+    spoken = "The atomic bomb is a nuclear weapon derived from the fission of heavy isotopes that did not stop easily."
+    assert nc.is_noiro_self_echo("Derived.", spoken) is True
+    assert nc.is_noiro_self_echo("derive", spoken) is True
+    assert nc.is_noiro_self_echo("nuclear weapon derived", spoken) is True
+    # Explicit stop and persona-switch commands must never be suppressed even if words match spoken text
+    assert nc.is_noiro_self_echo("Stop.", spoken) is False
+    assert nc.is_noiro_self_echo("Okay stop", spoken) is False
+    assert nc.is_noiro_self_echo("back to Orion", "Switch back to Orion when you want.") is False
+    assert nc.is_noiro_self_echo("How do I build a fusion reactor?", spoken) is False
+
+
+def test_resolve_noiro_voice_barge_in_auto_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NOIRO_VOICE_BARGE_IN", raising=False)
+    assert anubis_main._resolve_noiro_voice_barge_in(aec_active=False) is False
+    assert anubis_main._resolve_noiro_voice_barge_in(aec_active=True) is True
+
+    monkeypatch.setenv("NOIRO_VOICE_BARGE_IN", "auto")
+    assert anubis_main._resolve_noiro_voice_barge_in(aec_active=False) is False
+    assert anubis_main._resolve_noiro_voice_barge_in(aec_active=True) is True
+
+    monkeypatch.setenv("NOIRO_VOICE_BARGE_IN", "1")
+    assert anubis_main._resolve_noiro_voice_barge_in(aec_active=False) is True
+
+    monkeypatch.setenv("NOIRO_VOICE_BARGE_IN", "0")
+    assert anubis_main._resolve_noiro_voice_barge_in(aec_active=True) is False
+
+
+def test_jarvis_live_suppresses_self_echo_voice_utterance(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+
+    logged: list[str] = []
+    states: list[str] = []
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: states.append(s),
+        write_log=lambda txt: logged.append(txt),
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    jl.set_persona("noiro")
+
+    jl._record_noiro_spoken("The atomic bomb is a nuclear weapon derived from fission.", reset=True)
+    jl._noiro_barge_utterance = True
+
+    monkeypatch.setattr(anubis_main.noiro_stt, "transcribe", lambda audio: "Derived.")
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "chat_multi_turn",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Self-echo must not query chat_multi_turn")),
+    )
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "chat_multi_turn_stream",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Self-echo must not query chat_multi_turn_stream")),
+    )
+
+    jl._handle_noiro_voice_utterance(np.zeros(4800, dtype=np.float32))
+    assert not any("You: Derived." in entry for entry in logged)
+    assert states[-1] == "LISTENING"
+
+
+def test_noiro_aec_provisioning_and_default_preservation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sounddevice as sd
+    from core import noiro_aec
+
+    monkeypatch.setattr(noiro_aec.sys, "platform", "linux")
+    monkeypatch.setenv("ANUBIS_PIPEWIRE_AEC", "0")
+    disabled = noiro_aec.ensure_anubis_aec()
+    assert disabled.active is False
+
+    monkeypatch.setenv("ANUBIS_PIPEWIRE_AEC", "1")
+    monkeypatch.setattr(noiro_aec, "_pactl_run", lambda args, timeout=3.0: None)
+    no_pactl = noiro_aec.ensure_anubis_aec()
+    assert no_pactl.active is False
+
+    state = {
+        "loaded": False,
+        "stale_mod": False,
+        "default_sink": "orig_sink",
+        "default_source": "orig_source",
+        "calls": [],
+    }
+
+    def fake_pactl(args: list[str], timeout: float = 3.0) -> SimpleNamespace:
+        state["calls"].append(list(args))
+        if args == ["info"]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=f"Default Sink: {state['default_sink']}\nDefault Source: {state['default_source']}\n",
+                stderr="",
+            )
+        if args[:3] == ["list", "short", "modules"]:
+            if state["stale_mod"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=f"99\tmodule-echo-cancel\tsink_name={noiro_aec.AEC_SINK_NAME} aec_args=noise_suppression=1\n",
+                    stderr="",
+                )
+            if state["loaded"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=f"42\tmodule-echo-cancel\tsink_name={noiro_aec.AEC_SINK_NAME} aec_args={noiro_aec.AEC_ARGS}\n",
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if args[:1] == ["unload-module"] and args[1] == "99":
+            state["stale_mod"] = False
+            state["loaded"] = False
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if args[:3] == ["list", "short", "sinks"]:
+            lines = "64\torig_sink\tPipeWire\ts16le 2ch 48000Hz\tRUNNING\n"
+            if state["loaded"] or state["stale_mod"]:
+                lines += f"70\t{noiro_aec.AEC_SINK_NAME}\tPipeWire\tfloat32le 1ch 48000Hz\tIDLE\n"
+            return SimpleNamespace(returncode=0, stdout=lines, stderr="")
+        if args[:3] == ["list", "short", "sources"]:
+            lines = "67\torig_source\tPipeWire\ts16le 2ch 48000Hz\tRUNNING\n"
+            if state["loaded"] or state["stale_mod"]:
+                lines += f"71\t{noiro_aec.AEC_SOURCE_NAME}\tPipeWire\tfloat32le 1ch 48000Hz\tIDLE\n"
+            return SimpleNamespace(returncode=0, stdout=lines, stderr="")
+        if args[:2] == ["load-module", "module-echo-cancel"]:
+            state["loaded"] = True
+            state["default_sink"] = noiro_aec.AEC_SINK_NAME
+            state["default_source"] = noiro_aec.AEC_SOURCE_NAME
+            return SimpleNamespace(returncode=0, stdout="42\n", stderr="")
+        if args[:1] == ["set-default-sink"]:
+            state["default_sink"] = args[1]
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if args[:1] == ["set-default-source"]:
+            state["default_source"] = args[1]
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="unsupported")
+
+    pa_refreshed = {"count": 0}
+
+    def fake_query_devices():
+        if pa_refreshed["count"] == 0:
+            return [{"name": "default", "max_input_channels": 2, "max_output_channels": 2}]
+        return [
+            {"name": "default", "max_input_channels": 2, "max_output_channels": 2},
+            {"name": noiro_aec.AEC_SINK_NAME, "max_input_channels": 0, "max_output_channels": 1},
+            {"name": noiro_aec.AEC_SOURCE_NAME, "max_input_channels": 1, "max_output_channels": 0},
+        ]
+
+    monkeypatch.setattr(noiro_aec, "_pactl_run", fake_pactl)
+    monkeypatch.setattr(sd, "query_devices", fake_query_devices)
+    monkeypatch.setattr(sd, "_terminate", lambda: None, raising=False)
+    monkeypatch.setattr(sd, "_initialize", lambda: pa_refreshed.__setitem__("count", pa_refreshed["count"] + 1), raising=False)
+
+    res = noiro_aec.ensure_anubis_aec()
+    assert res.active is True
+    assert res.output_device == 1
+    assert res.input_device == 2
+    assert state["default_sink"] == "orig_sink"
+    assert state["default_source"] == "orig_source"
+    assert ["set-default-sink", "orig_sink"] in state["calls"]
+    assert ["set-default-source", "orig_source"] in state["calls"]
+
+    # Stale module args (e.g. noise_suppression=1) must be unloaded and reloaded with current AEC_ARGS
+    state["stale_mod"] = True
+    state["loaded"] = False
+    state["calls"].clear()
+    res2 = noiro_aec.ensure_anubis_aec()
+    assert res2.active is True
+    assert ["unload-module", "99"] in state["calls"]
+    assert any(
+        c[:2] == ["load-module", "module-echo-cancel"] and f"aec_args={noiro_aec.AEC_ARGS}" in c
+        for c in state["calls"]
+    )
+    assert state["default_sink"] == "orig_sink"
+    assert state["default_source"] == "orig_source"
+
+
+def test_noiro_vad_default_hangover_preserves_mid_sentence_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    from core.noiro_stt import NoiroVoiceVAD
+
+    monkeypatch.delenv("NOIRO_VAD_HANGOVER_MS", raising=False)
+    vad = NoiroVoiceVAD(pre_roll_frames=2, min_utterance_samples=4096, use_silero=False)
+    assert vad.hangover_frames == 23
+
+    t = np.arange(1024, dtype=np.float32) / 16000.0
+    speech = (1500.0 * np.sin(2.0 * np.pi * 300.0 * t)).astype(np.int16)
+    quiet = np.full(1024, 10, dtype=np.int16)
+
+    for _ in range(4):
+        assert vad.process_frame(speech) is None
+    # Mid-sentence ~768ms pause (12 frames) must keep accumulating
+    for _ in range(12):
+        assert vad.process_frame(quiet) is None
+    assert vad._in_speech is True
+
+    # Resume talking, then complete full 23-frame silence hangover
+    for _ in range(3):
+        assert vad.process_frame(speech) is None
+
+    emitted = None
+    for _ in range(24):
+        res = vad.process_frame(quiet)
+        if res is not None:
+            emitted = res
+            break
+    assert emitted is not None
+    assert len(emitted) >= 20 * 1024
+
+
+def test_noiro_stt_filters_low_confidence_or_non_speech_even_when_boosted(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    from core.noiro_stt import NoiroSTTEngine
+
+    engine = NoiroSTTEngine()
+    monkeypatch.setattr(engine, "warmup", lambda: True)
+
+    fake_segments = [
+        SimpleNamespace(text="Into weeks.", no_speech_prob=0.72, avg_logprob=-0.4, compression_ratio=1.1),
+        SimpleNamespace(text="Hmm", no_speech_prob=0.45, avg_logprob=-1.35, compression_ratio=1.1),
+        SimpleNamespace(text="Actual clear sentence.", no_speech_prob=0.10, avg_logprob=-0.25, compression_ratio=1.2),
+    ]
+    engine._model = SimpleNamespace(transcribe=lambda *a, **kw: (iter(fake_segments), None))
+
+    # Boosted audio peak >= 0.25 must still drop high no_speech / low avg_logprob segments
+    loud_audio = np.full(8000, 0.25, dtype=np.float32)
+    assert engine.transcribe(loud_audio) == "Actual clear sentence."
+
+    # Exact hallucination on low AC RMS noise drops cleanly even when DC/peak is high
+    engine._model = SimpleNamespace(
+        transcribe=lambda *a, **kw: (
+            iter([SimpleNamespace(text="Bye.", no_speech_prob=0.20, avg_logprob=-0.5, compression_ratio=1.0)]),
+            None,
+        )
+    )
+    assert engine.transcribe(loud_audio) == ""
+
+
+def test_jarvis_live_drops_in_flight_utterance_when_hidden_before_transcribe_returns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+
+    logged: list[str] = []
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: logged.append(txt),
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    jl.set_persona("noiro")
+    jl._capture_desired = True
+
+    def fake_transcribe(_audio):
+        jl._set_audio_capture_enabled(False)
+        return "Phantom words after hide."
+
+    monkeypatch.setattr(anubis_main.noiro_stt, "transcribe", fake_transcribe)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "chat_multi_turn",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Post-hide utterance must not query LLM")),
+    )
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "chat_multi_turn_stream",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Post-hide utterance must not query LLM")),
+    )
+
+    jl._handle_noiro_voice_utterance(np.zeros(4800, dtype=np.float32))
+    assert not any("Phantom words" in entry for entry in logged)
+
+
+def test_noiro_vad_aec_barge_in_ignores_startup_spike_and_interrupts_soft_user_voice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+    from core.noiro_stt import NoiroVoiceVAD
+
+    vad = NoiroVoiceVAD(use_silero=True, min_utterance_samples=4096, min_voiced_frames=4, hangover_frames=3)
+    vad.begin_playback_barge_in()
+
+    t = np.arange(1024, dtype=np.float32) / 16000.0
+    # Startup spike ~880 AC RMS must NOT latch max bleed
+    spike_frame = (1250.0 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.int16)
+    echo_frame = (170.0 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.int16)
+    user_frame = (430.0 * np.sin(2.0 * np.pi * 320.0 * t)).astype(np.int16)  # ~304 RMS
+
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.25)
+    assert vad.process_playback_frame(spike_frame, playback_rms=0.12, aec_active=True) is False
+    assert vad.process_playback_frame(spike_frame, playback_rms=0.12, aec_active=True) is False
+
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.15)
+    for _ in range(4):
+        assert vad.process_playback_frame(echo_frame, playback_rms=0.18, aec_active=True) is False
+    assert vad._bleed_rms <= 250.0
+
+    # Normal user speech ~300 RMS with prob=0.72 must trigger on hit #2 with min_voiced_frames satisfied
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.72)
+    assert vad.process_playback_frame(user_frame, playback_rms=0.18, aec_active=True) is False
+    assert vad.process_playback_frame(user_frame, playback_rms=0.18, aec_active=True) is True
+    assert vad.is_in_speech is True
+    assert vad._voiced_frames >= vad.min_voiced_frames
+
+    # Silence after short barge-in must finalize cleanly rather than discarding
+    quiet = np.full(1024, 5, dtype=np.int16)
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.05)
+    emitted = None
+    for _ in range(4):
+        res = vad.process_frame(quiet)
+        if res is not None:
+            emitted = res
+            break
+    assert emitted is not None
+
+
+def test_jarvis_live_thinking_reiteration_merges_pending_user_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+
+    logged: list[str] = []
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: logged.append(txt),
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "is_available", lambda: False)
+    jl.set_persona("noiro")
+    jl._capture_desired = True
+
+    seen_prompts: list[str] = []
+    call_idx = {"n": 0}
+
+    def fake_chat(msgs, **kw):
+        call_idx["n"] += 1
+        prompt = msgs[-1]["content"]
+        seen_prompts.append(prompt)
+        if call_idx["n"] == 1:
+            # Simulate user starting to reiterate during THINKING before Noiro replies
+            jl.interrupt_noiro(preserve_vad=True)
+            return ("polite_cold", "")
+        return ("polite_cold", f"Answered: {prompt}")
+
+    transcripts = iter(["Tell me about batteries.", "I mean lithium ion."])
+    monkeypatch.setattr(anubis_main.noiro_stt, "transcribe", lambda audio: next(transcripts))
+    monkeypatch.setattr(anubis_main.noiro_client, "chat_multi_turn", fake_chat)
+
+    jl._handle_noiro_voice_utterance(np.zeros(4800, dtype=np.float32))
+    assert jl._noiro_pending_user_prefix == "Tell me about batteries."
+
+    jl._handle_noiro_voice_utterance(np.zeros(4800, dtype=np.float32))
+    assert seen_prompts[-1] == "Tell me about batteries. I mean lithium ion."
+    assert jl._noiro_pending_user_prefix == ""
+
+    # Stop command also clears pending prefix cleanly
+    jl._noiro_pending_user_prefix = "Leftover prefix"
+    jl._noiro_pending_user_ts = time.monotonic()
+    monkeypatch.setattr(anubis_main.noiro_stt, "transcribe", lambda audio: "Stop.")
+    jl._handle_noiro_voice_utterance(np.zeros(4800, dtype=np.float32))
+    assert jl._noiro_pending_user_prefix == ""

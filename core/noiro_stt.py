@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import threading
 from collections import deque
@@ -30,6 +31,13 @@ _HALLUCINATION_EXACT = frozenset({
     "thanks",
     "you",
     "you.",
+    "bye",
+    "bye.",
+    "hmm",
+    "hmm.",
+    "uh",
+    "um",
+    "...",
 })
 
 
@@ -40,10 +48,10 @@ class NoiroVoiceVAD:
         self,
         sample_rate: int = 16000,
         pre_roll_frames: int = 5,
-        hangover_frames: int = 7,
+        hangover_frames: int | None = None,
         min_speech_rms: float = 160.0,
         noise_multiplier: float = 2.5,
-        min_utterance_samples: int = 4800,
+        min_utterance_samples: int = 8000,
         max_utterance_samples: int = 16000 * 15,
         use_silero: bool = True,
         start_threshold: float = 0.60,
@@ -52,7 +60,14 @@ class NoiroVoiceVAD:
     ) -> None:
         self.sample_rate = int(sample_rate)
         self.pre_roll_frames = max(1, int(pre_roll_frames))
-        self.hangover_frames = max(1, int(hangover_frames))
+        if hangover_frames is None:
+            try:
+                hangover_ms = float(os.getenv("NOIRO_VAD_HANGOVER_MS", "1500"))
+            except Exception:
+                hangover_ms = 1500.0
+            self.hangover_frames = max(8, min(40, round(hangover_ms / 64.0)))
+        else:
+            self.hangover_frames = max(1, int(hangover_frames))
         self.min_speech_rms = float(min_speech_rms)
         self.noise_multiplier = float(noise_multiplier)
         self.min_utterance_samples = int(min_utterance_samples)
@@ -70,6 +85,13 @@ class NoiroVoiceVAD:
         self._in_speech = False
         self._hangover = 0
 
+        self._barge_preroll: deque[np.ndarray] = deque(maxlen=8)
+        self._barge_frames = 0
+        self._active_bleed_frames = 0
+        self._barge_hits = 0
+        self._bleed_rms = 0.0
+
+        self._state_lock = threading.Lock()
         self._silero_lock = threading.Lock()
         self._silero_sess: Any = None
         self._silero_failed = False
@@ -96,15 +118,124 @@ class NoiroVoiceVAD:
                 return False
 
     def reset(self) -> None:
+        with self._state_lock:
+            self._reset_locked()
+
+    @property
+    def is_in_speech(self) -> bool:
+        with self._state_lock:
+            return self._in_speech
+
+    def _reset_locked(self) -> None:
         self._pre_roll.clear()
         self._utterance_chunks.clear()
         self._utterance_samples = 0
         self._voiced_frames = 0
         self._in_speech = False
         self._hangover = 0
+        self._barge_preroll.clear()
+        self._barge_frames = 0
+        self._active_bleed_frames = 0
+        self._barge_hits = 0
+        self._bleed_rms = 0.0
         self._silero_h.fill(0.0)
         self._silero_c.fill(0.0)
         self._silero_ctx.fill(0.0)
+
+    def begin_playback_barge_in(self) -> None:
+        """Resets adaptive bleed calibration and Silero RNN state when Noiro starts speaking."""
+        with self._state_lock:
+            self._barge_preroll.clear()
+            self._barge_frames = 0
+            self._active_bleed_frames = 0
+            self._barge_hits = 0
+            self._bleed_rms = 0.0
+            self._silero_h.fill(0.0)
+            self._silero_c.fill(0.0)
+            self._silero_ctx.fill(0.0)
+
+    def process_playback_frame(
+        self,
+        frame_int16: np.ndarray,
+        playback_rms: float = 0.0,
+        aec_active: bool = False,
+    ) -> bool:
+        """Adaptive echo-aware barge-in detector; returns True and preserves speech pre-roll on user interrupt."""
+        frame = np.asarray(frame_int16, dtype=np.int16).reshape(-1)
+        if frame.size == 0:
+            return False
+
+        with self._state_lock:
+            self._barge_preroll.append(frame.copy())
+            self._barge_frames += 1
+
+            mic_rms = self.compute_ac_rms(frame)
+            prob = self._score_silero(frame)
+            speaker_active = float(playback_rms) > 0.015
+
+            # Calibrate speaker bleed baseline without letting AEC startup transients latch
+            if aec_active:
+                conv_step = self._barge_frames
+                if speaker_active:
+                    self._active_bleed_frames += 1
+                    conv_step = self._active_bleed_frames
+                if (speaker_active and self._active_bleed_frames <= 4) or (
+                    not speaker_active and self._barge_frames <= 4
+                ):
+                    if conv_step >= 3:
+                        if self._bleed_rms <= 0.0:
+                            self._bleed_rms = min(250.0, mic_rms)
+                        else:
+                            self._bleed_rms = min(250.0, 0.70 * self._bleed_rms + 0.30 * mic_rms)
+                    return False
+
+                if prob is None or prob < 0.45:
+                    self._bleed_rms = min(250.0, 0.85 * self._bleed_rms + 0.15 * mic_rms)
+
+                rms_thresh = max(180.0, self._bleed_rms * 1.45)
+                prob_thresh = 0.62
+                needed_hits = 2
+            else:
+                if speaker_active:
+                    self._active_bleed_frames += 1
+                    if self._active_bleed_frames <= 5:
+                        self._bleed_rms = max(self._bleed_rms, mic_rms)
+                        return False
+                elif self._barge_frames <= 5:
+                    self._bleed_rms = max(self._bleed_rms, mic_rms)
+                    return False
+
+                if prob is None or prob < 0.72 or mic_rms <= self._bleed_rms * 1.45:
+                    if mic_rms > self._bleed_rms:
+                        self._bleed_rms = 0.65 * self._bleed_rms + 0.35 * mic_rms
+                    else:
+                        self._bleed_rms = 0.95 * self._bleed_rms + 0.05 * mic_rms
+
+                rms_thresh = max(1200.0, self._bleed_rms * 2.5)
+                prob_thresh = 0.82
+                needed_hits = 4
+
+            if prob is not None:
+                is_user_interrupt = (prob >= prob_thresh) and (mic_rms >= rms_thresh)
+            else:
+                is_user_interrupt = mic_rms >= rms_thresh
+
+            if is_user_interrupt:
+                self._barge_hits += 1
+            else:
+                self._barge_hits = max(0, self._barge_hits - 1)
+
+            if self._barge_hits >= needed_hits:
+                self._utterance_chunks = list(self._barge_preroll)
+                self._utterance_samples = sum(c.size for c in self._utterance_chunks)
+                self._voiced_frames = max(self._barge_hits, self.min_voiced_frames)
+                self._in_speech = True
+                self._hangover = self.hangover_frames
+                self._pre_roll.clear()
+                self._barge_preroll.clear()
+                self._barge_hits = 0
+                return True
+            return False
 
     def _score_silero(self, frame_int16: np.ndarray) -> float | None:
         if not self.use_silero or not self.warmup():
@@ -141,10 +272,10 @@ class NoiroVoiceVAD:
             or self._utterance_samples < self.min_utterance_samples
             or self._voiced_frames < self.min_voiced_frames
         ):
-            self.reset()
+            self._reset_locked()
             return None
         combined = np.concatenate(self._utterance_chunks).astype(np.float32) / 32768.0
-        self.reset()
+        self._reset_locked()
         return np.clip(combined, -1.0, 1.0)
 
     def process_frame(self, frame_int16: np.ndarray) -> np.ndarray | None:
@@ -152,40 +283,41 @@ class NoiroVoiceVAD:
         if frame.size == 0:
             return None
 
-        prob = self._score_silero(frame)
-        if prob is not None:
-            thresh = self.end_threshold if self._in_speech else self.start_threshold
-            is_voiced = prob >= thresh
-            rms = 0.0
-        else:
-            rms = self.compute_ac_rms(frame)
-            speech_thresh = max(self.min_speech_rms, self._noise_rms * self.noise_multiplier)
-            is_voiced = rms >= speech_thresh
+        with self._state_lock:
+            prob = self._score_silero(frame)
+            if prob is not None:
+                thresh = self.end_threshold if self._in_speech else self.start_threshold
+                is_voiced = prob >= thresh
+                rms = 0.0
+            else:
+                rms = self.compute_ac_rms(frame)
+                speech_thresh = max(self.min_speech_rms, self._noise_rms * self.noise_multiplier)
+                is_voiced = rms >= speech_thresh
 
-        if not self._in_speech:
-            self._pre_roll.append(frame.copy())
+            if not self._in_speech:
+                self._pre_roll.append(frame.copy())
+                if is_voiced:
+                    self._in_speech = True
+                    self._voiced_frames = 1
+                    self._hangover = self.hangover_frames
+                    self._utterance_chunks = list(self._pre_roll)
+                    self._utterance_samples = sum(c.size for c in self._utterance_chunks)
+                    self._pre_roll.clear()
+                elif prob is None:
+                    self._noise_rms = min(1500.0, max(15.0, 0.96 * self._noise_rms + 0.04 * rms))
+                return None
+
+            self._utterance_chunks.append(frame.copy())
+            self._utterance_samples += frame.size
             if is_voiced:
-                self._in_speech = True
-                self._voiced_frames = 1
+                self._voiced_frames += 1
                 self._hangover = self.hangover_frames
-                self._utterance_chunks = list(self._pre_roll)
-                self._utterance_samples = sum(c.size for c in self._utterance_chunks)
-                self._pre_roll.clear()
-            elif prob is None:
-                self._noise_rms = min(1500.0, max(15.0, 0.96 * self._noise_rms + 0.04 * rms))
+            else:
+                self._hangover -= 1
+
+            if self._hangover <= 0 or self._utterance_samples >= self.max_utterance_samples:
+                return self._finalize_utterance()
             return None
-
-        self._utterance_chunks.append(frame.copy())
-        self._utterance_samples += frame.size
-        if is_voiced:
-            self._voiced_frames += 1
-            self._hangover = self.hangover_frames
-        else:
-            self._hangover -= 1
-
-        if self._hangover <= 0 or self._utterance_samples >= self.max_utterance_samples:
-            return self._finalize_utterance()
-        return None
 
 
 class NoiroSTTEngine:
@@ -228,29 +360,37 @@ class NoiroSTTEngine:
         if not self.warmup():
             return ""
 
-        peak = float(np.max(np.abs(audio)))
+        clip_rms = float(np.sqrt(np.mean((audio - float(np.mean(audio))) ** 2)))
         segments, _ = self._model.transcribe(
             audio,
             language="en",
-            beam_size=1,
+            beam_size=3,
             vad_filter=False,
             condition_on_previous_text=False,
-            initial_prompt="Noiro, Orion, abliterated mode, unfiltered mode, stock analysis.",
+            initial_prompt="Noiro, Orion, stop, back to Orion.",
         )
         kept: list[str] = []
+        max_no_speech = 0.0
         for seg in segments:
             text = (getattr(seg, "text", "") or "").strip()
             no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+            avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+            comp_ratio = float(getattr(seg, "compression_ratio", 1.0) or 1.0)
             if not text:
                 continue
-            if no_speech > 0.78 and peak < 0.06:
+            if no_speech > 0.65:
                 continue
+            if avg_logprob < -1.15 and no_speech > 0.35:
+                continue
+            if comp_ratio > 2.4:
+                continue
+            max_no_speech = max(max_no_speech, no_speech)
             kept.append(text)
 
         transcript = " ".join(kept).strip()
         if not transcript:
             return ""
-        if transcript.lower() in _HALLUCINATION_EXACT and peak < 0.08:
+        if transcript.lower() in _HALLUCINATION_EXACT and (clip_rms < 0.03 or max_no_speech > 0.40):
             return ""
         return transcript
 

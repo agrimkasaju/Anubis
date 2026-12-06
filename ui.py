@@ -1038,6 +1038,7 @@ class MainWindow(QMainWindow):
 
         self.on_text_command = None
         self.on_persona_toggle = None
+        self.on_interrupt = None
         self._persona = "orion"
         self._muted = False
         self._current_file: str | None = None
@@ -1133,6 +1134,9 @@ class MainWindow(QMainWindow):
         )
 
     def _on_visage_clicked(self):
+        if self._persona == "noiro" and self.hud.speaking and self.on_interrupt:
+            self.on_interrupt()
+            return
         if not self._hud_expanded:
             self.set_hud_expanded(True)
         else:
@@ -1301,6 +1305,9 @@ class MainWindow(QMainWindow):
             self.showFullScreen()
 
     def _handle_escape(self):
+        if self._persona == "noiro" and self.hud.speaking and self.on_interrupt:
+            self.on_interrupt()
+            return
         if self.isFullScreen() or self.isMaximized():
             if getattr(self, '_maximized_from_compact', False) or not self._hud_expanded:
                 self._maximized_from_compact = False
@@ -1803,6 +1810,14 @@ class JarvisUI:
     @on_persona_toggle.setter
     def on_persona_toggle(self, cb):
         self._win.on_persona_toggle = cb
+
+    @property
+    def on_interrupt(self):
+        return self._win.on_interrupt
+
+    @on_interrupt.setter
+    def on_interrupt(self, cb):
+        self._win.on_interrupt = cb
 
     @property
     def persona(self) -> str:

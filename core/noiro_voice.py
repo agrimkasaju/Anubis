@@ -252,6 +252,11 @@ class NoiroVoiceEngine:
         self._kokoro: Any = None
         self._blends: dict[str, np.ndarray] = {}
         self.active_provider: str = ""
+        self.current_playback_rms: float = 0.0
+        self.output_device: int | str | None = None
+
+    def set_output_device(self, device: int | str | None) -> None:
+        self.output_device = device
 
     def is_available(self) -> bool:
         return (
@@ -383,6 +388,7 @@ class NoiroVoiceEngine:
         items: Iterable[tuple[str, str]],
         on_start: Callable[[], None] | None = None,
         on_end: Callable[[], None] | None = None,
+        abort_event: threading.Event | None = None,
     ) -> bool:
         """Pipelined synthesis + playback overlapping Sentence N+1 gen with Sentence N audio."""
         if not self.warmup():
@@ -398,18 +404,21 @@ class NoiroVoiceEngine:
             pcm_queue: queue.Queue[tuple[np.ndarray, int] | None] = queue.Queue(maxsize=4)
             prod_err: list[BaseException | None] = [None]
 
+            def _is_aborted() -> bool:
+                return self._abort_event.is_set() or (abort_event is not None and abort_event.is_set())
+
             def _producer() -> None:
                 try:
                     for raw_mood, sentence in items:
-                        if self._abort_event.is_set():
+                        if _is_aborted():
                             break
                         for sub in split_sentences(sentence):
-                            if self._abort_event.is_set():
+                            if _is_aborted():
                                 break
                             pcm, sr = self._synthesize_chunk_pcm(sub, raw_mood)
                             if pcm.size == 0:
                                 continue
-                            while not self._abort_event.is_set():
+                            while not _is_aborted():
                                 try:
                                     pcm_queue.put((pcm, sr), timeout=0.05)
                                     break
@@ -423,7 +432,7 @@ class NoiroVoiceEngine:
                             pcm_queue.put(None, timeout=0.05)
                             break
                         except queue.Full:
-                            if self._abort_event.is_set():
+                            if _is_aborted():
                                 try:
                                     pcm_queue.get_nowait()
                                 except queue.Empty:
@@ -434,42 +443,71 @@ class NoiroVoiceEngine:
             try:
                 import sounddevice as sd
 
-                while True:
-                    item = pcm_queue.get()
+                while not _is_aborted():
+                    try:
+                        item = pcm_queue.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
                     if item is None:
                         break
                     pcm, sr = item
-                    if self._abort_event.is_set():
-                        continue
+                    if _is_aborted():
+                        break
                     if stream is None:
-                        stream = sd.OutputStream(
-                            samplerate=sr,
-                            channels=1,
-                            dtype="float32",
-                            blocksize=STREAM_BLOCK_SAMPLES,
-                        )
-                        stream.start()
+                        try:
+                            stream = sd.OutputStream(
+                                samplerate=sr,
+                                channels=1,
+                                dtype="float32",
+                                blocksize=STREAM_BLOCK_SAMPLES,
+                                device=self.output_device,
+                            )
+                            stream.start()
+                        except Exception as dev_exc:
+                            if self.output_device is None:
+                                raise
+                            if stream is not None:
+                                try:
+                                    stream.close()
+                                except Exception:
+                                    pass
+                                stream = None
+                            print(
+                                f"[NOIRO VOICE] ⚠️ AEC output device unavailable ({dev_exc}), falling back to default"
+                            )
+                            self.output_device = None
+                            stream = sd.OutputStream(
+                                samplerate=sr,
+                                channels=1,
+                                dtype="float32",
+                                blocksize=STREAM_BLOCK_SAMPLES,
+                            )
+                            stream.start()
                     if not started:
                         started = True
                         if on_start:
                             on_start()
 
                     for pos in range(0, pcm.size, STREAM_BLOCK_SAMPLES):
-                        if self._abort_event.is_set():
+                        if _is_aborted():
                             break
                         block = np.ascontiguousarray(pcm[pos : pos + STREAM_BLOCK_SAMPLES].reshape(-1, 1))
+                        self.current_playback_rms = float(np.sqrt(np.mean(block * block)))
                         stream.write(block)
+                    self.current_playback_rms = 0.0
 
+                aborted = _is_aborted()
                 prod_thread.join(timeout=1.0)
                 if prod_err[0] is not None:
                     raise prod_err[0]
-                return started and not self._abort_event.is_set()
+                return started and not aborted
             except Exception as exc:
                 if type(exc).__name__ == "NoiroOfflineError":
                     raise
                 print(f"[NOIRO VOICE] ⚠️ Playback failed: {exc}")
                 return False
             finally:
+                self.current_playback_rms = 0.0
                 self._abort_event.set()
                 prod_thread.join(timeout=1.0)
                 if stream is not None:

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -92,6 +93,84 @@ _ENTER_NOIRO_TRAIL_RE = re.compile(
 )
 
 
+_NOIRO_STOP_EXACT = frozenset({
+    "stop",
+    "okay stop",
+    "ok stop",
+    "stop talking",
+    "stop speaking",
+    "quiet",
+    "be quiet",
+    "shut up",
+    "hold on",
+    "cancel",
+    "nevermind",
+    "never mind",
+    "enough",
+})
+
+
+_NOIRO_STOP_NEG_RE = re.compile(
+    r"\b(?:dont|do\s+not|never\s+stop|how|what|why|when|where|who|sign|signs|mean|means|work|works)\b"
+)
+_NOIRO_STOP_CMD_RE = re.compile(
+    r"^(?:hey\s+|ok(?:ay)?\s+|noiro\s+|wait\s+|please\s+|just\s+|and\s+|let'?s\s+(?:go\s+and\s+)?)*?"
+    r"(?:stop(?:\s+(?:it|talking|speaking|now|please))?|shut\s+up|be\s+quiet|quiet|hold\s+on|pause|"
+    r"cancel|never\s*mind|enough|silence)(?:\s+(?:noiro|please|now))?$"
+)
+_NOIRO_STOP_TAIL_RE = re.compile(
+    r"\b(?:and\s+stop|stop\s+talking|stop\s+speaking|stop\s+it|shut\s+up|be\s+quiet|hold\s+on)$"
+)
+
+
+def is_noiro_stop_command(text: str) -> bool:
+    """Returns True for short interruption/silence phrases that should halt playback without hitting LLM."""
+    norm = re.sub(r"[^a-z0-9\s]", "", (text or "").strip().lower())
+    norm = re.sub(r"\s+", " ", norm).strip()
+    if not norm:
+        return False
+    if norm in _NOIRO_STOP_EXACT:
+        return True
+    words = norm.split()
+    if not (1 <= len(words) <= 5):
+        return False
+    if _NOIRO_STOP_NEG_RE.search(norm):
+        return False
+    return bool(_NOIRO_STOP_CMD_RE.match(norm) or _NOIRO_STOP_TAIL_RE.search(norm))
+
+
+def is_noiro_self_echo(transcript: str, spoken_text: str) -> bool:
+    """Detects short transcripts likely picked up from Noiro's own speaker output."""
+    if not transcript or not spoken_text:
+        return False
+    if is_noiro_stop_command(transcript) or detect_persona_switch(transcript) is not None:
+        return False
+
+    t_words = re.findall(r"[a-z0-9]+", transcript.lower())
+    s_words = re.findall(r"[a-z0-9]+", spoken_text.lower())
+    if not t_words or not s_words or len(t_words) > 8:
+        return False
+
+    if len(t_words) <= len(s_words) and any(
+        s_words[i : i + len(t_words)] == t_words
+        for i in range(len(s_words) - len(t_words) + 1)
+    ):
+        return True
+
+    s_set = set(s_words)
+    if len(t_words) == 1:
+        word = t_words[0]
+        if word in s_set:
+            return True
+        if len(word) >= 5:
+            prefix = word[:5]
+            return any(len(w) >= 5 and w[:5] == prefix for w in s_set)
+        return False
+
+    overlap = sum(1 for w in t_words if w in s_set) / len(t_words)
+    return overlap >= 0.75
+
+
 def detect_persona_switch(text: str) -> str | None:
     """Detects natural-language or slash triggers to switch between 'orion' and 'noiro'."""
     raw = (text or "").strip().lower()
@@ -153,6 +232,17 @@ def load_noiro_config() -> dict[str, str]:
         or DEFAULT_NOIRO_API_KEY
     ).strip() or DEFAULT_NOIRO_API_KEY
     return {"url": url, "model": model, "api_key": api_key}
+
+
+def get_noiro_voice_max_tokens() -> int:
+    """Resolves configurable voice stream token budget (env -> api_keys.json -> 256)."""
+    cfg = _read_api_keys_file()
+    raw = os.getenv("NOIRO_VOICE_MAX_TOKENS") or cfg.get("noiro_voice_max_tokens") or 256
+    try:
+        val = int(raw)
+    except Exception:
+        val = 256
+    return max(64, min(1024, val))
 
 
 def load_noiro_prompt() -> str:
@@ -232,7 +322,7 @@ class NoiroClient:
         messages: list[dict[str, str]],
         system_prompt: str | None = None,
         max_tokens: int = 1024,
-        temperature: float = 0.7,
+        temperature: float = 0.65,
         stream: bool = False,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         cfg = load_noiro_config()
@@ -258,12 +348,10 @@ class NoiroClient:
             "messages": payload_messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
-            "top_p": 0.9,
+            "top_p": 0.85,
             "min_p": 0.05,
-            "repeat_penalty": 1.15,
-            "repeat_last_n": 128,
-            "presence_penalty": 0.5,
-            "frequency_penalty": 0.25,
+            "repeat_penalty": 1.05,
+            "repeat_last_n": 64,
             "reasoning_effort": "none",
             "reasoning_format": "none",
             "chat_template_kwargs": {"enable_thinking": False},
@@ -279,7 +367,7 @@ class NoiroClient:
         messages: list[dict[str, str]],
         system_prompt: str | None = None,
         max_tokens: int = 1024,
-        temperature: float = 0.7,
+        temperature: float = 0.65,
         timeout: float = 45.0,
     ) -> tuple[str, str]:
         endpoint, headers, payload = self._build_chat_request(
@@ -322,15 +410,17 @@ class NoiroClient:
         self,
         messages: list[dict[str, str]],
         system_prompt: str | None = None,
-        max_tokens: int = 256,
-        temperature: float = 0.7,
+        max_tokens: int | None = None,
+        temperature: float = 0.65,
         timeout: float = 45.0,
+        abort_event: threading.Event | None = None,
     ) -> Iterator[tuple[str, str]]:
         """Streams Noiro sentences over SSE, stripping <think>, parsing [MOOD: ...], and breaking repetition loops."""
+        resolved_max = get_noiro_voice_max_tokens() if max_tokens is None else int(max_tokens)
         endpoint, headers, payload = self._build_chat_request(
             messages,
             system_prompt=system_prompt,
-            max_tokens=max_tokens,
+            max_tokens=resolved_max,
             temperature=temperature,
             stream=True,
         )
@@ -356,6 +446,8 @@ class NoiroClient:
                         f"Local Noiro server returned HTTP {resp.status_code}."
                     )
                 for line in resp.iter_lines():
+                    if abort_event is not None and abort_event.is_set():
+                        break
                     if not line or not line.startswith("data:"):
                         continue
                     data_str = line[5:].strip()
@@ -430,6 +522,16 @@ class NoiroClient:
                             if m_nl:
                                 sent = m_nl.group(1).strip()
                                 rest = m_nl.group(2)
+                            elif len(text_buf) >= 260:
+                                cut = max(
+                                    text_buf.rfind(", ", 0, 260),
+                                    text_buf.rfind("; ", 0, 260),
+                                )
+                                if cut < 80:
+                                    cut = text_buf.rfind(" ", 0, 260)
+                                if cut >= 40:
+                                    sent = text_buf[:cut].strip(" ,;")
+                                    rest = text_buf[cut:].lstrip(" ,;")
 
                         if not sent:
                             break
@@ -446,7 +548,8 @@ class NoiroClient:
                     if loop_broken:
                         break
 
-            if not loop_broken:
+            was_aborted = bool(abort_event is not None and abort_event.is_set())
+            if not loop_broken and not was_aborted:
                 tail_raw = (raw_buf + text_buf).strip()
                 if tail_raw:
                     if not (think_resolved and mood_resolved):
@@ -459,7 +562,7 @@ class NoiroClient:
                             yielded_any = True
                             yield mood, tail_clean
 
-            if not yielded_any:
+            if not yielded_any and not was_aborted:
                 raise NoiroOfflineError("Local Noiro server returned an empty response.")
         except NoiroOfflineError:
             raise
