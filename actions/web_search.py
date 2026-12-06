@@ -59,11 +59,17 @@ def _ddg_search(query: str, max_results: int = 6) -> list[dict]:
     except ImportError:
         from duckduckgo_search import DDGS
 
-    results = []
-    def _execute_search(q: str):
+    def _execute_search(q: str, backend: str | None = None) -> list[dict]:
         found = []
         with DDGS() as ddgs:
-            for r in ddgs.text(q, max_results=max_results):
+            if backend:
+                try:
+                    raw_iter = ddgs.text(q, max_results=max_results, backend=backend)
+                except TypeError:
+                    raw_iter = ddgs.text(q, max_results=max_results)
+            else:
+                raw_iter = ddgs.text(q, max_results=max_results)
+            for r in raw_iter or []:
                 found.append({
                     "title":   r.get("title",  ""),
                     "snippet": r.get("body",   ""),
@@ -71,18 +77,25 @@ def _ddg_search(query: str, max_results: int = 6) -> list[dict]:
                 })
         return found
 
-    try:
-        results = _execute_search(query)
-    except Exception as e:
-        print(f"[WebSearch] Primary DDG search for {query!r} failed: {e}")
-        simplified = re.sub(r'["\':?!@#$%^&*()]', ' ', query).strip()
-        simplified = " ".join(simplified.split()[:8])
-        if simplified and simplified.lower() != query.lower():
-            try:
-                results = _execute_search(simplified)
-                print(f"[WebSearch] Fallback search for {simplified!r} retrieved {len(results)} results.")
-            except Exception as e2:
-                print(f"[WebSearch] Fallback search failed: {e2}")
+    results: list[dict] = []
+    for backend in (None, "html", "lite"):
+        try:
+            results = _execute_search(query, backend=backend)
+        except Exception as e:
+            label = backend or "default"
+            print(f"[WebSearch] DDG search ({label}) for {query!r} failed: {e}")
+            results = []
+        if results:
+            return results
+
+    simplified = re.sub(r'["\':?!@#$%^&*()]', ' ', query).strip()
+    simplified = " ".join(simplified.split()[:8])
+    if simplified and simplified.lower() != query.lower():
+        try:
+            results = _execute_search(simplified)
+            print(f"[WebSearch] Fallback search for {simplified!r} retrieved {len(results)} results.")
+        except Exception as e2:
+            print(f"[WebSearch] Fallback search failed: {e2}")
 
     return results
 
