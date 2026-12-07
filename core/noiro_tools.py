@@ -940,6 +940,7 @@ def _clean_live_search_query(raw_msg: str) -> str:
         r"^(?:(?:hey\s+)?(?:noiro|orion)[,\s]+|"
         r"(?:can|could|would|will)\s+you\s+|"
         r"please\s+|"
+        r"so\s+|"
         r"tell\s+me(?:\s+(?:about|any))?\s+|"
         r"how\s+(?:does|do)\s+|"
         r"what\s+do\s+you\s+think\s+about\s+|"

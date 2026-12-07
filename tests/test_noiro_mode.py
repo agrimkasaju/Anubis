@@ -3144,3 +3144,167 @@ def test_noiro_google_images_direct_url_and_wrong_url_rejection_breaks_loop(
     jl._handle_noiro_desktop_text("Okay, can you pull that up?", speak_reply=False)
     assert opened == [cat_url]
     assert "https://images.google.com/" not in opened
+
+
+def test_noiro_aec_preimport_node_provisioning_before_portaudio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core import noiro_aec as na
+    from core import noiro_tools as nt
+
+    monkeypatch.setattr(na.sys, "platform", "linux")
+    monkeypatch.setenv("ANUBIS_PIPEWIRE_AEC", "1")
+    monkeypatch.setattr(na.time, "sleep", lambda _s: None)
+
+    state = {
+        "info_attempts": 0,
+        "loaded": False,
+        "default_sink": "desk_sink",
+        "default_source": "mic_src",
+        "calls": [],
+    }
+
+    def fake_pactl(args: list[str], timeout: float = 3.0) -> SimpleNamespace | None:
+        state["calls"].append(list(args))
+        if args == ["info"]:
+            state["info_attempts"] += 1
+            if state["info_attempts"] < 2:
+                return None  # simulate PipeWire still waking up on initial boot attempt
+            return SimpleNamespace(
+                returncode=0,
+                stdout=f"Default Sink: {state['default_sink']}\nDefault Source: {state['default_source']}\n",
+                stderr="",
+            )
+        if args == ["list", "short", "sinks"]:
+            out = (
+                f"67\t{na.AEC_SINK_NAME}\tPipeWire\n"
+                if state["loaded"]
+                else "67\tdesk_sink\tPipeWire\n"
+            )
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+        if args == ["list", "short", "sources"]:
+            out = (
+                f"62\t{na.AEC_SOURCE_NAME}\tPipeWire\n"
+                if state["loaded"]
+                else "62\tmic_src\tPipeWire\n"
+            )
+            return SimpleNamespace(returncode=0, stdout=out, stderr="")
+        if args[:2] == ["load-module", "module-echo-cancel"]:
+            state["loaded"] = True
+            state["default_sink"] = na.AEC_SINK_NAME
+            state["default_source"] = na.AEC_SOURCE_NAME
+            return SimpleNamespace(returncode=0, stdout="123\n", stderr="")
+        if args[0] == "set-default-sink":
+            state["default_sink"] = args[1]
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if args[0] == "set-default-source":
+            state["default_source"] = args[1]
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(na, "_pactl_run", fake_pactl)
+
+    ok, reason = na.ensure_anubis_aec_nodes(pactl_wait_sec=0.5)
+    assert ok is True
+    assert reason == "ok"
+    assert state["info_attempts"] >= 2
+    assert state["loaded"] is True
+    assert state["default_sink"] == "desk_sink"
+    assert state["default_source"] == "mic_src"
+
+    main_src = (ANUBIS_DIR / "main.py").read_text(encoding="utf-8")
+    assert main_src.index("ensure_anubis_aec_nodes") < main_src.index("import sounddevice as sd")
+
+    cleaned_q = nt._clean_live_search_query("So what are the news catalysts?")
+    assert cleaned_q == "news catalysts"
+
+
+def test_noiro_stt_small_en_cuda_fallback_soft_limit_trim_and_barge_stop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+    import numpy as np
+    from core.noiro_stt import NoiroSTTEngine, NoiroVoiceVAD
+
+    # 1. NoiroSTTEngine defaults to small.en on CUDA (int8_float16) and falls back cleanly to CPU (int8)
+    #    both when WhisperModel constructor fails and when CUDA inference probe raises RuntimeError.
+    monkeypatch.delenv("NOIRO_WHISPER_MODEL", raising=False)
+    monkeypatch.delenv("NOIRO_WHISPER_DEVICE", raising=False)
+    monkeypatch.delenv("NOIRO_WHISPER_COMPUTE_TYPE", raising=False)
+
+    calls: list[tuple[str, str, str]] = []
+    mode = {"behavior": "cuda_ok"}
+
+    class FakeModel:
+        def __init__(self, name: str, **kw):
+            dev = kw.get("device", "")
+            comp = kw.get("compute_type", "")
+            calls.append((name, dev, comp))
+            if dev == "cuda" and mode["behavior"] == "ctor_fail":
+                raise RuntimeError("CUDA out of memory")
+            self.dev = dev
+
+        def transcribe(self, audio, **kw):
+            if self.dev == "cuda" and mode["behavior"] == "probe_fail":
+                raise RuntimeError("Library libcublas.so.12 is not found")
+            return ([SimpleNamespace(text="hello", no_speech_prob=0.05, avg_logprob=-0.2, compression_ratio=1.0)], None)
+
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw.WhisperModel = FakeModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+
+    fake_ct2 = types.ModuleType("ctranslate2")
+    fake_ct2.get_cuda_device_count = lambda: 1  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2)
+
+    eng1 = NoiroSTTEngine(model_dir=tmp_path / "w1")
+    monkeypatch.setattr(eng1, "is_available", lambda: True)
+    assert eng1.warmup() is True
+    assert eng1._active_device == "cuda"
+    assert calls[-1] == ("small.en", "cuda", "int8_float16")
+
+    calls.clear()
+    mode["behavior"] = "ctor_fail"
+    eng2 = NoiroSTTEngine(model_dir=tmp_path / "w2")
+    monkeypatch.setattr(eng2, "is_available", lambda: True)
+    assert eng2.warmup() is True
+    assert eng2._active_device == "cpu"
+    assert calls == [("small.en", "cuda", "int8_float16"), ("small.en", "cpu", "int8")]
+
+    calls.clear()
+    mode["behavior"] = "probe_fail"
+    eng3 = NoiroSTTEngine(model_dir=tmp_path / "w3")
+    monkeypatch.setattr(eng3, "is_available", lambda: True)
+    assert eng3.warmup() is True
+    assert eng3._active_device == "cpu"
+    assert calls == [("small.en", "cuda", "int8_float16"), ("small.en", "cpu", "int8")]
+
+    # 2. _boost_and_soft_limit_mic keeps quiet signals linear (2.5x) and soft-limits peaks < 31500
+    raw = np.array([1000.0, -1000.0, 25000.0, -25000.0], dtype=np.float32)
+    out = anubis_main._boost_and_soft_limit_mic(raw)
+    assert out[0] == 2500 and out[1] == -2500
+    assert 30000 < out[2] < 31500
+    assert -31500 < out[3] < -30000
+
+    # 3. Trailing hangover silence is trimmed to <= 4 silent frames while keeping >= min_utterance_samples
+    vad = NoiroVoiceVAD(pre_roll_frames=2, hangover_frames=12, min_utterance_samples=4096, use_silero=False)
+    t = np.arange(1024, dtype=np.float32) / 16000.0
+    speech = (1500.0 * np.sin(2.0 * np.pi * 300.0 * t)).astype(np.int16)
+    quiet = np.full(1024, 10, dtype=np.int16)
+    for _ in range(5):
+        assert vad.process_frame(speech) is None
+    emitted = None
+    for _ in range(13):
+        res = vad.process_frame(quiet)
+        if res is not None:
+            emitted = res
+            break
+    assert emitted is not None
+    # 2 pre-roll + 5 speech + <= 4 trailing silence = 11 frames max (<< 19 untrimmed)
+    assert 4096 <= len(emitted) <= 11 * 1024
+
+    # 4. Garbled "<word>, stop" pauses only during barge-in while compound nouns stay guarded
+    assert nc.is_noiro_stop_command("News, stop.", from_barge_in=True) is True
+    assert nc.is_noiro_stop_command("News, stop.", from_barge_in=False) is False
+    assert nc.is_noiro_stop_command("bus stop", from_barge_in=True) is False
