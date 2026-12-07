@@ -65,6 +65,8 @@ TOOL SELECTION:
   If it needs 3+ steps across different tools → agent_task.
 - ai_job_search → Use when the user asks to open the job application dashboard, launch the tailoring pipeline, or sync/post applied or skipped jobs to Google Calendar (e.g. "add my applied job to google calendar", "sync jobs to calendar"). Set action="sync_calendar" for calendar syncing.
 - web_search → Use for ANY web search, browsing, research, people, recruiters, companies, or general queries. NEVER call ai_job_search for lookups or searches.
+  * By default keep open_browser=false and deliver only the concise spoken answer with NO raw URLs in desktop mode.
+  * ONLY set open_browser=true (or mode="open_browser" to pull up the last web result) when the user explicitly asks to open, show, or pull up the web result/link in their browser.
 - flight_finder → Search flights by exact date(s) or flexible month/date windows.
   * Exact one-way: set trip_type="one_way" and date (leave return_date empty).
   * One-way date window (e.g. "one-way between Sep 1 and Sep 5" or "one-way in September"): set trip_type="one_way", mode="range", and date+date_end (or search_month). NEVER put a one-way window end date into return_date.

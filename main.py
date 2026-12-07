@@ -237,16 +237,17 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "web_search",
-        "description": "Searches the web for any information.",
+        "description": "Searches the web for any information, and optionally pulls up the top verified result in the desktop browser when explicitly requested.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "query":  {"type": "STRING", "description": "Search query"},
-                "mode":   {"type": "STRING", "description": "search (default) or compare"},
-                "items":  {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Items to compare"},
-                "aspect": {"type": "STRING", "description": "price | specs | reviews"}
+                "query":        {"type": "STRING",  "description": "Search query (optional if mode='open_browser')"},
+                "mode":         {"type": "STRING",  "description": "search (default) | compare | open_browser"},
+                "open_browser": {"type": "BOOLEAN", "description": "Set true ONLY when the user asks to pull up, open, or show the web result in the browser."},
+                "items":        {"type": "ARRAY",   "items": {"type": "STRING"}, "description": "Items to compare"},
+                "aspect":       {"type": "STRING",  "description": "price | specs | reviews"}
             },
-            "required": ["query"]
+            "required": []
         }
     },
     {
@@ -843,6 +844,7 @@ class JarvisLive:
         self._noiro_recent_links: list[dict[str, str]] = []
         self._noiro_lock = threading.Lock()
         self._noiro_state_lock = threading.Lock()
+        self._noiro_stt_lock = threading.Lock()
         self._noiro_exec_sem = threading.Semaphore(1)
         self._noiro_turn_gen = 0
         self._noiro_active_abort = threading.Event()
@@ -851,6 +853,8 @@ class JarvisLive:
         self._aec_active: bool = False
         self._aec_input_device: int | None = None
         self._aec_output_device: int | None = None
+        self._aec_rebind_needed: bool = False
+        self._last_aec_retry_ts: float = 0.0
         self._noiro_voice_barge_in = _resolve_noiro_voice_barge_in(aec_active=False)
         self._noiro_last_spoken_text: str = ""
         self._noiro_last_spoken_ts: float = 0.0
@@ -972,9 +976,10 @@ class JarvisLive:
                 else:
                     self.set_thinking(False)
 
-    def _init_audio_aec(self) -> None:
+    def _init_audio_aec(self, *, allow_reinit: bool = True) -> bool:
         """Initializes private PipeWire WebRTC AEC nodes and configures voice barge-in safely."""
-        res = ensure_anubis_aec()
+        res = ensure_anubis_aec(allow_reinit=allow_reinit)
+        self._last_aec_retry_ts = time.monotonic()
         self._aec_active = res.active
         self._aec_input_device = res.input_device
         self._aec_output_device = res.output_device
@@ -989,6 +994,7 @@ class JarvisLive:
             print(
                 f"[AUDIO AEC] ℹ️ AEC unavailable ({res.reason}); voice barge_in={self._noiro_voice_barge_in}"
             )
+        return res.active
 
     def _record_noiro_spoken(self, text: str, reset: bool = False) -> None:
         """Tracks Noiro's spoken text and timestamp under mutex for Layer-3 self-echo suppression."""
@@ -1039,11 +1045,24 @@ class JarvisLive:
                 greet_abort = self._noiro_active_abort
                 self._noiro_barge_preserved = False
 
+            if not self._aec_active:
+                self._aec_rebind_needed = True
+                if self._loop is not None and self._capture_wakeup is not None:
+                    try:
+                        self._loop.call_soon_threadsafe(self._capture_wakeup.set)
+                    except Exception:
+                        pass
+
             def _warmup_and_greet():
                 self._noiro_vad.warmup()
                 noiro_stt.warmup()
                 if not noiro_voice.warmup():
                     return
+                rebind_deadline = time.monotonic() + 0.5
+                while self._aec_rebind_needed and time.monotonic() < rebind_deadline:
+                    if greet_abort.is_set() or self._active_persona != "noiro":
+                        return
+                    time.sleep(0.05)
                 with self._noiro_exec_sem:
                     with self._noiro_state_lock:
                         if self._active_persona != "noiro" or greet_gen != self._noiro_turn_gen or greet_abort.is_set():
@@ -1088,6 +1107,7 @@ class JarvisLive:
         with self._noiro_state_lock:
             self._noiro_active_abort.set()
             self._noiro_barge_preserved = False
+            self._noiro_tool_active = False
             self._noiro_turn_gen += 1
             abort_ev = threading.Event()
             self._noiro_active_abort = abort_ev
@@ -1100,6 +1120,7 @@ class JarvisLive:
         with self._noiro_state_lock:
             self._noiro_turn_gen += 1
             self._noiro_active_abort.set()
+            self._noiro_tool_active = False
             self._noiro_barge_preserved = bool(preserve_vad)
             self._noiro_barge_utterance = bool(preserve_vad)
             if not preserve_vad:
@@ -1177,47 +1198,48 @@ class JarvisLive:
             self._noiro_barge_utterance = False
             last_spoken_text = self._noiro_last_spoken_text
             last_spoken_ts = self._noiro_last_spoken_ts
-            tool_active = self._noiro_tool_active
+            was_tool_active = self._noiro_tool_active
 
-        if tool_active:
-            try:
+        try:
+            with self._noiro_stt_lock:
                 t0 = time.perf_counter()
                 transcript = noiro_stt.transcribe(audio_f32)
                 stt_ms = (time.perf_counter() - t0) * 1000.0
-                print(
-                    f"[NOIRO STT] 🎙️ (during tool) {len(audio_f32)/16000:.2f}s audio -> {stt_ms:.0f}ms: {transcript!r}"
-                )
-            except Exception as exc:
-                print(f"[NOIRO VOICE] ⚠️ Tool-phase utterance transcription failed: {exc}")
-                return
-            if (
-                not transcript
-                or self._active_persona != "noiro"
-                or not self._capture_desired
-                or getattr(self.ui, "muted", False)
-            ):
-                return
-            recent_speech = bool(last_spoken_text) and (time.monotonic() - last_spoken_ts) <= 2.5
-            if (from_barge_in or recent_speech) and is_noiro_self_echo(transcript, last_spoken_text):
-                print(f"[NOIRO ECHO] 🔇 Suppressed self-echo transcript: {transcript!r}")
-                return
-            my_gen, my_abort = self._begin_noiro_turn()
-            with self._noiro_exec_sem:
-                if (
-                    my_gen != self._noiro_turn_gen
-                    or my_abort.is_set()
-                    or self._active_persona != "noiro"
-                    or not self._capture_desired
-                    or getattr(self.ui, "muted", False)
-                ):
-                    return
-                try:
-                    self.set_thinking(True)
-                    self._dispatch_noiro_transcript_locked(transcript, my_gen, my_abort)
-                except Exception as exc:
-                    print(f"[NOIRO VOICE] ⚠️ Utterance handling failed: {exc}")
-                    if my_gen == self._noiro_turn_gen:
-                        self.set_thinking(False)
+        except Exception as exc:
+            print(f"[NOIRO VOICE] ⚠️ Utterance transcription failed: {exc}")
+            return
+
+        with self._noiro_state_lock:
+            tool_busy = was_tool_active or self._noiro_tool_active
+        tag = " (during tool)" if tool_busy else ""
+        print(f"[NOIRO STT] 🎙️{tag} {len(audio_f32)/16000:.2f}s audio -> {stt_ms:.0f}ms: {transcript!r}")
+
+        if (
+            not transcript
+            or self._active_persona != "noiro"
+            or not self._capture_desired
+            or getattr(self.ui, "muted", False)
+        ):
+            return
+
+        recent_speech = bool(last_spoken_text) and (time.monotonic() - last_spoken_ts) <= 2.5
+        if (from_barge_in or recent_speech) and is_noiro_self_echo(transcript, last_spoken_text):
+            print(f"[NOIRO ECHO] 🔇 Suppressed self-echo transcript: {transcript!r}")
+            return
+
+        if tool_busy and not is_noiro_stop_command(transcript) and detect_persona_switch(transcript) != "orion":
+            print(f"[NOIRO VOICE] ⏳ Ignored chatter during tool: {transcript!r}")
+            return
+
+        if is_noiro_stop_command(transcript):
+            self.interrupt_noiro(preserve_vad=False)
+            with self._noiro_state_lock:
+                self._noiro_pending_user_prefix = ""
+                self._noiro_pending_user_ts = 0.0
+            self.ui.write_log(f"You: {transcript}")
+            self.ui.write_log("SYS: N.O.I.R.O paused.")
+            if not getattr(self.ui, "muted", False):
+                self.ui.set_state("LISTENING")
             return
 
         my_gen, my_abort = self._begin_noiro_turn()
@@ -1232,29 +1254,6 @@ class JarvisLive:
                 return
             try:
                 self.set_thinking(True)
-                t0 = time.perf_counter()
-                transcript = noiro_stt.transcribe(audio_f32)
-                stt_ms = (time.perf_counter() - t0) * 1000.0
-                print(f"[NOIRO STT] 🎙️ {len(audio_f32)/16000:.2f}s audio -> {stt_ms:.0f}ms: {transcript!r}")
-                if (
-                    my_gen != self._noiro_turn_gen
-                    or my_abort.is_set()
-                    or not transcript
-                    or self._active_persona != "noiro"
-                    or not self._capture_desired
-                    or getattr(self.ui, "muted", False)
-                ):
-                    if my_gen == self._noiro_turn_gen:
-                        self.set_thinking(False)
-                    return
-                recent_speech = bool(last_spoken_text) and (time.monotonic() - last_spoken_ts) <= 2.5
-                if (from_barge_in or recent_speech) and is_noiro_self_echo(transcript, last_spoken_text):
-                    print(f"[NOIRO ECHO] 🔇 Suppressed self-echo transcript: {transcript!r}")
-                    if my_gen == self._noiro_turn_gen:
-                        self.set_thinking(False)
-                        if not self._is_speaking and not getattr(self.ui, "muted", False):
-                            self.ui.set_state("LISTENING")
-                    return
                 self._dispatch_noiro_transcript_locked(transcript, my_gen, my_abort)
             except Exception as exc:
                 print(f"[NOIRO VOICE] ⚠️ Utterance handling failed: {exc}")
@@ -1291,6 +1290,7 @@ class JarvisLive:
             from actions.stock_actions import get_stock_analysis
             from actions.web_search import _ddg_search, _format_ddg
             from core.noiro_tools import (
+                _extract_domain,
                 build_tool_history_digest,
                 resolve_noiro_tool_context,
                 scrape_webpage,
@@ -1309,37 +1309,38 @@ class JarvisLive:
             opened_urls: list[str] = []
             with self._noiro_state_lock:
                 self._noiro_tool_active = True
-            try:
-                user_payload, tool_label = resolve_noiro_tool_context(
-                    clean_msg,
-                    tool_history,
-                    noiro_client_obj=noiro_client,
-                    stock_fn=get_stock_analysis,
-                    ddg_search_fn=_ddg_search,
-                    format_ddg_fn=_format_ddg,
-                    scrape_fn=scrape_webpage,
-                    launch_browser=want_browser,
-                    scrape_top_search=True,
-                    on_status=lambda msg: self.ui.write_log(f"SYS: {msg}"),
-                    allow_open_browser=True,
-                    recent_links=recent_links,
-                    links_out=turn_links,
-                    opened_urls_out=opened_urls,
-                )
-            finally:
+            user_payload, tool_label = resolve_noiro_tool_context(
+                clean_msg,
+                tool_history,
+                noiro_client_obj=noiro_client,
+                stock_fn=get_stock_analysis,
+                ddg_search_fn=_ddg_search,
+                format_ddg_fn=_format_ddg,
+                scrape_fn=scrape_webpage,
+                launch_browser=want_browser,
+                scrape_top_search=True,
+                on_status=lambda msg: self.ui.write_log(f"SYS: {msg}"),
+                allow_open_browser=True,
+                desktop_mode=True,
+                recent_links=recent_links,
+                links_out=turn_links,
+                opened_urls_out=opened_urls,
+            )
+            if tool_label is None:
                 with self._noiro_state_lock:
                     self._noiro_tool_active = False
-            if turn_links:
-                with self._noiro_lock:
-                    self._noiro_recent_links = turn_links[:6]
-                self.ui.write_log(f"SYS: 🔗 Direct link: {turn_links[0]['url']}")
-            for opened_u in opened_urls:
-                self.ui.write_log(f"SYS: 🌐 Opened in browser: {opened_u}")
-            if tool_label:
-                print(f"[NOIRO TOOLS] 🛠️ Resolved ({tool_label})")
 
             if my_gen != self._noiro_turn_gen or my_abort.is_set() or self._active_persona != "noiro":
                 return ""
+
+            if turn_links:
+                with self._noiro_lock:
+                    self._noiro_recent_links = turn_links[:6]
+            for opened_u in opened_urls:
+                dom = _extract_domain(opened_u) or "page"
+                self.ui.write_log(f"SYS: Opened {dom} in browser.")
+            if tool_label:
+                print(f"[NOIRO TOOLS] 🛠️ Resolved ({tool_label})")
 
             with self._noiro_lock:
                 history = list(self._noiro_history)
@@ -1347,6 +1348,7 @@ class JarvisLive:
 
             reply = ""
             mood = "polite_cold"
+            spoke = False
 
             def _on_noiro_start() -> None:
                 with self._noiro_state_lock:
@@ -1354,6 +1356,7 @@ class JarvisLive:
                         return
                     self._noiro_pending_user_prefix = ""
                     self._noiro_pending_user_ts = 0.0
+                    self._noiro_tool_active = False
                 self._noiro_vad.begin_playback_barge_in()
                 self.set_thinking(False)
                 self.set_speaking(True)
@@ -1381,26 +1384,30 @@ class JarvisLive:
                 if not reply and not spoke and not my_abort.is_set() and my_gen == self._noiro_turn_gen:
                     mood, reply = noiro_client.chat_multi_turn(msgs)
                     self._record_noiro_spoken(reply, reset=True)
-                    noiro_voice.speak_streaming(
-                        reply,
-                        mood=mood,
-                        on_start=_on_noiro_start,
-                        on_end=lambda: self._on_noiro_speech_end(turn_gen=my_gen),
-                        abort_event=my_abort,
+                    spoke = bool(
+                        noiro_voice.speak_streaming(
+                            reply,
+                            mood=mood,
+                            on_start=_on_noiro_start,
+                            on_end=lambda: self._on_noiro_speech_end(turn_gen=my_gen),
+                            abort_event=my_abort,
+                        )
                     )
             else:
                 mood, reply = noiro_client.chat_multi_turn(msgs)
                 if speak_reply and self._active_persona == "noiro" and not my_abort.is_set() and my_gen == self._noiro_turn_gen:
                     self._record_noiro_spoken(reply, reset=True)
-                    noiro_voice.speak_streaming(
-                        reply,
-                        mood=mood,
-                        on_start=_on_noiro_start,
-                        on_end=lambda: self._on_noiro_speech_end(turn_gen=my_gen),
-                        abort_event=my_abort,
+                    spoke = bool(
+                        noiro_voice.speak_streaming(
+                            reply,
+                            mood=mood,
+                            on_start=_on_noiro_start,
+                            on_end=lambda: self._on_noiro_speech_end(turn_gen=my_gen),
+                            abort_event=my_abort,
+                        )
                     )
 
-            if reply:
+            if reply and not (my_abort.is_set() and not spoke):
                 if not my_abort.is_set() and my_gen == self._noiro_turn_gen:
                     with self._noiro_state_lock:
                         self._noiro_pending_user_prefix = ""
@@ -1413,12 +1420,16 @@ class JarvisLive:
                         self._noiro_history = self._noiro_history[-10:]
 
                 self.ui.write_log(f"Noiro: {reply}")
+            elif my_abort.is_set() and not spoke:
+                return ""
             return reply
         except NoiroOfflineError as exc:
             err_msg = f"Noiro offline ({exc}). No silent cloud fallback used."
             self.ui.write_log(f"ERR: {err_msg}")
             return err_msg
         finally:
+            with self._noiro_state_lock:
+                self._noiro_tool_active = False
             if my_gen == self._noiro_turn_gen:
                 self.set_thinking(False)
                 if not self._is_speaking and not getattr(self.ui, "muted", False):
@@ -2039,7 +2050,6 @@ class JarvisLive:
                 is_thinking = self._is_thinking
                 unmute_cooldown = time.monotonic() < self._mic_unmute_after
                 busy = is_speaking or is_thinking or unmute_cooldown
-            tool_active = self._noiro_tool_active
 
             ui_visible = self.ui._win.isVisible() if hasattr(self.ui, '_win') else True
             is_noiro = self._active_persona == "noiro"
@@ -2068,10 +2078,7 @@ class JarvisLive:
                         ):
                             self.interrupt_noiro(preserve_vad=True)
                     else:
-                        was_in_speech = self._noiro_vad.is_in_speech
                         utterance = self._noiro_vad.process_frame(boosted)
-                        if is_thinking and not tool_active and not was_in_speech and self._noiro_vad.is_in_speech:
-                            self.interrupt_noiro(preserve_vad=True)
                         if utterance is not None:
                             threading.Thread(
                                 target=self._handle_noiro_voice_utterance,
@@ -2097,6 +2104,27 @@ class JarvisLive:
             while True:
                 want_active = _should_capture()
                 if want_active:
+                    if self._aec_rebind_needed and not self._is_speaking:
+                        if self._mic_stream is not None:
+                            try:
+                                if self._mic_stream.active:
+                                    self._mic_stream.stop()
+                            except Exception:
+                                pass
+                            try:
+                                self._mic_stream.close()
+                            except Exception:
+                                pass
+                            self._mic_stream = None
+                        self._aec_rebind_needed = False
+                        self._init_audio_aec(allow_reinit=(self._out_stream is None))
+                    elif (
+                        self._mic_stream is None
+                        and not self._aec_active
+                        and not self._is_speaking
+                        and (time.monotonic() - self._last_aec_retry_ts) >= 15.0
+                    ):
+                        self._init_audio_aec(allow_reinit=(self._out_stream is None))
                     if self._mic_stream is None:
                         try:
                             self._mic_stream = sd.InputStream(

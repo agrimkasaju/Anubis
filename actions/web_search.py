@@ -138,76 +138,132 @@ def _compare(items: list[str], aspect: str) -> str:
                 lines.append(f"  • {r['snippet']}")
     return "\n".join(lines)
 
+_LAST_WEB_RESULTS: list[dict[str, str]] = []
+
+
 def web_search(
     parameters:     dict,
     response=None,
     player=None,
     session_memory=None,
 ) -> str:
+    global _LAST_WEB_RESULTS
+    from core.noiro_tools import (
+        clean_link_search_query,
+        extract_links_from_search_results,
+        match_recent_link,
+        open_public_url_in_browser,
+        wants_browser_open,
+    )
+
     params = parameters or {}
-    query  = params.get("query", "").strip()
-    mode   = params.get("mode",  "search").lower().strip()
+    query  = str(params.get("query") or "").strip()
+    mode   = str(params.get("mode") or "search").lower().strip()
     items  = params.get("items", [])
-    aspect = params.get("aspect", "general").strip() or "general"
+    aspect = str(params.get("aspect") or "general").strip() or "general"
+    want_open = (
+        bool(params.get("open_browser"))
+        or mode == "open_browser"
+        or wants_browser_open(query)
+    )
+
+    if items and mode not in ("compare", "open_browser"):
+        mode = "compare"
+
+    # Pull up a cached result directly when requested without a fresh search topic
+    cleaned_open_q = clean_link_search_query(query) if query else ""
+    if mode == "open_browser" or (want_open and _LAST_WEB_RESULTS and not cleaned_open_q):
+        if _LAST_WEB_RESULTS:
+            target = (match_recent_link(query, _LAST_WEB_RESULTS) if query else None) or _LAST_WEB_RESULTS[0]
+            ok, reason = open_public_url_in_browser(target["url"])
+            title_lbl = target.get("title") or target.get("domain") or "the web result"
+            if ok:
+                if player:
+                    player.write_log(f"[Search] Opened {title_lbl}")
+                return f"Opened {title_lbl} in your browser, sir."
+            return f"I couldn't open the browser automatically ({reason}), sir."
+        if not query:
+            return "I don't have a recent web result saved to pull up yet, sir. Tell me what to search first."
 
     if not query and not items:
         return "Please provide a search query, sir."
 
-    if items and mode != "compare":
-        mode = "compare"
+    if want_open and _LAST_WEB_RESULTS and wants_browser_open(query):
+        matched_cached = match_recent_link(query, _LAST_WEB_RESULTS)
+        if matched_cached and matched_cached.get("url"):
+            # Only short-circuit for explicit deictics/domain refs like "open the Reuters result"
+            if (
+                not cleaned_open_q
+                or re.fullmatch(
+                    r"(?:it|that|this|the|first|1st|second|2nd|third|3rd|web\s+results?|results?|link|url|article|page|site)",
+                    cleaned_open_q,
+                    re.IGNORECASE,
+                )
+            ):
+                ok, reason = open_public_url_in_browser(matched_cached["url"])
+                title_lbl = matched_cached.get("title") or matched_cached.get("domain") or "the web result"
+                if ok:
+                    return f"Opened {title_lbl} in your browser, sir."
+                return f"I couldn't open the browser automatically ({reason}), sir."
 
+    search_q = cleaned_open_q if (want_open and cleaned_open_q) else query
     if player:
-        player.write_log(f"[Search] {query or ', '.join(items)}")
+        player.write_log(f"[Search] {search_q or ', '.join(items)}")
 
-    print(f"[WebSearch] 🔍 Query: {query!r}  Mode: {mode}")
+    print(f"[WebSearch] 🔍 Query: {search_q!r}  Mode: {mode}  open_browser={want_open}")
 
-    # 1. Open search visually in Vivaldi/browser
-    try:
-        search_url = f"https://duckduckgo.com/?q={urllib.parse.quote(query)}"
-        import shutil
-        import subprocess
-        vivaldi_bin = shutil.which("vivaldi") or shutil.which("vivaldi-stable") or "/usr/bin/vivaldi"
-        
-        if vivaldi_bin and Path(vivaldi_bin).exists():
-            subprocess.Popen([vivaldi_bin, search_url])
-            print(f"[WebSearch] 🌐 Native subprocess spawned Vivaldi tab for: {query}")
-        else:
-            webbrowser.open_new_tab(search_url)
-            print(f"[WebSearch] 🌐 Fallback browser tab opened for: {query}")
-    except Exception as e:
-        print(f"[WebSearch] ⚠️ Failed to open custom browser context: {e}")
-
-    # 2. Scrape live DuckDuckGo results first
+    # 1. Scrape live DuckDuckGo results (no unsolicited browser launch or raw URL log spam)
     search_snippets = ""
+    extracted_links: list[dict[str, str]] = []
     try:
-        results = _ddg_search(query, max_results=5)
-        search_snippets = _format_ddg(query, results)
+        results = _ddg_search(search_q, max_results=5)
+        search_snippets = _format_ddg(search_q, results)
+        extracted_links = extract_links_from_search_results(results, max_links=5)
+        if extracted_links:
+            _LAST_WEB_RESULTS = extracted_links
         print(f"[WebSearch] 📡 Scraped {len(results)} live search snippets.")
-        if player and results:
-            logged = 0
-            for r in results:
-                u = str((r or {}).get("url") or "").strip()
-                if u.lower().startswith(("http://", "https://")):
-                    t = str((r or {}).get("title") or u).strip()
-                    player.write_log(f"[Link] {t}: {u}")
-                    logged += 1
-                    if logged >= 2:
-                        break
     except Exception as e:
         print(f"[WebSearch] ⚠️ DDG search failed: {e}")
 
-    # 3. Summarize the actual search results with OpenRouter
+    # 2. Open top verified public result ONLY when explicitly asked to pull up/open in browser
+    opened_title = ""
+    if want_open:
+        target_url = (
+            extracted_links[0]["url"]
+            if extracted_links
+            else f"https://duckduckgo.com/?q={urllib.parse.quote(search_q)}"
+        )
+        ok, err_reason = open_public_url_in_browser(target_url)
+        if ok:
+            opened_title = (
+                extracted_links[0].get("title") or extracted_links[0].get("domain")
+                if extracted_links
+                else f"DuckDuckGo search for {search_q}"
+            )
+            print(f"[WebSearch] 🌐 Opened verified page in browser: {opened_title}")
+        else:
+            print(f"[WebSearch] ⚠️ Failed to open browser: {err_reason}")
+
+    # 3. Summarize the actual search results with OpenRouter (without raw URLs in desktop output)
     current_date_str = datetime.now().strftime("%B %d, %Y")
     system_prompt = (
         f"You are a real-time web search summarizer. Today's date is {current_date_str}. "
         "Summarize the answer clearly and concisely based STRICTLY on the provided search results. "
+        "Do NOT include raw URLs (http/https links) in your response. "
         "DO NOT use <think> tags. Output only the concise answer."
     )
 
+    opened_note = (
+        f"\nNOTE: You have already opened '{opened_title}' in the user's browser.\n"
+        if opened_title
+        else ""
+    )
     prompt = (
-        f"User Query: {query}\n\n"
-        f"Live Web Search Results:\n{search_snippets if search_snippets else 'No live search results could be retrieved from search engines.'}\n\n"
-        "Provide a concise summary answering the user query. If search results are present, base your answer directly on them. "
+        f"User Query: {search_q}\n\n"
+        f"Live Web Search Results:\n{search_snippets if search_snippets else 'No live search results could be retrieved from search engines.'}\n"
+        f"{opened_note}\n"
+        "Provide a concise summary answering the user query without raw URLs. "
+        "If search results are present, base your answer directly on them. "
         "If no live results are present, answer using your broad knowledge base to give a helpful explanation while noting that live search results were not available:"
     )
 
@@ -223,4 +279,8 @@ def web_search(
         return clean_result or result
     except Exception as e:
         print(f"[WebSearch] ⚠️ OpenRouter summarizer failed ({e}) — returning raw snippets...")
-        return search_snippets or "Sir, I was unable to retrieve live web results at this moment."
+        return (
+            f"Opened {opened_title} in your browser, sir."
+            if opened_title
+            else (search_snippets or "Sir, I was unable to retrieve live web results at this moment.")
+        )

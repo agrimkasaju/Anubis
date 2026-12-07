@@ -121,7 +121,13 @@ def _restore_defaults_if_changed(orig_sink: str | None, orig_source: str | None)
         _pactl_run(["set-default-source", orig_source])
 
 
-def ensure_anubis_aec(enable: bool | None = None) -> AecDevices:
+def ensure_anubis_aec(
+    enable: bool | None = None,
+    *,
+    allow_reinit: bool = True,
+    portaudio_retries: int = 6,
+    retry_delay: float = 0.25,
+) -> AecDevices:
     """Ensures PipeWire WebRTC echo-cancel nodes exist and resolves PortAudio indices."""
     enabled = (
         os.getenv("ANUBIS_PIPEWIRE_AEC", "1").strip().lower()
@@ -233,18 +239,24 @@ def ensure_anubis_aec(enable: bool | None = None) -> AecDevices:
 
     in_idx = _find_portaudio_device(AEC_SOURCE_NAME, is_input=True)
     out_idx = _find_portaudio_device(AEC_SINK_NAME, is_input=False)
-    if in_idx is None or out_idx is None:
-        # Refresh PortAudio once so newly loaded Pulse/PipeWire virtual nodes become visible.
-        try:
-            terminate = getattr(sd, "_terminate", None)
-            initialize = getattr(sd, "_initialize", None)
-            if callable(terminate) and callable(initialize):
-                terminate()
-                initialize()
-        except Exception:
-            pass
-        in_idx = _find_portaudio_device(AEC_SOURCE_NAME, is_input=True)
-        out_idx = _find_portaudio_device(AEC_SINK_NAME, is_input=False)
+    if (in_idx is None or out_idx is None) and allow_reinit:
+        attempts = max(1, int(portaudio_retries))
+        for attempt in range(attempts):
+            # Refresh PortAudio so newly loaded Pulse/PipeWire virtual nodes become visible.
+            try:
+                terminate = getattr(sd, "_terminate", None)
+                initialize = getattr(sd, "_initialize", None)
+                if callable(terminate) and callable(initialize):
+                    terminate()
+                    initialize()
+            except Exception:
+                pass
+            in_idx = _find_portaudio_device(AEC_SOURCE_NAME, is_input=True)
+            out_idx = _find_portaudio_device(AEC_SINK_NAME, is_input=False)
+            if in_idx is not None and out_idx is not None:
+                break
+            if attempt + 1 < attempts and retry_delay > 0:
+                time.sleep(retry_delay)
 
     if in_idx is None or out_idx is None:
         return AecDevices(

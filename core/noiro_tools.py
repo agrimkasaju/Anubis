@@ -203,7 +203,7 @@ _WHAT_HAPPENED_RE = re.compile(
 _TOOL_DECISION_HINT_RE = re.compile(
     r"\b(?:stocks?|shares?|ticker|earnings|market\s+cap|valuation|price\s+of|scrape|webpage|website|article|"
     r"latest|recent|news|headlines|catalysts?|scandals?|allegations?|lawsuits?|"
-    r"link|links|url|urls|site|page|docs|documentation|github|reddit|youtube|"
+    r"docs|documentation|github|reddit|youtube|"
     r"currently|today|who\s+won|score|weather\s+in)\b",
     re.IGNORECASE,
 )
@@ -387,6 +387,8 @@ def extract_links_from_search_results(
 _BROWSER_OPEN_RE = re.compile(
     r"(?:"
     r"\b(?:open|show(?:\s+me)?|pull\s+up|bring\s+up|load)\b.{0,70}\bin\s+(?:my|the)\s+browser\b"
+    r"|\bpull\s+(?:it\s+)?up\b"
+    r"|\b(?:open|show(?:\s+me)?)\s+(?:the\s+)?(?:web\s+)?results?\b"
     r"|\bgo\s+to\b.{0,70}\band\s+show(?:\s+me)?\b"
     r"|\bopen\s+(?:that|this|the|my|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)?\s*(?:[A-Za-z0-9.\-]+\s+){0,2}"
     r"(?:link|url|article|page|site|website|chart|dashboard|flight|tracker)\b"
@@ -414,7 +416,7 @@ _DIRECT_LINK_RE = re.compile(
 _DEICTIC_ONLY_RE = re.compile(
     r"^(?:that|this|the|it|one|that\s+one|the\s+one|"
     r"(?:that|this|the|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)?\s*"
-    r"(?:link|url|article|page|site|website|source|result|option))$",
+    r"(?:web\s+results?|results?|link|url|article|page|site|website|source|option))$",
     re.IGNORECASE,
 )
 
@@ -910,29 +912,37 @@ def _format_search_payload(
     is_followup: bool = False,
     opened_url: str | None = None,
     direct_link_requested: bool = False,
+    desktop_mode: bool = False,
 ) -> str:
     today_str = datetime.now().strftime("%B %d, %Y")
+    if desktop_mode:
+        url_rule = "Desktop voice mode: deliver ONLY the concise answer. Do NOT output, print, or read raw URLs (http/https links)."
+    else:
+        url_rule = "Never invent URLs; cite only verified URLs from the snippets above."
     if is_followup:
         instruction = (
             "Answer ONLY the user's latest follow-up question with concrete details from these NEW live web snippets "
-            "and scraped articles. Do NOT repeat your previous stock-analyzer overview. "
-            "Never invent URLs; cite only verified URLs from the snippets above."
+            f"and scraped articles. Do NOT repeat your previous stock-analyzer overview. {url_rule}"
         )
     else:
-        instruction = (
-            "Answer the user directly and concisely using these live snippets. "
-            "Never invent URLs; cite only verified URLs shown above."
-        )
-    if direct_link_requested:
+        instruction = f"Answer the user directly and concisely using these live snippets. {url_rule}"
+    if direct_link_requested and not desktop_mode:
         instruction = (
             f"{instruction} Include the top verified URL from the search snippets in your reply "
             "(never altering or inventing URLs)."
         )
     if opened_url:
-        instruction = (
-            f"Verified URL opened in the user's browser: {opened_url}\n"
-            f"{instruction} Confirm the exact opened URL concisely."
-        )
+        if desktop_mode:
+            dom = _extract_domain(opened_url) or "the page"
+            instruction = (
+                f"Opened verified page ({dom}) in the user's browser.\n"
+                f"{instruction} Confirm concisely that it is pulled up without printing or reading any raw URL."
+            )
+        else:
+            instruction = (
+                f"Verified URL opened in the user's browser: {opened_url}\n"
+                f"{instruction} Confirm the exact opened URL concisely."
+            )
     if (snippets or "").strip() == "No web results returned.":
         instruction = f"{instruction} Do NOT guess or suggest example URLs."
     return (
@@ -947,16 +957,50 @@ def _format_scrape_payload(
     url: str,
     page_text: str,
     opened_url: str | None = None,
+    desktop_mode: bool = False,
 ) -> str:
     today_str = datetime.now().strftime("%B %d, %Y")
-    tail = "Answer the user directly and concisely from this scraped page content. Never invent URLs."
-    if opened_url:
-        tail = f"Verified URL opened in the user's browser: {opened_url}\n{tail} Confirm concisely."
+    if desktop_mode:
+        tail = (
+            "Answer the user directly and concisely from this scraped page content. "
+            "Desktop voice mode: do NOT output, print, or read raw URLs (http/https links)."
+        )
+        if opened_url:
+            dom = _extract_domain(opened_url) or "the page"
+            tail = f"Opened verified page ({dom}) in the user's browser.\n{tail} Confirm concisely."
+    else:
+        tail = "Answer the user directly and concisely from this scraped page content. Never invent URLs."
+        if opened_url:
+            tail = f"Verified URL opened in the user's browser: {opened_url}\n{tail} Confirm concisely."
     return (
         f"Today is {today_str}. User request: {clean_msg}\n\n"
         f"Read-only scraped webpage ({url}):\n{page_text}\n\n"
         f"{tail}"
     )
+
+
+_PLACEHOLDER_DOMAINS = frozenset({"example.com", "example.org", "example.net"})
+
+
+def _is_grounded_scrape_target(
+    target_url: str,
+    clean_msg: str,
+    recent_links: list[dict[str, str]] | None = None,
+) -> bool:
+    """Blocks placeholder URLs (example.com) and ungrounded LLM-invented URLs."""
+    dom = _extract_domain(target_url)
+    if not dom or dom in _PLACEHOLDER_DOMAINS:
+        return False
+    norm_target = target_url.strip().rstrip("/").lower()
+    low_msg = (clean_msg or "").lower()
+    if norm_target in low_msg or dom in low_msg:
+        return True
+    for item in recent_links or []:
+        u = str(item.get("url") or "").strip().rstrip("/").lower()
+        d = str(item.get("domain") or "").strip().lower()
+        if (u and u == norm_target) or (d and d == dom):
+            return True
+    return False
 
 
 def _build_scraped_link_item(url: str, page_text: str) -> dict[str, str]:
@@ -987,6 +1031,7 @@ def resolve_noiro_tool_context(
     scrape_top_search: bool = True,
     on_status: Callable[[str], None] | None = None,
     allow_open_browser: bool = False,
+    desktop_mode: bool = False,
     recent_links: list[dict[str, str]] | None = None,
     links_out: list[dict[str, str]] | None = None,
     opened_urls_out: list[str] | None = None,
@@ -1005,8 +1050,8 @@ def resolve_noiro_tool_context(
                 links_out.append(item)
                 seen.add(u)
 
-    def _maybe_open_url(target_url: str) -> str | None:
-        if not (allow_open_browser and wants_browser_open(clean_msg) and target_url):
+    def _maybe_open_url(target_url: str, *, force: bool = False) -> str | None:
+        if not (allow_open_browser and target_url and (force or wants_browser_open(clean_msg))):
             return None
         ok, _info = opener(target_url)
         if ok:
@@ -1024,11 +1069,17 @@ def resolve_noiro_tool_context(
         _append_links([_build_scraped_link_item(scrape_url, page_text)])
         opened_url = _maybe_open_url(scrape_url)
         return (
-            _format_scrape_payload(clean_msg, scrape_url, page_text, opened_url=opened_url),
+            _format_scrape_payload(
+                clean_msg,
+                scrape_url,
+                page_text,
+                opened_url=opened_url,
+                desktop_mode=desktop_mode,
+            ),
             f"scrape:{scrape_url}",
         )
 
-    # Step A1b: Follow-up against recent verified links (e.g. "open that link", "open the Reuters link")
+    # Step A1b: Follow-up against recent verified links (e.g. "open that link", "pull it up", "open the Reuters link")
     if (
         (wants_browser_open(clean_msg) or wants_direct_link(clean_msg))
         and recent_links
@@ -1041,21 +1092,41 @@ def resolve_noiro_tool_context(
             target_url = matched["url"]
             ordered = [matched] + [r for r in recent_links if r.get("url") != target_url]
             _append_links(ordered)
-            opened_url = _maybe_open_url(target_url)
+            opened_url = _maybe_open_url(
+                target_url,
+                force=bool(desktop_mode and allow_open_browser),
+            )
+            title_lbl = matched.get("title") or matched.get("domain") or "the page"
+            dom_lbl = matched.get("domain") or _extract_domain(target_url) or "web"
             if opened_url:
-                payload = (
-                    f"User request: {clean_msg}\n\n"
-                    f"Verified URL opened in the user's browser: {opened_url}\n"
-                    f"Page title: {matched.get('title') or matched.get('domain')}\n\n"
-                    "Confirm concisely that you opened this exact verified URL in their browser."
-                )
+                if desktop_mode:
+                    payload = (
+                        f"User request: {clean_msg}\n\n"
+                        f"Verified page opened in the user's browser: {title_lbl} ({dom_lbl}).\n\n"
+                        "Desktop voice mode: confirm concisely in 1 short sentence that you pulled it up "
+                        "without outputting, printing, or reading any raw URL."
+                    )
+                else:
+                    payload = (
+                        f"User request: {clean_msg}\n\n"
+                        f"Verified URL opened in the user's browser: {opened_url}\n"
+                        f"Page title: {title_lbl}\n\n"
+                        "Confirm concisely that you opened this exact verified URL in their browser."
+                    )
             else:
-                payload = (
-                    f"User request: {clean_msg}\n\n"
-                    f"Verified direct URL:\nTitle: {matched.get('title') or matched.get('domain')}\n"
-                    f"URL: {target_url}\n\n"
-                    "Give this exact verified URL concisely. Never invent or alter the URL."
-                )
+                if desktop_mode:
+                    payload = (
+                        f"User request: {clean_msg}\n\n"
+                        f"Matched verified page: {title_lbl} ({dom_lbl}). Browser launch was not active or failed.\n\n"
+                        "Desktop voice mode: state concisely that the page could not be opened in the browser without reading raw URLs."
+                    )
+                else:
+                    payload = (
+                        f"User request: {clean_msg}\n\n"
+                        f"Verified direct URL:\nTitle: {title_lbl}\n"
+                        f"URL: {target_url}\n\n"
+                        "Give this exact verified URL concisely. Never invent or alter the URL."
+                    )
             return payload, f"link:{target_url}"
 
     # Step A2: Stock analyzer
@@ -1109,6 +1180,7 @@ def resolve_noiro_tool_context(
                 is_followup=is_followup,
                 opened_url=opened_url,
                 direct_link_requested=wants_direct_link(clean_msg),
+                desktop_mode=desktop_mode,
             ),
             f"search:{grounded_q}",
         )
@@ -1142,6 +1214,7 @@ def resolve_noiro_tool_context(
                     is_followup=True,
                     opened_url=opened_url,
                     direct_link_requested=wants_direct_link(clean_msg),
+                    desktop_mode=desktop_mode,
                 ),
                 f"search:{grounded_q}",
             )
@@ -1197,7 +1270,7 @@ def resolve_noiro_tool_context(
 
         elif fn_name == "scrape_webpage":
             target_url = str(args.get("url") or "").strip()
-            if not target_url:
+            if not target_url or not _is_grounded_scrape_target(target_url, clean_msg, recent_links):
                 continue
             if on_status:
                 on_status(f"Noiro scraping {target_url}...")
@@ -1213,11 +1286,21 @@ def resolve_noiro_tool_context(
     opened_url = _maybe_open_url(planned_links[0]["url"]) if planned_links else None
     today_str = datetime.now().strftime("%B %d, %Y")
     joined = "\n\n".join(sections)
-    opened_note = f"\nVerified URL opened in browser: {opened_url}\n" if opened_url else "\n"
-    enriched = (
-        f"Today is {today_str}. User request: {clean_msg}\n\n"
-        f"Live Read-Only Tool Data:\n{joined}\n"
-        f"{opened_note}"
-        "Answer the user directly and concisely using the live data above. Never invent URLs."
-    )
+    if desktop_mode:
+        dom_note = f"\nOpened verified page ({_extract_domain(opened_url)}) in browser.\n" if opened_url else "\n"
+        enriched = (
+            f"Today is {today_str}. User request: {clean_msg}\n\n"
+            f"Live Read-Only Tool Data:\n{joined}\n"
+            f"{dom_note}"
+            "Answer the user directly and concisely using the live data above. "
+            "Desktop voice mode: do NOT output, print, or read raw URLs (http/https links)."
+        )
+    else:
+        opened_note = f"\nVerified URL opened in browser: {opened_url}\n" if opened_url else "\n"
+        enriched = (
+            f"Today is {today_str}. User request: {clean_msg}\n\n"
+            f"Live Read-Only Tool Data:\n{joined}\n"
+            f"{opened_note}"
+            "Answer the user directly and concisely using the live data above. Never invent URLs."
+        )
     return enriched, ", ".join(labels)
