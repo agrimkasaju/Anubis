@@ -121,6 +121,81 @@ def _restore_defaults_if_changed(orig_sink: str | None, orig_source: str | None)
         _pactl_run(["set-default-source", orig_source])
 
 
+def ensure_anubis_aec_nodes(
+    enable: bool | None = None,
+    *,
+    pactl_wait_sec: float = 0.0,
+) -> tuple[bool, str]:
+    """Ensures PipeWire WebRTC echo-cancel nodes exist before PortAudio initializes."""
+    enabled = (
+        os.getenv("ANUBIS_PIPEWIRE_AEC", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+        if enable is None
+        else bool(enable)
+    )
+    if not enabled:
+        return False, "disabled via ANUBIS_PIPEWIRE_AEC"
+
+    if sys.platform != "linux":
+        return False, f"unsupported platform: {sys.platform}"
+
+    deadline = time.monotonic() + max(0.0, float(pactl_wait_sec))
+    info_probe = _pactl_run(["info"])
+    while (info_probe is None or info_probe.returncode != 0) and time.monotonic() < deadline:
+        time.sleep(0.25)
+        info_probe = _pactl_run(["info"])
+
+    if info_probe is None or info_probe.returncode != 0:
+        return False, "pactl unavailable or audio daemon unreachable"
+
+    orig_sink, orig_source = _get_default_pulse_devices()
+
+    if _pulse_node_exists("sinks", AEC_SINK_NAME) and _pulse_node_exists("sources", AEC_SOURCE_NAME):
+        mod_id, mod_args = _find_anubis_aec_module()
+        if mod_id is not None and AEC_ARGS not in mod_args:
+            _pactl_run(["unload-module", mod_id])
+            time.sleep(0.15)
+
+    if not (_pulse_node_exists("sinks", AEC_SINK_NAME) and _pulse_node_exists("sources", AEC_SOURCE_NAME)):
+        base_args = [
+            "load-module",
+            "module-echo-cancel",
+            f"sink_name={AEC_SINK_NAME}",
+            f"source_name={AEC_SOURCE_NAME}",
+            "rate=48000",
+            "channels=1",
+            "aec_method=webrtc",
+            f"aec_args={AEC_ARGS}",
+        ]
+        res = _pactl_run([
+            *base_args,
+            "sink_properties=device.description=Anubis_AEC_Sink priority.session=0",
+            "source_properties=device.description=Anubis_AEC_Source priority.session=0",
+        ])
+        if res is None or res.returncode != 0:
+            res = _pactl_run([
+                *base_args,
+                "sink_properties=device.description=Anubis_AEC_Sink",
+                "source_properties=device.description=Anubis_AEC_Source",
+            ])
+        if res is None or res.returncode != 0:
+            err_detail = (res.stderr or res.stdout or "").strip() if res is not None else "pactl failed"
+            return False, f"module-echo-cancel load failed: {err_detail or 'unknown error'}"
+
+        _restore_defaults_if_changed(orig_sink, orig_source)
+
+        for _ in range(15):
+            if _pulse_node_exists("sinks", AEC_SINK_NAME) and _pulse_node_exists("sources", AEC_SOURCE_NAME):
+                break
+            time.sleep(0.1)
+        _restore_defaults_if_changed(orig_sink, orig_source)
+
+    if not (_pulse_node_exists("sinks", AEC_SINK_NAME) and _pulse_node_exists("sources", AEC_SOURCE_NAME)):
+        return False, "AEC sink/source nodes did not appear in PipeWire"
+
+    return True, "ok"
+
+
 def ensure_anubis_aec(
     enable: bool | None = None,
     *,
@@ -167,74 +242,15 @@ def ensure_anubis_aec(
             reason="sounddevice unavailable",
         )
 
-    info_probe = _pactl_run(["info"])
-    if info_probe is None or info_probe.returncode != 0:
+    nodes_ok, reason = ensure_anubis_aec_nodes(enable=enable)
+    if not nodes_ok:
         return AecDevices(
             active=False,
             input_device=None,
             output_device=None,
             sink_name=None,
             source_name=None,
-            reason="pactl unavailable or audio daemon unreachable",
-        )
-
-    orig_sink, orig_source = _get_default_pulse_devices()
-
-    if _pulse_node_exists("sinks", AEC_SINK_NAME) and _pulse_node_exists("sources", AEC_SOURCE_NAME):
-        mod_id, mod_args = _find_anubis_aec_module()
-        if mod_id is not None and AEC_ARGS not in mod_args:
-            _pactl_run(["unload-module", mod_id])
-            time.sleep(0.15)
-
-    if not (_pulse_node_exists("sinks", AEC_SINK_NAME) and _pulse_node_exists("sources", AEC_SOURCE_NAME)):
-        base_args = [
-            "load-module",
-            "module-echo-cancel",
-            f"sink_name={AEC_SINK_NAME}",
-            f"source_name={AEC_SOURCE_NAME}",
-            "rate=48000",
-            "channels=1",
-            "aec_method=webrtc",
-            f"aec_args={AEC_ARGS}",
-        ]
-        res = _pactl_run([
-            *base_args,
-            "sink_properties=device.description=Anubis_AEC_Sink priority.session=0",
-            "source_properties=device.description=Anubis_AEC_Source priority.session=0",
-        ])
-        if res is None or res.returncode != 0:
-            res = _pactl_run([
-                *base_args,
-                "sink_properties=device.description=Anubis_AEC_Sink",
-                "source_properties=device.description=Anubis_AEC_Source",
-            ])
-        if res is None or res.returncode != 0:
-            err_detail = (res.stderr or res.stdout or "").strip() if res is not None else "pactl failed"
-            return AecDevices(
-                active=False,
-                input_device=None,
-                output_device=None,
-                sink_name=None,
-                source_name=None,
-                reason=f"module-echo-cancel load failed: {err_detail or 'unknown error'}",
-            )
-
-        _restore_defaults_if_changed(orig_sink, orig_source)
-
-        for _ in range(10):
-            if _pulse_node_exists("sinks", AEC_SINK_NAME) and _pulse_node_exists("sources", AEC_SOURCE_NAME):
-                break
-            time.sleep(0.1)
-        _restore_defaults_if_changed(orig_sink, orig_source)
-
-    if not (_pulse_node_exists("sinks", AEC_SINK_NAME) and _pulse_node_exists("sources", AEC_SOURCE_NAME)):
-        return AecDevices(
-            active=False,
-            input_device=None,
-            output_device=None,
-            sink_name=None,
-            source_name=None,
-            reason="AEC sink/source nodes did not appear in PipeWire",
+            reason=reason,
         )
 
     in_idx = _find_portaudio_device(AEC_SOURCE_NAME, is_input=True)

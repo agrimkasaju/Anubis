@@ -65,6 +65,12 @@ _ensure_display_environment()
 import re
 import numpy as np
 from scipy import signal as dsp
+if __name__ == "__main__":
+    try:
+        from core.noiro_aec import ensure_anubis_aec_nodes
+        ensure_anubis_aec_nodes(pactl_wait_sec=5.0)
+    except Exception as _aec_pre_exc:
+        print(f"[AUDIO AEC] ⚠️ Pre-import AEC node setup warning: {_aec_pre_exc}")
 import sounddevice as sd
 from google import genai
 from google.genai import types
@@ -801,6 +807,24 @@ TOOL_DECLARATIONS = [
 ]
 
 
+def _boost_and_soft_limit_mic(
+    filtered: np.ndarray,
+    gain: float = 2.5,
+    knee: float = 16000.0,
+    ceiling: float = 31500.0,
+) -> np.ndarray:
+    """Applies linear mic gain below knee and smooth tanh compression above knee to prevent clipping."""
+    amplified = np.asarray(filtered, dtype=np.float32) * float(gain)
+    mag = np.abs(amplified)
+    headroom = max(1.0, float(ceiling) - float(knee))
+    limited = np.where(
+        mag <= knee,
+        amplified,
+        np.sign(amplified) * (knee + headroom * np.tanh((mag - knee) / headroom)),
+    )
+    return np.clip(limited, -32768.0, 32767.0).astype(np.int16)
+
+
 def _resolve_noiro_voice_barge_in(aec_active: bool) -> bool:
     """Resolves whether open-mic voice barge-in is enabled ('auto' follows PipeWire AEC status)."""
     raw = os.getenv("NOIRO_VOICE_BARGE_IN", "auto").strip().lower()
@@ -1235,11 +1259,11 @@ class JarvisLive:
             print(f"[NOIRO ECHO] 🔇 Suppressed self-echo transcript: {transcript!r}")
             return
 
-        if tool_busy and not is_noiro_stop_command(transcript) and detect_persona_switch(transcript) != "orion":
+        if tool_busy and not is_noiro_stop_command(transcript, from_barge_in=from_barge_in) and detect_persona_switch(transcript) != "orion":
             print(f"[NOIRO VOICE] ⏳ Ignored chatter during tool: {transcript!r}")
             return
 
-        if is_noiro_stop_command(transcript):
+        if is_noiro_stop_command(transcript, from_barge_in=from_barge_in):
             self.interrupt_noiro(preserve_vad=False)
             with self._noiro_state_lock:
                 self._noiro_pending_user_prefix = ""
@@ -2088,8 +2112,8 @@ class JarvisLive:
                 if hp_zi is None:
                     hp_zi = dsp.lfilter_zi(hp_b, hp_a) * float(np.mean(chunk_f))
                 filtered, hp_zi = dsp.lfilter(hp_b, hp_a, chunk_f, zi=hp_zi)
-                # Boost weak signal (std dev ~200) by 2.5x so consonants and formants are clear
-                boosted = np.clip(filtered * 2.5, -32768, 32767).astype(np.int16)
+                # Boost weak signal by 2.5x while soft-limiting loud peaks to preserve crisp stop/consonants
+                boosted = _boost_and_soft_limit_mic(filtered)
                 if is_noiro:
                     if is_speaking:
                         if self._noiro_vad.process_playback_frame(

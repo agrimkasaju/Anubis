@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import os
 import sys
@@ -85,8 +86,9 @@ class NoiroVoiceVAD:
         self._noise_rms = 35.0
         self._in_speech = False
         self._hangover = 0
+        self._trailing_silent_frames = 0
 
-        self._barge_preroll: deque[np.ndarray] = deque(maxlen=8)
+        self._barge_preroll: deque[np.ndarray] = deque(maxlen=5)
         self._barge_recent_hits: deque[bool] = deque(maxlen=3)
         self._barge_frames = 0
         self._active_bleed_frames = 0
@@ -136,6 +138,7 @@ class NoiroVoiceVAD:
         self._peak_voiced_rms = 0.0
         self._in_speech = False
         self._hangover = 0
+        self._trailing_silent_frames = 0
         self._barge_preroll.clear()
         self._barge_recent_hits.clear()
         self._barge_frames = 0
@@ -151,6 +154,7 @@ class NoiroVoiceVAD:
         with self._state_lock:
             self._barge_preroll.clear()
             self._barge_recent_hits.clear()
+            self._trailing_silent_frames = 0
             self._barge_frames = 0
             self._active_bleed_frames = 0
             self._barge_hits = 0
@@ -220,6 +224,7 @@ class NoiroVoiceVAD:
                     )
                     self._in_speech = True
                     self._hangover = self.hangover_frames
+                    self._trailing_silent_frames = 0
                     self._pre_roll.clear()
                     self._barge_preroll.clear()
                     self._barge_hits = 0
@@ -263,6 +268,7 @@ class NoiroVoiceVAD:
                 self._peak_voiced_rms = max(self._peak_voiced_rms, mic_rms)
                 self._in_speech = True
                 self._hangover = self.hangover_frames
+                self._trailing_silent_frames = 0
                 self._pre_roll.clear()
                 self._barge_preroll.clear()
                 self._barge_hits = 0
@@ -307,7 +313,14 @@ class NoiroVoiceVAD:
         ):
             self._reset_locked()
             return None
-        combined = np.concatenate(self._utterance_chunks).astype(np.float32) / 32768.0
+        trim = max(0, int(self._trailing_silent_frames) - 4)
+        chunks = list(self._utterance_chunks)
+        samples = self._utterance_samples
+        while trim > 0 and len(chunks) > 1 and (samples - chunks[-1].size) >= self.min_utterance_samples:
+            samples -= chunks[-1].size
+            chunks.pop()
+            trim -= 1
+        combined = np.concatenate(chunks).astype(np.float32) / 32768.0
         self._reset_locked()
         return np.clip(combined, -1.0, 1.0)
 
@@ -335,6 +348,7 @@ class NoiroVoiceVAD:
                     self._voiced_frames = 1
                     self._peak_voiced_rms = rms
                     self._hangover = self.hangover_frames
+                    self._trailing_silent_frames = 0
                     self._utterance_chunks = list(self._pre_roll)
                     self._utterance_samples = sum(c.size for c in self._utterance_chunks)
                     self._pre_roll.clear()
@@ -349,25 +363,44 @@ class NoiroVoiceVAD:
                 if rms > self._peak_voiced_rms:
                     self._peak_voiced_rms = rms
                 self._hangover = self.hangover_frames
+                self._trailing_silent_frames = 0
             else:
                 self._hangover -= 1
+                self._trailing_silent_frames += 1
 
             if self._hangover <= 0 or self._utterance_samples >= self.max_utterance_samples:
                 return self._finalize_utterance()
             return None
 
-            if self._hangover <= 0 or self._utterance_samples >= self.max_utterance_samples:
-                return self._finalize_utterance()
-            return None
+
+def _preload_cuda_libs() -> None:
+    """Preloads venv NVIDIA cuBLAS 12 / cuDNN 9 shared libraries into global symbol space."""
+    candidates: list[Path] = []
+    for entry in sys.path:
+        if not entry:
+            continue
+        p = Path(entry)
+        if p.name == "site-packages":
+            candidates.append(p / "nvidia" / "cublas" / "lib" / "libcublasLt.so.12")
+            candidates.append(p / "nvidia" / "cublas" / "lib" / "libcublas.so.12")
+            candidates.append(p / "nvidia" / "cudnn" / "lib" / "libcudnn.so.9")
+    for lib_path in candidates:
+        if lib_path.is_file():
+            try:
+                ctypes.CDLL(str(lib_path), mode=ctypes.RTLD_GLOBAL)
+            except OSError:
+                pass
 
 
 class NoiroSTTEngine:
-    """Thread-safe local faster-whisper INT8 recognizer for Noiro."""
+    """Thread-safe local faster-whisper recognizer for Noiro (CUDA with CPU fallback)."""
 
     def __init__(self, model_dir: Path | None = None) -> None:
         self.model_dir = Path(model_dir or WHISPER_MODEL_DIR)
         self._lock = threading.Lock()
         self._model: Any = None
+        self._active_device: str = "cpu"
+        self._model_name: str = "small.en"
 
     def is_available(self) -> bool:
         return importlib.util.find_spec("faster_whisper") is not None
@@ -380,18 +413,90 @@ class NoiroSTTEngine:
                 return True
             try:
                 from faster_whisper import WhisperModel
+            except Exception as exc:
+                print(f"[NOIRO STT] ⚠️ Warmup import failed: {exc}")
+                return False
 
+            model_name = (os.getenv("NOIRO_WHISPER_MODEL", "small.en") or "small.en").strip()
+            pref_device = (os.getenv("NOIRO_WHISPER_DEVICE", "auto") or "auto").strip().lower()
+            pref_compute = (os.getenv("NOIRO_WHISPER_COMPUTE_TYPE") or "").strip()
+
+            attempts: list[tuple[str, str]] = []
+            if pref_device == "auto":
+                cuda_ok = False
+                try:
+                    import ctranslate2
+
+                    cuda_ok = ctranslate2.get_cuda_device_count() > 0
+                except Exception:
+                    cuda_ok = False
+                if cuda_ok:
+                    attempts.append(("cuda", pref_compute or "int8_float16"))
+                attempts.append(("cpu", pref_compute or "int8"))
+            elif pref_device == "cuda":
+                attempts.append(("cuda", pref_compute or "int8_float16"))
+                attempts.append(("cpu", "int8"))
+            else:
+                attempts.append(("cpu", pref_compute or "int8"))
+
+            self.model_dir.mkdir(parents=True, exist_ok=True)
+            last_exc: Exception | None = None
+            for dev, compute_type in attempts:
+                try:
+                    if dev == "cuda":
+                        _preload_cuda_libs()
+                    kwargs: dict[str, Any] = {
+                        "device": dev,
+                        "compute_type": compute_type,
+                        "download_root": str(self.model_dir),
+                    }
+                    if dev == "cpu":
+                        kwargs["cpu_threads"] = 4
+                    model = WhisperModel(model_name, **kwargs)
+                    if dev == "cuda" and hasattr(model, "transcribe"):
+                        segs, _ = model.transcribe(
+                            np.zeros(4000, dtype=np.float32),
+                            language="en",
+                            beam_size=1,
+                            vad_filter=False,
+                        )
+                        list(segs)
+                    self._model = model
+                    self._active_device = dev
+                    self._model_name = model_name
+                    print(f"[NOIRO STT] Ready: {model_name} on {dev} ({compute_type})")
+                    return True
+                except Exception as exc:
+                    last_exc = exc
+                    print(f"[NOIRO STT] ⚠️ Warmup {model_name} on {dev} ({compute_type}) failed: {exc}")
+
+            print(f"[NOIRO STT] ⚠️ Warmup failed: {last_exc}")
+            return False
+
+    def _fallback_to_cpu_model(self) -> bool:
+        try:
+            from faster_whisper import WhisperModel
+        except Exception:
+            return False
+        with self._lock:
+            if self._active_device == "cpu" and self._model is not None:
+                return True
+            try:
+                model_name = (os.getenv("NOIRO_WHISPER_MODEL", self._model_name or "small.en") or "small.en").strip()
                 self.model_dir.mkdir(parents=True, exist_ok=True)
                 self._model = WhisperModel(
-                    "base.en",
+                    model_name,
                     device="cpu",
                     compute_type="int8",
                     cpu_threads=4,
                     download_root=str(self.model_dir),
                 )
+                self._active_device = "cpu"
+                self._model_name = model_name
+                print(f"[NOIRO STT] Ready: {model_name} on cpu (int8 fallback)")
                 return True
             except Exception as exc:
-                print(f"[NOIRO STT] ⚠️ Warmup failed: {exc}")
+                print(f"[NOIRO STT] ⚠️ CPU fallback warmup failed: {exc}")
                 return False
 
     def transcribe(self, audio_f32: np.ndarray) -> str:
@@ -402,17 +507,33 @@ class NoiroSTTEngine:
             return ""
 
         clip_rms = float(np.sqrt(np.mean((audio - float(np.mean(audio))) ** 2)))
-        segments, _ = self._model.transcribe(
-            audio,
-            language="en",
-            beam_size=3,
-            vad_filter=False,
-            condition_on_previous_text=False,
-            initial_prompt="Noiro, Orion, Nvidia, NVDA, Tesla, TSLA, stock analyzer, news catalysts, catalysts, stop, back to Orion.",
-        )
+        prompt = "Noiro, Orion, Nvidia, NVDA, Tesla, TSLA, stock analyzer, news catalysts, catalysts, stop, stop it, back to Orion."
+
+        def _run_once() -> list[Any]:
+            beam = 5 if self._active_device == "cuda" else 3
+            segments, _ = self._model.transcribe(
+                audio,
+                language="en",
+                beam_size=beam,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                initial_prompt=prompt,
+            )
+            return list(segments)
+
+        try:
+            raw_segments = _run_once()
+        except RuntimeError as exc:
+            if self._active_device != "cuda":
+                raise
+            print(f"[NOIRO STT] ⚠️ CUDA inference failed ({exc}), falling back to CPU int8")
+            if not self._fallback_to_cpu_model():
+                return ""
+            raw_segments = _run_once()
+
         kept: list[str] = []
         max_no_speech = 0.0
-        for seg in segments:
+        for seg in raw_segments:
             text = (getattr(seg, "text", "") or "").strip()
             no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
             avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)

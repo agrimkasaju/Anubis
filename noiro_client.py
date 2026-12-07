@@ -137,7 +137,13 @@ _NOIRO_STOP_TAIL_RE = re.compile(
 )
 
 
-def is_noiro_stop_command(text: str) -> bool:
+_NOIRO_BARGE_STOP_NOUN_GUARD = frozenset({
+    "bus", "pit", "non", "truck", "one", "full", "next", "last", "first",
+    "door", "back", "hard", "short",
+})
+
+
+def is_noiro_stop_command(text: str, *, from_barge_in: bool = False) -> bool:
     """Returns True for short interruption/silence phrases that should halt playback without hitting LLM."""
     norm = re.sub(r"[^a-z0-9\s]", "", (text or "").strip().lower())
     norm = re.sub(r"\s+", " ", norm).strip()
@@ -150,7 +156,16 @@ def is_noiro_stop_command(text: str) -> bool:
         return False
     if _NOIRO_STOP_NEG_RE.search(norm):
         return False
-    return bool(_NOIRO_STOP_CMD_RE.match(norm) or _NOIRO_STOP_TAIL_RE.search(norm))
+    if _NOIRO_STOP_CMD_RE.match(norm) or _NOIRO_STOP_TAIL_RE.search(norm):
+        return True
+    if (
+        from_barge_in
+        and len(words) == 2
+        and words[-1] == "stop"
+        and words[0] not in _NOIRO_BARGE_STOP_NOUN_GUARD
+    ):
+        return True
+    return False
 
 
 def is_noiro_self_echo(transcript: str, spoken_text: str) -> bool:
