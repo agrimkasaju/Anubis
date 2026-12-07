@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import threading
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -181,7 +182,42 @@ def is_noiro_self_echo(transcript: str, spoken_text: str) -> bool:
         return False
 
     overlap = sum(1 for w in t_words if w in s_set) / len(t_words)
-    return overlap >= 0.75
+    if overlap >= 0.75:
+        return True
+
+    if 1 <= len(t_words) <= 6:
+        t_str = " ".join(t_words)
+        best_win = 0.0
+        for wlen in {len(t_words), max(1, len(t_words) - 1), len(t_words) + 1}:
+            if len(s_words) < wlen:
+                r = SequenceMatcher(None, t_str, " ".join(s_words)).ratio()
+                if r > best_win:
+                    best_win = r
+                continue
+            for i in range(len(s_words) - wlen + 1):
+                r = SequenceMatcher(None, t_str, " ".join(s_words[i : i + wlen])).ratio()
+                if r > best_win:
+                    best_win = r
+        if best_win >= 0.68:
+            return True
+
+        if len(t_words) <= 4:
+            opening = s_words[:10]
+            best_open = 0.0
+            for wlen in {len(t_words), max(1, len(t_words) - 1), len(t_words) + 1}:
+                if len(opening) < wlen:
+                    r = SequenceMatcher(None, t_str, " ".join(opening)).ratio()
+                    if r > best_open:
+                        best_open = r
+                    continue
+                for i in range(len(opening) - wlen + 1):
+                    r = SequenceMatcher(None, t_str, " ".join(opening[i : i + wlen])).ratio()
+                    if r > best_open:
+                        best_open = r
+            if best_open >= 0.56:
+                return True
+
+    return False
 
 
 def detect_persona_switch(text: str) -> str | None:

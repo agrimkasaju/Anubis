@@ -1273,19 +1273,26 @@ def test_noiro_vad_aec_barge_in_ignores_startup_spike_and_interrupts_soft_user_v
     # Startup spike ~880 AC RMS must NOT latch max bleed
     spike_frame = (1250.0 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.int16)
     echo_frame = (170.0 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.int16)
-    user_frame = (430.0 * np.sin(2.0 * np.pi * 320.0 * t)).astype(np.int16)  # ~304 RMS
+    residual_bleed = (500.0 * np.sin(2.0 * np.pi * 260.0 * t)).astype(np.int16)  # ~354 RMS
+    user_frame = (965.0 * np.sin(2.0 * np.pi * 320.0 * t)).astype(np.int16)  # ~682 RMS
 
     monkeypatch.setattr(vad, "_score_silero", lambda f: 0.25)
     assert vad.process_playback_frame(spike_frame, playback_rms=0.12, aec_active=True) is False
     assert vad.process_playback_frame(spike_frame, playback_rms=0.12, aec_active=True) is False
 
     monkeypatch.setattr(vad, "_score_silero", lambda f: 0.15)
-    for _ in range(4):
+    for _ in range(6):
         assert vad.process_playback_frame(echo_frame, playback_rms=0.18, aec_active=True) is False
-    assert vad._bleed_rms <= 250.0
+    assert vad._bleed_rms <= 600.0
 
-    # Normal user speech ~300 RMS with prob=0.72 must trigger on hit #2 with min_voiced_frames satisfied
-    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.72)
+    # Residual speaker bleed (~350 RMS) even with high Silero speech prob must NOT self-trigger
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.85)
+    for _ in range(3):
+        assert vad.process_playback_frame(residual_bleed, playback_rms=0.18, aec_active=True) is False
+    assert vad.is_in_speech is False
+
+    # Normal user speech ~680 RMS with prob=0.78 must trigger on hit #2 with min_voiced_frames satisfied
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.78)
     assert vad.process_playback_frame(user_frame, playback_rms=0.18, aec_active=True) is False
     assert vad.process_playback_frame(user_frame, playback_rms=0.18, aec_active=True) is True
     assert vad.is_in_speech is True
@@ -1830,17 +1837,20 @@ def test_noiro_vad_aec_fast_single_frame_stop_and_consonant_dip_barge_in(
 
     t = np.arange(1024, dtype=np.float32) / 16000.0
     echo_frame = (150.0 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.int16)
-    stop_frame = (460.0 * np.sin(2.0 * np.pi * 320.0 * t)).astype(np.int16)  # ~325 RMS
-    soft_voice = (310.0 * np.sin(2.0 * np.pi * 320.0 * t)).astype(np.int16)  # ~219 RMS
+    residual_bleed = (500.0 * np.sin(2.0 * np.pi * 260.0 * t)).astype(np.int16)  # ~354 RMS
+    stop_frame = (1560.0 * np.sin(2.0 * np.pi * 320.0 * t)).astype(np.int16)  # ~1103 RMS
+    soft_voice = (965.0 * np.sin(2.0 * np.pi * 320.0 * t)).astype(np.int16)  # ~682 RMS
     consonant_dip = np.full(1024, 5, dtype=np.int16)
 
-    # 1. Single crisp "Stop!" frame triggers immediately on frame 1 (64 ms)
+    # 1. Residual bleed (~354 RMS, prob=0.85) stays ignored after 8-frame warmup, while crisp "Stop!" (~1100 RMS) triggers on frame 1
     vad = NoiroVoiceVAD(use_silero=True, min_utterance_samples=4096, min_voiced_frames=4, hangover_frames=3)
     vad.begin_playback_barge_in()
     monkeypatch.setattr(vad, "_score_silero", lambda f: 0.15)
-    for _ in range(5):
+    for _ in range(8):
         assert vad.process_playback_frame(echo_frame, playback_rms=0.18, aec_active=True) is False
     monkeypatch.setattr(vad, "_score_silero", lambda f: 0.85)
+    assert vad.process_playback_frame(residual_bleed, playback_rms=0.18, aec_active=True) is False
+    monkeypatch.setattr(vad, "_score_silero", lambda f: 0.90)
     assert vad.process_playback_frame(stop_frame, playback_rms=0.18, aec_active=True) is True
     assert vad.is_in_speech is True
 
@@ -1848,13 +1858,13 @@ def test_noiro_vad_aec_fast_single_frame_stop_and_consonant_dip_barge_in(
     vad2 = NoiroVoiceVAD(use_silero=True, min_utterance_samples=4096, min_voiced_frames=4, hangover_frames=3)
     vad2.begin_playback_barge_in()
     monkeypatch.setattr(vad2, "_score_silero", lambda f: 0.15)
-    for _ in range(5):
+    for _ in range(8):
         assert vad2.process_playback_frame(echo_frame, playback_rms=0.18, aec_active=True) is False
-    monkeypatch.setattr(vad2, "_score_silero", lambda f: 0.62)
+    monkeypatch.setattr(vad2, "_score_silero", lambda f: 0.75)
     assert vad2.process_playback_frame(soft_voice, playback_rms=0.18, aec_active=True) is False
     monkeypatch.setattr(vad2, "_score_silero", lambda f: 0.12)
     assert vad2.process_playback_frame(consonant_dip, playback_rms=0.18, aec_active=True) is False
-    monkeypatch.setattr(vad2, "_score_silero", lambda f: 0.62)
+    monkeypatch.setattr(vad2, "_score_silero", lambda f: 0.75)
     assert vad2.process_playback_frame(soft_voice, playback_rms=0.18, aec_active=True) is True
 
 
@@ -2548,3 +2558,589 @@ def test_post_tool_synthesis_ignores_background_chatter_and_allows_explicit_stop
     assert cancelled_reply == ""
     assert jl._noiro_tool_active is False
     assert not any(entry.startswith("Noiro:") for entry in logged)
+
+
+def test_noiro_go_to_web_result_negation_guard_prefix_reset_and_barge_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from core import noiro_tools as nt
+
+    # 1. "go to that web result" and "Then go to that." match wants_browser_open & resolve recent_links[0]
+    recent = [
+        {
+            "title": "Alphabet 90-day catalyst watch",
+            "url": "https://www.reuters.com/markets/googl-catalyst",
+            "domain": "reuters.com",
+            "snippet": "Citi put Alphabet on a 90-day catalyst watch.",
+        }
+    ]
+    assert nt.wants_browser_open("Noiro, could you go to that web result?") is True
+    assert nt.wants_browser_open("Then go to that.") is True
+    assert nt.wants_browser_open("You didn't go to that web result.") is False
+
+    opened: list[str] = []
+    for phrase in ("Noiro, could you go to that web result?", "Then go to that."):
+        opened_turn: list[str] = []
+        payload, label = nt.resolve_noiro_tool_context(
+            phrase,
+            [],
+            noiro_client_obj=None,
+            stock_fn=lambda s, **kw: "",
+            ddg_search_fn=lambda q, max_results=5: [],
+            format_ddg_fn=lambda q, r: "",
+            scrape_fn=lambda u, **kw: "",
+            allow_open_browser=True,
+            desktop_mode=True,
+            recent_links=recent,
+            opened_urls_out=opened_turn,
+            open_browser_fn=lambda u: opened.append(u) or (True, "vivaldi"),
+        )
+        assert label == "link:https://www.reuters.com/markets/googl-catalyst"
+        assert opened_turn == ["https://www.reuters.com/markets/googl-catalyst"]
+        assert "Desktop voice mode" in payload
+    assert opened == [
+        "https://www.reuters.com/markets/googl-catalyst",
+        "https://www.reuters.com/markets/googl-catalyst",
+    ]
+
+    # 2. Fresh self-contained command does not inherit stale misheard prefix, and barge-in mid-speech still logs reply
+    logged: list[str] = []
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: logged.append(txt),
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "is_available", lambda: True)
+    jl.set_persona("noiro")
+    jl._capture_desired = True
+    jl._noiro_recent_links = list(recent)
+    jl._noiro_pending_user_prefix = "Could you go to that word?"
+    jl._noiro_pending_user_ts = time.monotonic()
+
+    seen_user_prompts: list[str] = []
+    monkeypatch.setattr(
+        nt,
+        "open_public_url_in_browser",
+        lambda u: (True, "vivaldi"),
+    )
+
+    def fake_stream_barged(msgs, abort_event=None):
+        seen_user_prompts.append(msgs[-1]["content"])
+        yield ("polite_cold", "Alphabet article pulled up cleanly.")
+
+    monkeypatch.setattr(anubis_main.noiro_client, "chat_multi_turn_stream", fake_stream_barged)
+
+    def fake_speak_barged(stream, on_start=None, on_end=None, abort_event=None):
+        list(stream)
+        if on_start:
+            on_start()
+        if abort_event is not None:
+            abort_event.set()  # simulate user interrupting mid-sentence
+        if on_end:
+            on_end()
+        return False  # speak_sentence_stream returns False when aborted after starting
+
+    monkeypatch.setattr(anubis_main.noiro_voice, "speak_sentence_stream", fake_speak_barged)
+
+    my_gen, my_abort = jl._begin_noiro_turn()
+    jl._dispatch_noiro_transcript_locked("Noiro, could you go to that web result?", my_gen, my_abort)
+    assert seen_user_prompts and "Could you go to that word?" not in seen_user_prompts[-1]
+    assert "User request: Noiro, could you go to that web result?" in seen_user_prompts[-1]
+    assert any(entry == "Noiro: Alphabet article pulled up cleanly." for entry in logged)
+
+
+def test_noiro_news_query_cleanup_forum_demotion_and_reply_ranked_followup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from actions import web_search as ws
+    from core import noiro_tools as nt
+
+    # 1. Conversational news query cleanup strips spoken filler & preserves stock-news intent
+    q_clean = nt.extract_noiro_search_query(
+        "Could you tell me the catalyst for an NVIDIA, like any new catalyst"
+    )
+    assert q_clean is not None
+    low_q = q_clean.lower()
+    assert "could you tell me" not in low_q
+    assert "like any" not in low_q
+    assert low_q.count("catalyst") == 1
+    assert "nvidia" in low_q
+    assert "stock news" in low_q
+
+    q_sec = nt.extract_noiro_search_query(
+        "What do you think about the recent NVIDIA security headlines?"
+    )
+    assert q_sec is not None and "NVIDIA security headlines" in q_sec
+
+    # 2. run_web_search filters ad click links and demotes forums/drivers below real news articles
+    mixed_results = [
+        {
+            "title": "What's Happening with NVIDIA? Ad",
+            "url": "https://www.bing.com/aclick?ld=xyz&u=aHR0cHM6Ly9leGFtcGxlLmNvbQ==",
+            "snippet": "Sponsored ad.",
+        },
+        {
+            "title": "Catylist Control Center | NVIDIA GeForce Forums",
+            "url": "https://www.nvidia.com/en-us/geforce/forums/geforce-graphics-cards/5/124583/catylist-control-center/",
+            "snippet": "Legacy driver catalyst control center forum discussion.",
+        },
+        {
+            "title": "Download The Official NVIDIA Drivers | NVIDIA",
+            "url": "https://www.nvidia.com/en-us/drivers/",
+            "snippet": "Official GPU drivers.",
+        },
+        {
+            "title": "Massive Catalyst: Nvidia Could Surge 75 Percent in 2026",
+            "url": "https://www.fool.com/investing/2025/12/20/massive-catalyst-nvidia/",
+            "snippet": "AI chip demand could accelerate earnings growth.",
+        },
+        {
+            "title": "This could be the next catalyst for Nvidia stock, according to BofA",
+            "url": "https://www.investing.com/news/stock-market-news/nvidia-catalyst-bofa-4637723",
+            "snippet": "Bank of America analyst Vivek Arya highlights cash returns as Nvidia's next catalyst.",
+        },
+    ]
+    news_links: list[dict[str, str]] = []
+    nt.run_web_search(
+        q_clean,
+        ddg_search_fn=lambda q, max_results=5: list(mixed_results),
+        format_ddg_fn=ws._format_ddg,
+        scrape_top=False,
+        links_out=news_links,
+    )
+    news_urls = [item["url"] for item in news_links]
+    assert not any("bing.com/aclick" in u for u in news_urls)
+    assert news_urls[:2] == [
+        "https://www.fool.com/investing/2025/12/20/massive-catalyst-nvidia/",
+        "https://www.investing.com/news/stock-market-news/nvidia-catalyst-bofa-4637723",
+    ]
+
+    # Explicit driver queries keep official driver link first
+    driver_links: list[dict[str, str]] = []
+    nt.run_web_search(
+        "NVIDIA GeForce driver download",
+        ddg_search_fn=lambda q, max_results=5: [mixed_results[2], mixed_results[3]],
+        format_ddg_fn=ws._format_ddg,
+        scrape_top=False,
+        links_out=driver_links,
+    )
+    assert driver_links[0]["url"] == "https://www.nvidia.com/en-us/drivers/"
+
+    # 3. Reply-aware ranking elevates the exact article Noiro summarized
+    reply_text = (
+        "Ramping up cash returns to shareholders could be the next re-rating catalyst for Nvidia, "
+        "Bank of America analysts led by Vivek Arya said Monday."
+    )
+    ranked = nt.rank_links_for_reply(news_links, reply_text)
+    assert ranked[0]["url"] == "https://www.investing.com/news/stock-market-news/nvidia-catalyst-bofa-4637723"
+    assert nt.wants_browser_open("Go to that news in the web.") is True
+
+    # 4. End-to-end desktop Noiro flow: Turn 1 interrupted mid-speech -> Turn 2 opens summarized article
+    logged: list[str] = []
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: logged.append(txt),
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "is_available", lambda: True)
+    jl.set_persona("noiro")
+    jl._capture_desired = True
+
+    monkeypatch.setattr(
+        ws,
+        "_ddg_search",
+        lambda q, max_results=5: [mixed_results[1], mixed_results[3], mixed_results[4]],
+    )
+    monkeypatch.setattr(
+        nt,
+        "scrape_webpage",
+        lambda u, **kw: f"URL: {u}\nTitle: Mocked\n\nMocked body",
+    )
+    opened_urls: list[str] = []
+    monkeypatch.setattr(
+        nt,
+        "open_public_url_in_browser",
+        lambda u: opened_urls.append(u) or (True, "vivaldi"),
+    )
+
+    turn_num = {"i": 0}
+
+    def fake_stream_news(msgs, abort_event=None):
+        turn_num["i"] += 1
+        if turn_num["i"] == 1:
+            yield ("polite_cold", reply_text)
+        else:
+            yield ("polite_cold", "Pulled up the Bank of America article in your browser.")
+
+    monkeypatch.setattr(anubis_main.noiro_client, "chat_multi_turn_stream", fake_stream_news)
+
+    def fake_speak_news(stream, on_start=None, on_end=None, abort_event=None):
+        list(stream)
+        if on_start:
+            on_start()
+        if turn_num["i"] == 1 and abort_event is not None:
+            abort_event.set()
+            if on_end:
+                on_end()
+            return False
+        if on_end:
+            on_end()
+        return True
+
+    monkeypatch.setattr(anubis_main.noiro_voice, "speak_sentence_stream", fake_speak_news)
+
+    gen1, abort1 = jl._begin_noiro_turn()
+    jl._dispatch_noiro_transcript_locked(
+        "Could you tell me the catalyst for an NVIDIA, like any new catalyst",
+        gen1,
+        abort1,
+    )
+    assert jl._noiro_recent_links[0]["url"] == (
+        "https://www.investing.com/news/stock-market-news/nvidia-catalyst-bofa-4637723"
+    )
+
+    gen2, abort2 = jl._begin_noiro_turn()
+    jl._dispatch_noiro_transcript_locked("Go to that news in the web.", gen2, abort2)
+    assert opened_urls == [
+        "https://www.investing.com/news/stock-market-news/nvidia-catalyst-bofa-4637723"
+    ]
+    assert any(entry == "SYS: Opened investing.com in browser." for entry in logged)
+    assert not any("nvidia.com" in u for u in opened_urls)
+
+
+def test_noiro_no_unsolicited_browser_open_and_followup_website_after_normal_inquiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from actions import web_search as ws
+    from core import noiro_tools as nt
+
+    # 1. User rule: "tell me..." / "look up..." speak only; "pull up..." / "show them to me" open browser
+    q_tell = "Tell me any news catalyst on Nvidia"
+    q_lookup = "Could you look up recent catalysts for news on Nvidia stocks?"
+    q_sourdough = "What are the recent ways of baking sourdough bread?"
+    for q in (q_tell, q_lookup, q_sourdough):
+        assert nt.wants_browser_open(q) is False, q
+        assert nt.extract_noiro_stock_symbol(q) is None, q
+
+    for open_phrase in (
+        "Could you pull up these news data?",
+        "Pull up Nvidia news catalysts",
+        "Okay, yeah, show them to me.",
+        "Okay, yeah, show them to me in my browser.",
+        "Show it to me",
+        "Could you go to that exact website where you got this information from?",
+        "Pull up the web result",
+        "Pull it up",
+    ):
+        assert nt.wants_browser_open(open_phrase) is True, open_phrase
+
+    assert nt.extract_noiro_stock_symbol("Could you analyze Nvidia stocks?") == "NVDA"
+    extracted_sd = nt.extract_noiro_search_query(q_sourdough)
+    assert extracted_sd is not None and "sourdough" in extracted_sd.lower()
+
+    # 2. Corporate newsroom homepages (nvidianews.nvidia.com) are demoted behind financial news articles
+    mixed_nv_links: list[dict[str, str]] = []
+    nt.run_web_search(
+        "NVIDIA stock news",
+        ddg_search_fn=lambda q, max_results=5: [
+            {
+                "title": "Latest News | NVIDIA Newsroom",
+                "url": "https://nvidianews.nvidia.com/news/latest",
+                "snippet": "Wildfire crop satellite data press releases.",
+            },
+            {
+                "title": "Shares slip in Asia, Nvidia saga keeps focus on AI risk",
+                "url": "https://finance.yahoo.com/markets/stocks/articles/asia-shares-nvda-123.html",
+                "snippet": "Taiwan stocks tumble 5% amid shipment reviews.",
+            },
+        ],
+        format_ddg_fn=ws._format_ddg,
+        scrape_top=False,
+        links_out=mixed_nv_links,
+    )
+    assert mixed_nv_links[0]["url"] == "https://finance.yahoo.com/markets/stocks/articles/asia-shares-nvda-123.html"
+
+    # 3. End-to-end desktop flow
+    logged: list[str] = []
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: logged.append(txt),
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "is_available", lambda: False)
+    jl.set_persona("noiro")
+
+    search_queries: list[str] = []
+
+    def fake_ddg(q: str, max_results: int = 5):
+        search_queries.append(q)
+        ql = q.lower()
+        if "slips in asia" in ql or "financing angst" in ql:
+            return [
+                {
+                    "title": "Shares slip in Asia, Nvidia saga keeps focus on AI risk",
+                    "url": "https://finance.yahoo.com/markets/stocks/articles/asia-shares-nvda-123.html",
+                    "snippet": "Taiwan stocks tumble 5% amid shipment reviews.",
+                }
+            ]
+        if "sourdough" in ql:
+            return [
+                {
+                    "title": "Modern Sourdough Baking Methods",
+                    "url": "https://www.seriouseats.com/sourdough-methods",
+                    "snippet": "Autolyse and cold retard techniques.",
+                }
+            ]
+        if "rust" in ql or "borrow" in ql:
+            return [
+                {
+                    "title": "References and Borrowing - The Rust Programming Language",
+                    "url": "https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html",
+                    "snippet": "How Rust's borrow checker enforces ownership rules.",
+                }
+            ]
+        return [
+            {
+                "title": "Latest News | NVIDIA Newsroom",
+                "url": "https://nvidianews.nvidia.com/news/latest",
+                "snippet": "Wildfire crop satellite data press releases.",
+            },
+            {
+                "title": "Nvidia Stock Catalysts This Week",
+                "url": "https://www.reuters.com/technology/nvda-week-catalysts",
+                "snippet": "Quarterly datacenter catalysts for NVIDIA.",
+            },
+        ]
+
+    monkeypatch.setattr(ws, "_ddg_search", fake_ddg)
+    monkeypatch.setattr(
+        anubis_main,
+        "get_stock_analysis",
+        lambda sym, launch_browser=False: "=== STOCK ANALYSIS: NVDA ===",
+        raising=False,
+    )
+    import actions.stock_actions as sa
+    monkeypatch.setattr(sa, "get_stock_analysis", lambda sym, launch_browser=False: "=== STOCK ANALYSIS: NVDA ===")
+    monkeypatch.setattr(nt, "scrape_webpage", lambda u, **kw: f"URL: {u}\nTitle: Mocked\n\nBody")
+    opened: list[str] = []
+    monkeypatch.setattr(nt, "open_public_url_in_browser", lambda u: opened.append(u) or (True, "vivaldi"))
+
+    reply_box = {"text": "Reviewed and answered."}
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "chat_multi_turn",
+        lambda msgs: ("polite_cold", reply_box["text"]),
+    )
+
+    # Turn A: "look up recent catalysts for news on Nvidia stocks" -> web search only, NO browser launch
+    jl._handle_noiro_desktop_text(q_lookup, speak_reply=False)
+    assert opened == []
+    assert jl._noiro_recent_links[0]["url"] == "https://www.reuters.com/technology/nvda-week-catalysts"
+
+    # Follow-ups "Okay, yeah, show them to me." & "... in my browser." open recent_links[0] WITHOUT re-searching DDG
+    ddg_count_before = len(search_queries)
+    for followup in (
+        "Okay, yeah, show them to me.",
+        "Okay, yeah, show them to me in my browser.",
+        "Could you go to that exact website where you got this information from?",
+    ):
+        opened.clear()
+        jl._handle_noiro_desktop_text(followup, speak_reply=False)
+        assert opened == ["https://www.reuters.com/technology/nvda-week-catalysts"], followup
+    assert len(search_queries) == ddg_count_before
+
+    # Turn B: "Tell me any news catalyst on Nvidia" -> speak only, NO browser launch
+    opened.clear()
+    jl._handle_noiro_desktop_text(q_tell, speak_reply=False)
+    assert opened == []
+
+    # Turn C: After stock:NVDA turn with headline reply, "Could you pull up these news data?"
+    # searches the headline (NOT "NVIDIA Could you pull up these news data") and opens financial news (NOT TradingView)
+    with jl._noiro_lock:
+        jl._noiro_history.clear()
+    reply_box["text"] = "Nvidia slips in Asia as AI financing angst persists. Taiwan stocks tumble 5% amid shipment reviews."
+    jl._handle_noiro_desktop_text("Could you analyze NVDA stock?", speak_reply=False)
+    assert opened == []
+    search_queries.clear()
+    reply_box["text"] = "Opened the Yahoo Finance report."
+    jl._handle_noiro_desktop_text("Could you pull up these news data?", speak_reply=False)
+    assert search_queries and "pull up" not in search_queries[-1].lower()
+    assert "slips in asia" in search_queries[-1].lower()
+    assert opened == ["https://finance.yahoo.com/markets/stocks/articles/asia-shares-nvda-123.html"]
+
+    # Turn D: Sourdough recent ways -> no browser open; follow-up opens sourdough
+    opened.clear()
+    jl._handle_noiro_desktop_text(q_sourdough, speak_reply=False)
+    assert opened == []
+    jl._handle_noiro_desktop_text("Could you go to a website for that?", speak_reply=False)
+    assert opened == ["https://www.seriouseats.com/sourdough-methods"]
+
+    # Turn E: Non-tool inquiry clears stale links, then bare follow-up + explicit topic follow-up open Rust docs
+    opened.clear()
+    jl._handle_noiro_desktop_text("How does Rust borrow checking work?", speak_reply=False)
+    assert jl._noiro_recent_links == []
+    assert opened == []
+    jl._handle_noiro_desktop_text("Could you go to a website for that?", speak_reply=False)
+    assert opened == ["https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html"]
+
+    opened.clear()
+    jl._noiro_recent_links = [
+        {
+            "title": "Nvidia Stock Catalysts This Week",
+            "url": "https://www.reuters.com/technology/nvda-week-catalysts",
+            "domain": "reuters.com",
+            "snippet": "Quarterly datacenter catalysts for NVIDIA.",
+        }
+    ]
+    jl._handle_noiro_desktop_text(
+        "Could you go where you got this information about Rust borrow checking?",
+        speak_reply=False,
+    )
+    assert opened == ["https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html"]
+
+
+def test_noiro_self_echo_fuzzy_rejection_and_news_catalyst_self_correction() -> None:
+    from core import noiro_tools as nt
+
+    # Fuzzy self-echoes observed from residual USB-dock AEC bleed must be suppressed
+    assert nc.is_noiro_self_echo(
+        "Cattle mock.",
+        "Cattle markets show similar volatility patterns, with key resistance around $0.78.",
+    ) is True
+    assert nc.is_noiro_self_echo(
+        "Cattle mop.",
+        "[CATTLE MOCK] The volatility in cattle futures mirrors the erratic swings seen in tech sectors.",
+    ) is True
+    assert nc.is_noiro_self_echo(
+        "Cattle mop.",
+        "The cattle market shows signs of instability, with volatility clustering around $0.65.",
+    ) is True
+    assert nc.is_noiro_self_echo(
+        "And you scale it.",
+        "The new scalar list on Nvidia shows volatility clustering around $0.65.",
+    ) is True
+
+    # Real user commands & inquiries must NOT be suppressed
+    spoken = "News catalysts for Nvidia include regulatory scrutiny, supply chain disruptions, and shifts in AI demand."
+    assert nc.is_noiro_self_echo("Stop.", spoken) is False
+    assert nc.is_noiro_self_echo("Back to Orion", spoken) is False
+    assert nc.is_noiro_self_echo("Tell me more about it.", spoken) is False
+    assert nc.is_noiro_self_echo("What about Apple?", spoken) is False
+    assert nc.is_noiro_self_echo("Go to that news in the web.", spoken) is False
+    assert nc.is_noiro_self_echo("Check Tesla stock.", spoken) is False
+
+    # Spoken self-correction: "Scaling. No, I mean news catalysts in Nvidia."
+    q = nt.extract_noiro_search_query("Scaling. No, I mean news catalysts in Nvidia.")
+    assert q is not None
+    assert "news catalysts" in q.lower()
+    assert "nvidia" in q.lower()
+    assert "scaling" not in q.lower()
+
+
+
+def test_noiro_google_images_direct_url_and_wrong_url_rejection_breaks_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from actions import web_search as ws
+    from core import noiro_tools as nt
+
+    cat_url = "https://www.google.com/search?tbm=isch&q=cat"
+
+    # 1-3. Direct results URLs for image / on-Google asks; normal page asks are untouched
+    assert nt._build_direct_browser_search_url("Pull up cat images in Google.")["url"] == cat_url
+    assert nt._build_direct_browser_search_url("Pull up cat images in the browser.")["url"] == cat_url
+    assert (
+        nt._build_direct_browser_search_url("Pull up Python dataclasses on Google.")["url"]
+        == "https://www.google.com/search?q=Python+dataclasses"
+    )
+    assert nt._build_direct_browser_search_url("open the NVIDIA earnings page in my browser") is None
+    assert nt._build_direct_browser_search_url("Could you pull up these news data?") is None
+    assert nt._build_direct_browser_search_url("Tell me about cat images") is None
+
+    # 4. Bare search-engine homepages are demoted
+    assert nt._is_low_signal_news_url("https://images.google.com/") is True
+    assert nt._is_low_signal_news_url("https://www.google.com/") is True
+    assert nt._is_low_signal_news_url(cat_url) is False
+
+    # 5. Rejecting a bad link evicts it
+    bad = [{"url": "https://images.google.com/", "domain": "images.google.com", "title": "Google Images", "snippet": ""}]
+    assert nt.should_clear_recent_links("No, you just pulled up a google.com.", bad) is True
+
+    # End-to-end desktop flow: no DDG needed, no homepage loop
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: None,
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "is_available", lambda: False)
+    jl.set_persona("noiro")
+
+    def fail_ddg(*a, **kw):
+        raise AssertionError("Image/on-Google asks must not hit DDG")
+
+    monkeypatch.setattr(ws, "_ddg_search", fail_ddg)
+    opened: list[str] = []
+    monkeypatch.setattr(nt, "open_public_url_in_browser", lambda u: opened.append(u) or (True, "vivaldi"))
+    monkeypatch.setattr(anubis_main.noiro_client, "chat_multi_turn", lambda msgs: ("polite_cold", "Done."))
+
+    jl._handle_noiro_desktop_text("Pull up cat images in Google.", speak_reply=False)
+    assert opened == [cat_url]
+
+    # Simulate the old bad state, then the user rejects it
+    jl._noiro_recent_links = list(bad)
+    jl._handle_noiro_desktop_text("No, you just pulled up a google.com.", speak_reply=False)
+    assert jl._noiro_recent_links == []
+
+    opened.clear()
+    jl._handle_noiro_desktop_text("Okay, can you pull that up?", speak_reply=False)
+    assert opened == [cat_url]
+    assert "https://images.google.com/" not in opened

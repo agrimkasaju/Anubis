@@ -179,37 +179,36 @@ class NoiroVoiceVAD:
             prob = self._score_silero(frame)
             speaker_active = float(playback_rms) > 0.015
 
-            # Calibrate speaker bleed baseline without letting AEC startup transients latch
+            # Calibrate speaker bleed baseline without letting AEC/USB startup transients latch
             if aec_active:
                 conv_step = self._barge_frames
                 if speaker_active:
                     self._active_bleed_frames += 1
                     conv_step = self._active_bleed_frames
-                if (speaker_active and self._active_bleed_frames <= 4) or (
+                if (speaker_active and self._active_bleed_frames <= 8) or (
                     not speaker_active and self._barge_frames <= 4
                 ):
                     if conv_step >= 3:
                         if self._bleed_rms <= 0.0:
-                            self._bleed_rms = min(250.0, mic_rms)
+                            self._bleed_rms = min(600.0, mic_rms)
                         else:
-                            self._bleed_rms = min(250.0, 0.70 * self._bleed_rms + 0.30 * mic_rms)
+                            self._bleed_rms = min(600.0, 0.70 * self._bleed_rms + 0.30 * mic_rms)
                     return False
 
-                if prob is None or prob < 0.45:
-                    self._bleed_rms = min(250.0, 0.85 * self._bleed_rms + 0.15 * mic_rms)
-
-                rms_thresh = max(160.0, self._bleed_rms * 1.35)
-                prob_thresh = 0.58
+                rms_thresh = max(550.0, self._bleed_rms * 2.2)
+                prob_thresh = 0.72
                 fast_interrupt = (
                     prob is not None
-                    and prob >= 0.80
-                    and mic_rms >= max(240.0, self._bleed_rms * 1.8)
+                    and prob >= 0.88
+                    and mic_rms >= max(950.0, self._bleed_rms * 2.8)
                 )
                 is_user_interrupt = (
                     (prob >= prob_thresh and mic_rms >= rms_thresh)
                     if prob is not None
                     else (mic_rms >= rms_thresh)
                 )
+                if not is_user_interrupt and not fast_interrupt:
+                    self._bleed_rms = min(600.0, 0.85 * self._bleed_rms + 0.15 * mic_rms)
                 self._barge_recent_hits.append(bool(is_user_interrupt))
                 triggered = fast_interrupt or (sum(self._barge_recent_hits) >= 2)
                 if triggered:
@@ -409,7 +408,7 @@ class NoiroSTTEngine:
             beam_size=3,
             vad_filter=False,
             condition_on_previous_text=False,
-            initial_prompt="Noiro, Orion, Nvidia, NVDA, Tesla, TSLA, stock analyzer, catalysts, stop, back to Orion.",
+            initial_prompt="Noiro, Orion, Nvidia, NVDA, Tesla, TSLA, stock analyzer, news catalysts, catalysts, stop, back to Orion.",
         )
         kept: list[str] = []
         max_no_speech = 0.0
