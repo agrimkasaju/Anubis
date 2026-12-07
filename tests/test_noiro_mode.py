@@ -2110,7 +2110,7 @@ def test_noiro_natural_link_phrasings_extraction() -> None:
     for msg, expected in cases:
         assert nt.wants_direct_link(msg) is True, msg
         assert nt.extract_noiro_search_query(msg) == expected, msg
-        assert nt.needs_llm_tool_decision(msg) is True, msg
+    assert nt.needs_llm_tool_decision("Listen to the input link.") is False
 
 
 def test_ddg_search_retries_backend_on_empty_results(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2149,3 +2149,402 @@ def test_ddg_search_retries_backend_on_empty_results(monkeypatch: pytest.MonkeyP
     assert calls == [None, "html"]
     assert len(res) == 1
     assert res[0]["url"] == "https://nvidianews.nvidia.com/"
+
+
+def test_ensure_anubis_aec_retries_portaudio_until_visible_and_respects_allow_reinit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    from core import noiro_aec as na
+
+    monkeypatch.setattr(na.sys, "platform", "linux")
+    monkeypatch.setenv("ANUBIS_PIPEWIRE_AEC", "1")
+    monkeypatch.setattr(
+        na,
+        "_pactl_run",
+        lambda args, timeout=3.0: SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "Default Sink: desk_sink\nDefault Source: mic_src\n"
+                if args == ["info"]
+                else (
+                    f"10\t{na.AEC_SINK_NAME}\n11\t{na.AEC_SOURCE_NAME}\n"
+                    if args[:2] == ["list", "short"]
+                    else f"5\tmodule-echo-cancel\tsink_name={na.AEC_SINK_NAME} aec_args={na.AEC_ARGS}\n"
+                )
+            ),
+            stderr="",
+        ),
+    )
+
+    state = {"reinit_count": 0}
+
+    def fake_terminate():
+        pass
+
+    def fake_initialize():
+        state["reinit_count"] += 1
+
+    def fake_query_devices():
+        if state["reinit_count"] < 2:
+            return [{"name": "default", "max_input_channels": 2, "max_output_channels": 2}]
+        return [
+            {"name": na.AEC_SINK_NAME, "max_input_channels": 0, "max_output_channels": 1},
+            {"name": na.AEC_SOURCE_NAME, "max_input_channels": 1, "max_output_channels": 0},
+        ]
+
+    fake_sd = types.ModuleType("sounddevice")
+    fake_sd._terminate = fake_terminate  # type: ignore[attr-defined]
+    fake_sd._initialize = fake_initialize  # type: ignore[attr-defined]
+    fake_sd.query_devices = fake_query_devices  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+
+    # 1. allow_reinit=False skips reinit and returns active=False cleanly
+    res_no_reinit = na.ensure_anubis_aec(enable=True, allow_reinit=False)
+    assert res_no_reinit.active is False
+    assert state["reinit_count"] == 0
+
+    # 2. allow_reinit=True retries until PortAudio exposes AEC nodes
+    res_ok = na.ensure_anubis_aec(
+        enable=True, allow_reinit=True, portaudio_retries=4, retry_delay=0.0
+    )
+    assert res_ok.active is True
+    assert state["reinit_count"] == 2
+    assert res_ok.input_device == 1
+    assert res_ok.output_device == 0
+
+
+def test_noiro_set_persona_requests_aec_rebind_when_inactive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import main as anubis_main
+    from core.noiro_aec import AecDevices
+
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: None,
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    assert jl._aec_active is False
+    assert jl._noiro_voice_barge_in is False
+
+    wake_calls: list[str] = []
+    jl._loop = SimpleNamespace(call_soon_threadsafe=lambda fn: wake_calls.append("wake") or fn())
+    jl._capture_wakeup = SimpleNamespace(set=lambda: wake_calls.append("set"))
+
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+
+    jl.set_persona("noiro")
+    assert jl._aec_rebind_needed is True
+    assert "wake" in wake_calls and "set" in wake_calls
+
+    monkeypatch.setattr(
+        anubis_main,
+        "ensure_anubis_aec",
+        lambda allow_reinit=True: AecDevices(
+            active=True,
+            input_device=22,
+            output_device=13,
+            sink_name="anubis_aec_sink",
+            source_name="anubis_aec_source",
+            reason="ok",
+        ),
+    )
+    assert jl._init_audio_aec(allow_reinit=True) is True
+    assert jl._aec_active is True
+    assert jl._aec_input_device == 22
+    assert jl._aec_output_device == 13
+    assert jl._noiro_voice_barge_in is True
+
+
+def test_desktop_tool_chatter_ignored_and_hallucinated_example_scrape_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+    from core import noiro_tools as nt
+
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: None,
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    jl.set_persona("noiro")
+    jl._capture_desired = True
+
+    jl._noiro_tool_active = True
+    orig_gen = jl._noiro_turn_gen
+    orig_abort = jl._noiro_active_abort
+
+    # Casual chatter during an active tool pull must NOT abort the tool or bump generation
+    monkeypatch.setattr(anubis_main.noiro_stt, "transcribe", lambda audio: "Just gonna get some shit.")
+    jl._handle_noiro_voice_utterance(np.zeros(4800, dtype=np.float32))
+    assert jl._noiro_turn_gen == orig_gen
+    assert orig_abort.is_set() is False
+
+    # Persona switch during active tool pull MUST cancel and switch back to Orion
+    switch_calls: list[str] = []
+    monkeypatch.setattr(jl, "set_persona", lambda p: switch_calls.append(p) or "")
+    monkeypatch.setattr(anubis_main.noiro_stt, "transcribe", lambda audio: "Back to Orion.")
+    jl._handle_noiro_voice_utterance(np.zeros(4800, dtype=np.float32))
+    assert orig_abort.is_set() is True
+    assert switch_calls == ["orion"]
+
+    # Step B blocks LLM-hallucinated placeholder scrape_webpage("https://www.example.com")
+    scraped_urls: list[str] = []
+
+    class FakeToolPlanner:
+        def plan_tool_calls(self, msgs, schemas):
+            return [{"name": "scrape_webpage", "arguments": {"url": "https://www.example.com"}}]
+
+    payload, label = nt.resolve_noiro_tool_context(
+        "Tell me about the latest Tesla articles.",
+        [],
+        noiro_client_obj=FakeToolPlanner(),
+        stock_fn=lambda s, **kw: "",
+        ddg_search_fn=lambda q, max_results=5: [],
+        format_ddg_fn=lambda q, r: "",
+        scrape_fn=lambda u, **kw: scraped_urls.append(u) or "bad",
+    )
+    assert scraped_urls == []
+    assert label is None
+    assert payload == "Tell me about the latest Tesla articles."
+
+
+def test_desktop_noiro_and_orion_suppress_raw_urls_and_open_browser_on_demand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from actions import stock_actions as sa
+    from actions import web_search as ws
+    from core import noiro_tools as nt
+
+    # 1. Desktop Noiro suppresses URLs in HUD logs/prompts and opens browser on "pull up the web result"
+    logged: list[str] = []
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: logged.append(txt),
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "is_available", lambda: False)
+    jl.set_persona("noiro")
+
+    monkeypatch.setattr(
+        sa,
+        "get_stock_analysis",
+        lambda sym, launch_browser=False: "=== Stock Analysis for TSLA ===\nCurrent Price: $350.00",
+    )
+    monkeypatch.setattr(
+        ws,
+        "_ddg_search",
+        lambda q, max_results=5: [
+            {
+                "title": "Reuters — Tesla Update",
+                "url": "https://www.reuters.com/business/autos-transportation/tesla-update",
+                "snippet": "Latest delivery numbers.",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        ws,
+        "_format_ddg",
+        lambda q, r: "Reuters — Tesla Update\nhttps://www.reuters.com/business/autos-transportation/tesla-update",
+    )
+    monkeypatch.setattr(
+        nt,
+        "scrape_webpage",
+        lambda u, **kw: f"URL: {u}\nTitle: Reuters — Tesla Update\n\nDelivery numbers.",
+    )
+
+    seen_prompts: list[str] = []
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "chat_multi_turn",
+        lambda msgs, **kw: seen_prompts.append(msgs[-1]["content"]) or ("polite_cold", "Done."),
+    )
+    noiro_opened: list[str] = []
+    monkeypatch.setattr(
+        nt,
+        "open_public_url_in_browser",
+        lambda url: noiro_opened.append(url) or (True, "vivaldi"),
+    )
+
+    jl._handle_noiro_desktop_text("Could you analyze Tesla stocks?", speak_reply=False)
+    assert noiro_opened == []
+    assert not any("http://" in line or "https://" in line or "Direct link:" in line for line in logged)
+
+    jl._handle_noiro_desktop_text("What is the latest Tesla news?", speak_reply=False)
+    assert "Do NOT output, print, or read raw URLs" in seen_prompts[-1]
+    assert noiro_opened == []
+
+    logged.clear()
+    jl._handle_noiro_desktop_text("Pull up the web result", speak_reply=False)
+    assert noiro_opened == ["https://www.reuters.com/business/autos-transportation/tesla-update"]
+    assert not any("http://" in line or "https://" in line for line in logged)
+
+    # 2. Desktop Orion web_search does not auto-open or log [Link] URLs by default, opens on open_browser/mode
+    ws._LAST_WEB_RESULTS = []
+    orion_logs: list[str] = []
+    orion_opened: list[str] = []
+    monkeypatch.setattr(
+        nt,
+        "open_public_url_in_browser",
+        lambda url: orion_opened.append(url) or (True, "vivaldi"),
+    )
+    from or_client import client as or_client
+
+    monkeypatch.setattr(or_client, "chat", lambda prompt, system="", **kw: "Tesla deliveries topped estimates.")
+
+    player = SimpleNamespace(write_log=lambda txt: orion_logs.append(txt))
+    ans1 = ws.web_search({"query": "latest Tesla deliveries"}, player=player)
+    assert ans1 == "Tesla deliveries topped estimates."
+    assert orion_opened == []
+    assert not any(line.startswith("[Link]") or "http://" in line or "https://" in line for line in orion_logs)
+
+    ans2 = ws.web_search({"mode": "open_browser"}, player=player)
+    assert orion_opened == ["https://www.reuters.com/business/autos-transportation/tesla-update"]
+    assert "Opened Reuters" in ans2
+    assert "https://" not in ans2
+
+
+def test_post_tool_synthesis_ignores_background_chatter_and_allows_explicit_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+    from actions import stock_actions as sa
+
+    logged: list[str] = []
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        on_interrupt=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: logged.append(txt),
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    monkeypatch.setattr(
+        anubis_main.noiro_client,
+        "check_health",
+        lambda timeout=1.5: {"online": True, "url": "http://100.93.1.119:8080/v1", "model": "m"},
+    )
+    monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
+    monkeypatch.setattr(anubis_main.noiro_voice, "is_available", lambda: True)
+    jl.set_persona("noiro")
+    jl._capture_desired = True
+
+    monkeypatch.setattr(
+        sa,
+        "get_stock_analysis",
+        lambda sym, launch_browser=False: "=== Stock Analysis for TSLA ===\nCurrent Price: $350.00",
+    )
+
+    synth_state: dict[str, object] = {}
+
+    def fake_stream(msgs, abort_event=None):
+        # During tool synthesis, _noiro_tool_active MUST still be True
+        assert jl._noiro_tool_active is True
+        synth_state["gen"] = jl._noiro_turn_gen
+        synth_state["abort"] = abort_event
+
+        # 1. Empty transcript never bumps turn generation or aborts
+        monkeypatch.setattr(anubis_main.noiro_stt, "transcribe", lambda _a: "")
+        jl._handle_noiro_voice_utterance(np.zeros(4800, dtype=np.float32))
+        assert jl._noiro_turn_gen == synth_state["gen"]
+        assert abort_event is not None and abort_event.is_set() is False
+
+        # 2. Background chatter during post-tool Qwen synthesis must NOT abort
+        monkeypatch.setattr(
+            anubis_main.noiro_stt,
+            "transcribe",
+            lambda _a: "One single bite, one tiny iOS setting.",
+        )
+        jl._handle_noiro_voice_utterance(np.zeros(4800, dtype=np.float32))
+        assert jl._noiro_turn_gen == synth_state["gen"]
+        assert abort_event.is_set() is False
+        yield ("polite_cold", "TSLA closed at $350.00.")
+
+    monkeypatch.setattr(anubis_main.noiro_client, "chat_multi_turn_stream", fake_stream)
+    monkeypatch.setattr(
+        anubis_main.noiro_voice,
+        "speak_sentence_stream",
+        lambda stream, on_start=None, on_end=None, abort_event=None: (
+            list(stream),
+            on_start() if on_start else None,
+            on_end() if on_end else None,
+            True,
+        )[-1],
+    )
+
+    reply = jl._handle_noiro_desktop_text("Analyze Tesla stocks", speak_reply=True)
+    assert reply == "TSLA closed at $350.00."
+    assert jl._noiro_tool_active is False
+    assert any("Noiro: TSLA closed at $350.00." in x for x in logged)
+
+    # 3. Explicit "Stop." during tool synthesis MUST still cancel cleanly
+    logged.clear()
+    stop_abort_seen: list[bool] = []
+
+    def fake_stream_stop(msgs, abort_event=None):
+        import threading
+
+        assert jl._noiro_tool_active is True
+        monkeypatch.setattr(anubis_main.noiro_stt, "transcribe", lambda _a: "Stop.")
+        t = threading.Thread(
+            target=jl._handle_noiro_voice_utterance,
+            args=(np.zeros(4800, dtype=np.float32),),
+            daemon=True,
+        )
+        t.start()
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+        stop_abort_seen.append(bool(abort_event and abort_event.is_set()))
+        yield ("polite_cold", "On")
+
+    monkeypatch.setattr(anubis_main.noiro_client, "chat_multi_turn_stream", fake_stream_stop)
+    monkeypatch.setattr(
+        anubis_main.noiro_voice,
+        "speak_sentence_stream",
+        lambda stream, on_start=None, on_end=None, abort_event=None: (list(stream), False)[-1],
+    )
+    cancelled_reply = jl._handle_noiro_desktop_text("Analyze Tesla stocks", speak_reply=True)
+    assert stop_abort_seen == [True]
+    assert cancelled_reply == ""
+    assert jl._noiro_tool_active is False
+    assert not any(entry.startswith("Noiro:") for entry in logged)

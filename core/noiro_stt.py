@@ -409,7 +409,7 @@ class NoiroSTTEngine:
             beam_size=3,
             vad_filter=False,
             condition_on_previous_text=False,
-            initial_prompt="Noiro, Orion, Nvidia, NVDA, stock analyzer, catalysts, stop, back to Orion.",
+            initial_prompt="Noiro, Orion, Nvidia, NVDA, Tesla, TSLA, stock analyzer, catalysts, stop, back to Orion.",
         )
         kept: list[str] = []
         max_no_speech = 0.0
