@@ -12,7 +12,7 @@ import webbrowser
 from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any, Callable
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import httpx
 
@@ -183,7 +183,13 @@ _EXPLICIT_SEARCH_RE = re.compile(
 _LIVE_NEWS_RE = re.compile(
     r"\b(?:new|recent|latest|today'?s|current|breaking|live)\b.{0,45}\b"
     r"(?:news|headlines?|catalysts?|risks?|concerns?|headwinds?|scandals?|allegations?|lawsuits?|"
-    r"updates?|events?|price|earnings|release|status|vulnerabilit(?:y|ies)|security|outage|score|results?)\b",
+    r"updates?|events?|price|earnings|release|status|vulnerabilit(?:y|ies)|security|outage|score|results?|"
+    r"ways?|methods?|techniques?|approaches?|trends?|developments?)\b",
+    re.IGNORECASE,
+)
+_NEWS_RECENCY_RE = re.compile(
+    r"\b(?:news|headlines?|catalysts?|updates?|events?)\b.{0,45}\b"
+    r"(?:today|this\s+week|this\s+month|recently|lately|now)\b",
     re.IGNORECASE,
 )
 _FOLLOWUP_WEB_RESEARCH_RE = re.compile(
@@ -193,7 +199,7 @@ _FOLLOWUP_WEB_RESEARCH_RE = re.compile(
     re.IGNORECASE,
 )
 _NEWS_ABOUT_RE = re.compile(
-    r"\b(?:news|headlines)\s+(?:about|on|for)\s+(.+)$",
+    r"\b(?:news(?:\s+catalysts?)?|headlines?|catalysts?)\s+(?:about|on|for|in)\s+(.+)$",
     re.IGNORECASE,
 )
 _WHAT_HAPPENED_RE = re.compile(
@@ -384,17 +390,192 @@ def extract_links_from_search_results(
     return links
 
 
+_NEGATED_BROWSER_RE = re.compile(
+    r"\b(?:didn'?t|did\s+not|haven'?t|have\s+not|never|won'?t|can'?t|not)\s+(?:go|open|pull|navigate|show|visit)\b",
+    re.IGNORECASE,
+)
+
+_LOW_SIGNAL_PATH_MARKERS = (
+    "/forums/",
+    "/forum/",
+    "/drivers/",
+    "/download/",
+    "/support/",
+    "/community/",
+    "/help/",
+)
+_LOW_SIGNAL_HOST_PREFIXES = (
+    "forums.",
+    "forum.",
+    "support.",
+    "community.",
+    "help.",
+    "answers.",
+    "nvidianews.",
+    "newsroom.",
+    "press.",
+)
+_LOW_SIGNAL_TITLE_MARKERS = (
+    "geforce forums",
+    "official drivers",
+    "download the official",
+)
+_EXPLICIT_TECH_FORUM_QUERY_RE = re.compile(
+    r"\b(?:forum|forums|reddit|driver|drivers|download|support|install|docs|documentation|github|stackoverflow)\b",
+    re.IGNORECASE,
+)
+_FINANCIAL_NEWS_HINT_RE = re.compile(
+    r"\b(?:catalysts?|earnings|guidance|outlook|headwinds?|risks?|valuation|10-q|10-k|filing|analyst|upgrade|downgrade|price\s+target)\b",
+    re.IGNORECASE,
+)
+
+_STOPWORDS_FOR_REPLY = frozenset({
+    "that", "this", "with", "from", "have", "been", "were", "will", "would", "could",
+    "should", "about", "after", "before", "into", "over", "under", "their", "there",
+    "these", "those", "they", "them", "some", "more", "most", "such", "only", "very",
+    "than", "then", "when", "where", "which", "while", "what", "said", "says", "company",
+    "stock", "shares", "market", "markets", "news", "report", "according", "remains",
+    "near", "term", "year", "years", "quarter", "monday", "tuesday", "wednesday",
+    "thursday", "friday", "today", "recent", "latest", "image", "source",
+})
+
+_PUBLICATION_BRAND_ALIASES: dict[str, tuple[str, ...]] = {
+    "fool": ("motley fool",),
+    "investors": ("investor's business daily", "investors business daily", "ibd"),
+    "wsj": ("wall street journal",),
+    "ft": ("financial times",),
+    "cnbc": ("cnbc",),
+    "bloomberg": ("bloomberg",),
+    "reuters": ("reuters",),
+    "yahoo": ("yahoo finance",),
+    "investing": ("investing.com",),
+    "seekingalpha": ("seeking alpha",),
+}
+
+
+_SEARCH_ENGINE_HOSTS = frozenset({
+    "google.com", "images.google.com", "bing.com", "duckduckgo.com", "search.yahoo.com",
+})
+
+
+def _is_low_signal_news_url(url: str, title: str = "") -> bool:
+    """Returns True for driver/forum/support pages and bare search-engine homepages."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    dom = _extract_domain(raw)
+    if any(dom.startswith(prefix) for prefix in _LOW_SIGNAL_HOST_PREFIXES):
+        return True
+    try:
+        parsed = urlparse(raw)
+        path = (parsed.path or "").lower()
+        query = (parsed.query or "").strip()
+    except Exception:
+        path, query = "", ""
+    if dom in _SEARCH_ENGINE_HOSTS and path in ("", "/") and not query:
+        return True
+    if any(marker in path for marker in _LOW_SIGNAL_PATH_MARKERS):
+        return True
+    low_title = (title or "").lower()
+    return any(marker in low_title for marker in _LOW_SIGNAL_TITLE_MARKERS)
+
+
+def _filter_and_rank_search_results(
+    query: str, results: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Removes ad tracking links and demotes forum/driver pages behind articles for non-support queries."""
+    valid_items = [item for item in (results or []) if isinstance(item, dict)]
+    if not valid_items:
+        return []
+    non_ad = [
+        item for item in valid_items
+        if not any(
+            ad in str(item.get("url") or item.get("href") or "").lower()
+            for ad in _AD_URL_MARKERS
+        )
+    ]
+    cleaned = non_ad if non_ad else valid_items
+    if _EXPLICIT_TECH_FORUM_QUERY_RE.search(query or ""):
+        return cleaned
+    primary: list[dict[str, Any]] = []
+    demoted: list[dict[str, Any]] = []
+    for item in cleaned:
+        u = str(item.get("url") or item.get("href") or "").strip()
+        t = str(item.get("title") or "").strip()
+        if _is_low_signal_news_url(u, t):
+            demoted.append(item)
+        else:
+            primary.append(item)
+    return primary + demoted
+
+
+def rank_links_for_reply(
+    links: list[dict[str, str]], reply_text: str
+) -> list[dict[str, str]]:
+    """Ranks links by textual/source alignment with Noiro's spoken/written reply."""
+    if not links or not (reply_text or "").strip():
+        return list(links or [])
+    reply_low = reply_text.lower()
+    lead_low = reply_low[:280]
+    lead_tokens = {
+        tok for tok in re.findall(r"[a-z0-9]{4,}", lead_low)
+        if tok not in _STOPWORDS_FOR_REPLY
+    }
+    reply_tokens = {
+        tok for tok in re.findall(r"[a-z0-9]{4,}", reply_low)
+        if tok not in _STOPWORDS_FOR_REPLY
+    }
+
+    scored: list[tuple[int, int, dict[str, str]]] = []
+    for idx, item in enumerate(links):
+        url = str(item.get("url") or "")
+        title = str(item.get("title") or "")
+        domain = str(item.get("domain") or _extract_domain(url)).lower()
+        snippet = str(item.get("snippet") or "").lower()
+        title_dom = f"{title} {domain}".lower()
+
+        score = 0
+        for tok in reply_tokens:
+            if tok in title_dom:
+                score += 3 if tok in lead_tokens else 2
+            elif tok in snippet:
+                score += 1
+
+        root = domain.split(".")[0] if domain else ""
+        for key, aliases in _PUBLICATION_BRAND_ALIASES.items():
+            if root == key or key in domain:
+                if any(alias in reply_low for alias in aliases):
+                    score += 4
+
+        if _is_low_signal_news_url(url, title):
+            score -= 6
+
+        scored.append((score, -idx, item))
+
+    scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    return [row[2] for row in scored]
+
+
 _BROWSER_OPEN_RE = re.compile(
     r"(?:"
     r"\b(?:open|show(?:\s+me)?|pull\s+up|bring\s+up|load)\b.{0,70}\bin\s+(?:my|the)\s+browser\b"
-    r"|\bpull\s+(?:it\s+)?up\b"
-    r"|\b(?:open|show(?:\s+me)?)\s+(?:the\s+)?(?:web\s+)?results?\b"
+    r"|\bpull\s+(?:[A-Za-z0-9.\-]+\s+){0,4}up\b|\bpull\s+up\b"
+    r"|\bshow\s+(?:it|them|that|this|those|these)\s+to\s+me\b"
+    r"|\bshow\s+me\s+(?:it|them|that|this|those|these)\b"
+    r"|\bshow\s+me\s+(?:that|this|the|those|these)\s+"
+    r"(?:[A-Za-z0-9.\-]+\s+){0,2}(?:web\s+results?|results?|links?|urls?|websites?|sites?|pages?|webpages?|sources?|articles?|news|story|stories|headlines?|reports?)\b"
+    r"|\b(?:go\s+to|navigate\s+to|visit|open)\s+"
+    r"(?:that|this|the|a|an|my|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)\s+"
+    r"(?:[A-Za-z0-9.\-]+\s+){0,2}(?:web\s+results?|results?|links?|urls?|websites?|sites?|pages?|webpages?|sources?|charts?|dashboards?|trackers?)\b"
+    r"|\b(?:go\s+to|navigate\s+to|visit|open)\s+"
+    r"(?:that|this|the|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)\s+"
+    r"(?:[A-Za-z0-9.\-]+\s+){0,2}(?:articles?|news|story|stories|headlines?|reports?|posts?|one)\b"
+    r"|\b(?:go|take\s+me|navigate)\s+(?:to\s+)?where\s+you\s+(?:got|found|read|pulled)\b"
+    r"|\b(?:go\s+to|navigate\s+to)\s+(?:that|this|it|them|those|these)\b"
     r"|\bgo\s+to\b.{0,70}\band\s+show(?:\s+me)?\b"
-    r"|\bopen\s+(?:that|this|the|my|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)?\s*(?:[A-Za-z0-9.\-]+\s+){0,2}"
-    r"(?:link|url|article|page|site|website|chart|dashboard|flight|tracker)\b"
-    r"|\b(?:open|visit|go\s+to|pull\s+up)\s+https?://"
+    r"|\b(?:open|visit|go\s+to|navigate\s+to|pull\s+up)\s+https?://"
     r"|\btake\s+me\s+to\b"
-    r"|\bopen\s+it\b"
+    r"|\bopen\s+(?:it|them)\b"
     r")",
     re.IGNORECASE,
 )
@@ -403,35 +584,48 @@ _DIRECT_LINK_RE = re.compile(
     r"(?:"
     r"\blink\s+me(?:\s+to|\s+(?:a|an|the|some|this|that))?\b"
     r"|\b(?:point|direct|navigate|guide)\s+me\s+to\b"
-    r"|\b(?:share|post|put)\s+(?:a|an|the|some|this|that)?\s*(?:direct\s+)?(?:link|url)s?\b"
+    r"|\b(?:share|post|put)\s+(?:a|an|the|some|this|that)?\s*(?:(?:direct|web)\s+)?(?:link|url)s?\b"
     r"|\b(?:give|send|get|find|grab|fetch|provide|drop)\s+me\s+(?:a|an|the|some|this|that)?\s*"
-    r"(?:direct\s+)?(?:link|url|website|site|page|webpage|article|source)s?\b"
-    r"|\b(?:direct\s+)?(?:link|url)\s+(?:for|to)\b"
-    r"|\bshow\s+me\s+(?:the|a|this|that)\s+(?:direct\s+)?(?:link|url)s?\b"
-    r"|\b(?:where(?:'s|\s+is)|what(?:'s|\s+is))\s+(?:a|the)\s+(?:direct\s+)?(?:link|url|website|site|page)\b"
+    r"(?:(?:direct|web)\s+)?(?:link|url|website|site|page|webpage|article|source)s?\b"
+    r"|\b(?:(?:direct|web)\s+)?(?:link|url)\s+(?:for|to)\b"
+    r"|\bshow\s+me\s+(?:the|a|this|that)\s+(?:(?:direct|web)\s+)?(?:link|url)s?\b"
+    r"|\b(?:where(?:'s|\s+is)|what(?:'s|\s+is))\s+(?:a|the)\s+(?:(?:direct|web)\s+)?(?:link|url|website|site|page)\b"
     r")",
     re.IGNORECASE,
 )
 
 _DEICTIC_ONLY_RE = re.compile(
-    r"^(?:that|this|the|it|one|that\s+one|the\s+one|"
-    r"(?:that|this|the|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)?\s*"
-    r"(?:web\s+results?|results?|link|url|article|page|site|website|source|option))$",
+    r"^(?:that|this|the|it|them|those|these|one|that\s+one|the\s+one|"
+    r"(?:that|this|the|these|those|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)?\s*"
+    r"(?:web\s+results?|results?|link|url|article|page|site|website|source|news|story|stories|headline|headlines|report|post|option))$",
     re.IGNORECASE,
 )
 
 _LINK_FILLER_TOKENS = frozenset({
     "the", "a", "an", "to", "for", "of", "on", "in", "my", "this", "that", "it",
+    "them", "those", "these", "okay", "ok", "yeah", "yes", "yep", "sure", "alright", "well",
+    "data", "info", "information", "exact", "where", "got", "from",
     "link", "links", "url", "urls", "article", "page", "site", "website", "source",
+    "news", "web", "story", "stories", "headline", "headlines", "report", "post",
     "browser", "open", "show", "me", "give", "send", "direct", "pull", "up", "go",
     "please", "can", "could", "you", "one", "first", "1st", "second", "2nd",
     "third", "3rd", "fourth", "4th", "fifth", "5th", "find", "get", "check",
 })
 
 
+def _default_recent_link(recent_links: list[dict[str, str]]) -> dict[str, str]:
+    for item in recent_links:
+        if not _is_low_signal_news_url(str(item.get("url") or ""), str(item.get("title") or "")):
+            return item
+    return recent_links[0]
+
+
 def wants_browser_open(clean_msg: str) -> bool:
     """Returns True when the user explicitly asks to open or show content in the browser."""
-    return bool(_BROWSER_OPEN_RE.search(clean_msg or ""))
+    msg = clean_msg or ""
+    if _NEGATED_BROWSER_RE.search(msg):
+        return False
+    return bool(_BROWSER_OPEN_RE.search(msg))
 
 
 def wants_direct_link(clean_msg: str) -> bool:
@@ -445,7 +639,7 @@ def clean_link_search_query(clean_msg: str) -> str:
     if not q:
         return ""
     q = re.sub(
-        r"^(?:can\s+you\s+|could\s+you\s+|would\s+you\s+|please\s+|hey\s+(?:noiro|orion)[,\s]+)+",
+        r"^(?:(?:okay|ok|yeah|yes|yep|sure|alright|well|and|now|can\s+you|could\s+you|would\s+you|please|then|(?:hey\s+)?(?:noiro|orion))[,\s]+)+",
         "",
         q,
         flags=re.IGNORECASE,
@@ -453,21 +647,36 @@ def clean_link_search_query(clean_msg: str) -> str:
     q = re.sub(
         r"^(?:/search|search(?:\s+the\s+web)?(?:\s+for)?|web\s+search(?:\s+for)?|"
         r"scrape(?:\s+the\s+web)?\s+for|look\s+up|google|"
-        r"link\s+me(?:\s+to|\s+(?:a|an|the|some|this|that)\s*(?:direct\s+)?(?:link|url|website|site|page|webpage|article|source)s?\s*(?:to|for|about|on)?)?|"
+        r"(?:go|take\s+me|navigate)\s+(?:to\s+)?where\s+you\s+(?:got|found|read|pulled)\s+"
+        r"(?:(?:this|that|the)\s+)?(?:(?:info|information|data|details|answer|stuff)\s+)?(?:(?:about|on|for)\s+)?|"
+        r"link\s+me(?:\s+to|\s+(?:a|an|the|some|this|that)\s*(?:(?:direct|web)\s+)?(?:link|url|website|site|page|webpage|article|source)s?\s*(?:to|for|about|on)?)?|"
         r"(?:point|direct|navigate|guide|take)\s+me\s+to|"
-        r"(?:share|post|put)\s+(?:a|an|the|some|this|that)?\s*(?:direct\s+)?(?:link|url)s?\s*(?:to|for|about|on)?|"
+        r"(?:share|post|put)\s+(?:a|an|the|some|this|that)?\s*(?:(?:direct|web)\s+)?(?:link|url)s?\s*(?:to|for|about|on)?|"
         r"(?:give|send|get|find|grab|fetch|provide|drop)\s+me\s+(?:a|an|the|some|this|that)?\s*"
-        r"(?:direct\s+)?(?:link|url|website|site|page|webpage|article|source)s?\s*(?:to|for|about|on)?|"
-        r"(?:where(?:'s|\s+is)|what(?:'s|\s+is))\s+(?:a|the)\s+(?:direct\s+)?(?:link|url|website|site|page)\s*(?:for|to|about)?|"
-        r"show\s+me\s+(?:the|a|this|that)\s+(?:direct\s+)?(?:link|url)s?\s*(?:for|to)?|"
-        r"go\s+to\s+|open\s+|pull\s+up\s+|bring\s+up\s+)",
+        r"(?:(?:direct|web)\s+)?(?:link|url|website|site|page|webpage|article|source)s?\s*(?:to|for|about|on)?|"
+        r"(?:where(?:'s|\s+is)|what(?:'s|\s+is))\s+(?:a|the)\s+(?:(?:direct|web)\s+)?(?:link|url|website|site|page)\s*(?:for|to|about)?|"
+        r"show\s+(?:it|them|that|this|those|these)\s+to\s+me\b|"
+        r"show\s+me\s+(?:it|them|those|these)\b|"
+        r"show\s+me\s+(?:the|a|this|that)\s+(?:(?:direct|web)\s+)?(?:link|url)s?\s*(?:for|to)?|"
+        r"pull\s+(?:it|them|that|this|those|these|that\s+one|the\s+one)\s+up\b|"
+        r"bring\s+(?:it|them|that|this|those|these)\s+up\b|"
+        r"navigate\s+to\s+|visit\s+|go\s+to\s+|open\s+|pull\s+up\s+|bring\s+up\s+)",
         "",
         q,
         flags=re.IGNORECASE,
     )
     q = re.sub(
-        r"\s*(?:\band\s+show(?:\s+me)?(?:\s+it)?(?:\s+in\s+(?:my|the)\s+browser)?|"
-        r"\bin\s+(?:my|the)\s+browser)\s*$",
+        r"^(?:a|an|the|that|this|these|those)\s+"
+        r"(?:web\s+results?|results?|websites?|sites?|pages?|webpages?|links?|urls?|articles?|sources?|news)\s+"
+        r"(?:for|about|on|of)\s+",
+        "",
+        q.strip(),
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(
+        r"\s*(?:\band\s+show(?:\s+me)?(?:\s+(?:it|them))?(?:\s+(?:in|on)\s+(?:my|the)\s+(?:browser|web))?|"
+        r"\b(?:in|on)\s+(?:my|the)\s+(?:browser|web)|"
+        r"\bwhere\s+you\s+(?:got|found|read|pulled)(?:\s+(?:this|that|the)\s*(?:info|information|data|details))?(?:\s+from)?)[?.!,\s]*$",
         "",
         q,
         flags=re.IGNORECASE,
@@ -487,6 +696,17 @@ def match_recent_link(
     if not msg:
         return None
     low = msg.lower()
+
+    # Do not fulfill a request for a news article using only stock quote/chart links.
+    if re.search(r"\b(?:news|articles?|story|stories|headlines?)\b", low) and all(
+        ("tradingview.com/symbols/" in str(r.get("url") or "").lower())
+        or (
+            "finance.yahoo.com/quote/" in str(r.get("url") or "").lower()
+            and "/news" not in str(r.get("url") or "").lower()
+        )
+        for r in recent_links
+    ):
+        return None
 
     ordinals = [
         (r"\b(?:first|1st)\b", 0),
@@ -511,15 +731,35 @@ def match_recent_link(
     # Bare deictic reference (e.g. "open that link", "give me the link", "open it")
     cleaned = clean_link_search_query(msg)
     if not cleaned or _DEICTIC_ONLY_RE.fullmatch(cleaned):
-        return recent_links[0]
+        return _default_recent_link(recent_links)
 
-    # Strict token overlap against title/domain: every meaningful content token must match
-    content_tokens = [
+    # Explicit deictic phrase fallback (e.g. "go to that web result", "then go to that")
+    cleaned_tokens = [
         tok for tok in re.findall(r"[a-z0-9]{3,}", cleaned.lower())
         if tok not in _LINK_FILLER_TOKENS
     ]
+    if re.search(
+        r"\b(?:go\s+to|navigate\s+to|open|pull\s+up|show(?:\s+me)?)\s+(?:that|this|the|it|them|those|these)\b"
+        r"(?:\s+(?:web\s+results?|results?|link|url|article|page|site|website|source|news|story|stories|headline|headlines|report|post|one))?",
+        low,
+    ):
+        # Skip deictic fallback when the user named a concrete topic absent from recent_links
+        has_topic_overlap = not cleaned_tokens or any(
+            any(tok in str(r.get("title", "") + " " + r.get("domain", "") + " " + r.get("snippet", "")).lower() for r in recent_links)
+            for tok in cleaned_tokens
+        )
+        # Verify the message didn't name a brand-new company/stock not in recent_links
+        if has_topic_overlap and not any(
+            re.search(rf"\b{re.escape(k)}\b", low)
+            and not any(k in str(r.get("title", "") + " " + r.get("domain", "")).lower() for r in recent_links)
+            for k in COMPANY_TICKERS
+        ):
+            return _default_recent_link(recent_links)
+
+    # Strict token overlap against title/domain: every meaningful content token must match
+    content_tokens = cleaned_tokens
     if not content_tokens:
-        return recent_links[0]
+        return _default_recent_link(recent_links)
 
     best_item: dict[str, str] | None = None
     best_hits = 0
@@ -657,6 +897,12 @@ def extract_noiro_stock_symbol(clean_msg: str) -> str | None:
     if m_dollar:
         return m_dollar.group(1).upper()
 
+    if (
+        re.search(r"\b(?:news|headlines?|catalysts?)\b", msg, re.IGNORECASE)
+        and not re.search(r"\b(?:analy[sz]e|stock\s+analy[sz])\b", msg, re.IGNORECASE)
+    ):
+        return None
+
     if not _STOCK_INTENT_RE.search(msg):
         return None
 
@@ -684,6 +930,58 @@ def extract_noiro_stock_symbol(clean_msg: str) -> str | None:
     return None
 
 
+def _clean_live_search_query(raw_msg: str) -> str:
+    """Strips spoken conversational filler and adds stock news hints for financial catalyst queries."""
+    q = (raw_msg or "").strip()
+    if not q:
+        return ""
+    q = re.sub(r"^.*?\bno,?\s+i\s+mean\s+", "", q, flags=re.IGNORECASE).strip()
+    prefix_re = re.compile(
+        r"^(?:(?:hey\s+)?(?:noiro|orion)[,\s]+|"
+        r"(?:can|could|would|will)\s+you\s+|"
+        r"please\s+|"
+        r"tell\s+me(?:\s+(?:about|any))?\s+|"
+        r"how\s+(?:does|do)\s+|"
+        r"what\s+do\s+you\s+think\s+about\s+|"
+        r"what(?:'s|\s+is|\s+are)\s+|"
+        r"give\s+me\s+|"
+        r"(?:look\s+up|pull\s+up|bring\s+up|find|check|show\s+me)\s+(?:some\s+)?)",
+        re.IGNORECASE,
+    )
+    while True:
+        updated = prefix_re.sub("", q, count=1).strip()
+        if updated == q:
+            break
+        q = updated
+
+    q = re.sub(r",?\s*\blike\s+(?:any|the|a|an)\b", " ", q, flags=re.IGNORECASE)
+    q = re.sub(r",?\s*\blike\b", " ", q, flags=re.IGNORECASE)
+    q = re.sub(r"\b(?:for|about|on|of)\s+(?:an?|the)\b", " ", q, flags=re.IGNORECASE)
+    q = re.sub(r"^(?:the|a|an)\s+", "", q.strip(), flags=re.IGNORECASE)
+    q = re.sub(r"[,?!.]+", " ", q)
+
+    deduped: list[str] = []
+    seen_low: set[str] = set()
+    for tok in q.split():
+        low_tok = tok.lower()
+        if low_tok not in seen_low:
+            seen_low.add(low_tok)
+            deduped.append(tok)
+    cleaned = " ".join(deduped).strip()
+    if not cleaned:
+        return (raw_msg or "").strip().rstrip("?.!")
+
+    low_clean = cleaned.lower()
+    has_company = any(re.search(rf"\b{re.escape(name)}\b", low_clean) for name in COMPANY_TICKERS)
+    if (
+        has_company
+        and _FINANCIAL_NEWS_HINT_RE.search(cleaned)
+        and not re.search(r"\b(?:stock|stocks|news|headlines?)\b", cleaned, re.IGNORECASE)
+    ):
+        cleaned = f"{cleaned} stock news"
+    return cleaned
+
+
 def extract_noiro_search_query(clean_msg: str) -> str | None:
     """Extracts search queries from explicit prefixes, link/browser asks, or live-news questions."""
     msg = (clean_msg or "").strip()
@@ -709,17 +1007,17 @@ def extract_noiro_search_query(clean_msg: str) -> str | None:
                 return cleaned
         return None
 
-    if _LIVE_NEWS_RE.search(msg):
-        q = re.sub(r"^(?:what\s+do\s+you\s+think\s+about\s+|tell\s+me\s+about\s+)", "", msg, flags=re.IGNORECASE)
-        q = q.strip().rstrip("?.!")
-        return q or msg
+    if _LIVE_NEWS_RE.search(msg) or _NEWS_RECENCY_RE.search(msg):
+        q = _clean_live_search_query(msg)
+        return q or msg.rstrip("?.!")
 
     for pat in (_NEWS_ABOUT_RE, _WHAT_HAPPENED_RE):
         m = pat.search(msg)
         if m:
             topic = m.group(1).strip().rstrip("?.!")
             if topic:
-                return msg.rstrip("?.!")
+                cleaned = _clean_live_search_query(msg)
+                return cleaned or msg.rstrip("?.!")
 
     return None
 
@@ -751,6 +1049,165 @@ def _extract_recent_subject(history: list[dict[str, str]]) -> str | None:
     return None
 
 
+_WRONG_URL_COMPLAINT_RE = re.compile(
+    r"\b(?:wrong\s+(?:url|link|page|site|website)|didn'?t\s+(?:do|open|pull|go)|"
+    r"just\s+(?:pulled\s+up|opened)|only\s+(?:opened|pulled\s+up))\b",
+    re.IGNORECASE,
+)
+
+
+def should_clear_recent_links(
+    clean_msg: str, recent_links: list[dict[str, str]] | None
+) -> bool:
+    """Returns True when a non-tool turn introduces a new topic or rejects the last opened URL."""
+    if not recent_links:
+        return False
+    msg = (clean_msg or "").strip()
+    if not msg:
+        return False
+    if _WRONG_URL_COMPLAINT_RE.search(msg):
+        return True
+    ignore = _LINK_FILLER_TOKENS | _STOPWORDS_FOR_REPLY
+    msg_tokens = {
+        tok for tok in re.findall(r"[a-z0-9]{4,}", msg.lower())
+        if tok not in ignore
+    }
+    if len(msg_tokens) <= 1:
+        return False
+    hay = " ".join(
+        f"{item.get('title', '')} {item.get('domain', '')} {item.get('snippet', '')}"
+        for item in recent_links
+    ).lower()
+    return not any(tok in hay for tok in msg_tokens)
+
+
+def _extract_recent_conversation_topic(history: list[dict[str, str]]) -> str | None:
+    """Finds the most recent topical query from conversation history (preferring newer user turns)."""
+    for msg in reversed(history[-6:]):
+        if str(msg.get("role") or "") != "user":
+            continue
+        content = str(msg.get("content") or msg.get("text") or "").strip()
+        if not content:
+            continue
+        m_stock = re.search(r"\[Tool Context \(stock:([A-Z0-9.\-]+)\)\]", content)
+        if m_stock:
+            sym = m_stock.group(1).strip()
+            return _TICKER_COMPANY_NAMES.get(sym, "") or sym
+        m_search = re.search(r"\[Tool Context \(search:([^\)\]]+)\)\]", content)
+        if m_search:
+            return m_search.group(1).strip()[:60]
+
+        first_line = content.splitlines()[0].strip()
+        if (
+            len(first_line) < 6
+            or wants_browser_open(first_line)
+            or wants_direct_link(first_line)
+            or _is_meta_capability_question(first_line)
+            or _WRONG_URL_COMPLAINT_RE.search(first_line)
+        ):
+            continue
+        cleaned = _clean_live_search_query(first_line)
+        if cleaned:
+            return cleaned[:80]
+    return _extract_recent_subject(history)
+
+
+_IMAGE_QUERY_RE = re.compile(r"\b(?:images?|photos?|pictures?|pics?|wallpapers?)\b", re.IGNORECASE)
+_ON_GOOGLE_RE = re.compile(r"\b(?:on|in)\s+google\b", re.IGNORECASE)
+
+
+def _build_direct_browser_search_url(clean_msg: str) -> dict[str, str] | None:
+    """Builds a Google Images / Google Search results URL for explicit image or on-Google browser asks."""
+    msg = (clean_msg or "").strip()
+    if (
+        not msg
+        or not wants_browser_open(msg)
+        or _FLIGHT_GUARD_RE.search(msg)
+        or _URL_RE.search(msg)
+        or extract_noiro_stock_symbol(msg)
+    ):
+        return None
+    is_image = bool(_IMAGE_QUERY_RE.search(msg))
+    if not is_image and not _ON_GOOGLE_RE.search(msg):
+        return None
+
+    subject = clean_link_search_query(msg)
+    subject = _ON_GOOGLE_RE.sub(" ", subject)
+    subject = re.sub(r"\bgoogle\b", " ", subject, flags=re.IGNORECASE)
+    if is_image:
+        subject = _IMAGE_QUERY_RE.sub(" ", subject)
+    subject = re.sub(r"\s+", " ", subject).strip(" ?.!,")
+    subject = re.sub(r"^(?:(?:of|for|some)\s+)+", "", subject, flags=re.IGNORECASE)
+    subject = re.sub(r"(?:\s+(?:of|for|some))+$", "", subject, flags=re.IGNORECASE).strip()
+    if not subject or _DEICTIC_ONLY_RE.fullmatch(subject):
+        return None
+    if not any(tok not in _LINK_FILLER_TOKENS for tok in re.findall(r"[a-z0-9]+", subject.lower())):
+        return None
+
+    if is_image:
+        return {
+            "title": f"{subject.title()} — Google Images",
+            "url": f"https://www.google.com/search?tbm=isch&q={quote_plus(subject)}",
+            "domain": "google.com",
+            "snippet": f"Google Images search results for {subject}.",
+        }
+    return {
+        "title": f"{subject} — Google Search",
+        "url": f"https://www.google.com/search?q={quote_plus(subject)}",
+        "domain": "google.com",
+        "snippet": f"Google search results for {subject}.",
+    }
+
+
+def _recover_direct_search_from_history(history: list[dict[str, str]]) -> dict[str, str] | None:
+    """Rebuilds the last image / on-Google request from history for bare 'pull that up' retries."""
+    for msg in reversed(history[-8:]):
+        if str(msg.get("role") or "") != "user":
+            continue
+        content = str(msg.get("content") or msg.get("text") or "").strip()
+        if not content:
+            continue
+        item = _build_direct_browser_search_url(content.splitlines()[0].strip())
+        if item:
+            return item
+    return None
+
+
+def _extract_recent_news_headline_query(
+    history: list[dict[str, str]], subject: str | None
+) -> str | None:
+    """Extracts a headline query from Noiro's most recent spoken summary when available."""
+    for msg in reversed(history[-6:]):
+        if str(msg.get("role") or "") != "assistant":
+            continue
+        content = " ".join(str(msg.get("content") or msg.get("text") or "").split()).strip()
+        if not content:
+            continue
+        lead = re.split(r"(?<=[.!?])\s+", content, maxsplit=1)[0].strip().rstrip(".!?")
+        if len(lead) < 20 or len(lead) > 120:
+            continue
+        if subject:
+            subj_low = subject.lower()
+            subj_tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9]{3,}", subject)]
+            if subj_low in lead.lower() or any(t in lead.lower() for t in subj_tokens):
+                return lead
+        if _extract_recent_subject(history):
+            return lead
+    return None
+
+
+_AMBIGUOUS_FOLLOWUP_FILLER = _LINK_FILLER_TOKENS | _STOPWORDS_FOR_REPLY | frozenset({
+    "new", "current", "breaking", "live", "headlines", "catalyst", "catalysts",
+    "risk", "risks", "concern", "concerns", "headwind", "headwinds",
+    "scandal", "scandals", "allegation", "allegations", "lawsuit", "lawsuits",
+    "update", "updates", "event", "events", "price", "earnings", "release",
+    "status", "vulnerability", "vulnerabilities", "security", "outage",
+    "score", "result", "results", "ways", "methods", "techniques",
+    "approaches", "trends", "developments", "more", "details", "other",
+    "list", "data", "stock", "stocks",
+})
+
+
 def _is_ambiguous_followup_query(query: str, raw_msg: str) -> bool:
     """Returns True when a search query lacks an explicit entity and should inherit conversation subject."""
     if re.match(r"^/search\b", (raw_msg or "").strip(), re.IGNORECASE):
@@ -769,26 +1226,27 @@ def _is_ambiguous_followup_query(query: str, raw_msg: str) -> bool:
             return False
         if idx > 0 and tok[0].isupper() and len(tok) >= 3 and tok.upper() not in _STOCK_STOPWORDS:
             return False
+    concrete_tokens = [
+        tok for tok in re.findall(r"[a-z0-9]{4,}", low_q)
+        if tok not in _AMBIGUOUS_FOLLOWUP_FILLER
+    ]
+    if len(concrete_tokens) >= 2:
+        return False
     return True
 
 
 def _enrich_query_with_subject(query: str, subject: str | None) -> str:
     """Prepends recent conversation subject to vague follow-up queries for crisp DDG hits."""
+    cleaned = _clean_live_search_query(query)
     cleaned = re.sub(
-        r"^(?:what\s+(?:are|is)\s+(?:the\s+)?|tell\s+me\s+(?:about\s+)?|give\s+me\s+(?:an?\s+examples?\s+of\s+)?)",
-        "",
-        (query or "").strip(),
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(
-        r"\b(?:with\s+this|about\s+this|for\s+this|on\s+this|of\s+this)\b",
+        r"\b(?:with\s+this|about\s+this|for\s+this|on\s+this|of\s+this|these|those|this|that|data)\b",
         "",
         cleaned,
         flags=re.IGNORECASE,
     )
     cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip("?.!")
     if not cleaned:
-        cleaned = (query or "").strip().rstrip("?.!")
+        cleaned = "news"
     if not subject:
         return cleaned
     low = cleaned.lower()
@@ -809,7 +1267,8 @@ def run_web_search(
     links_out: list[dict[str, str]] | None = None,
 ) -> str:
     """Runs DuckDuckGo search and optionally enriches snippets with up to `max_scrapes` scraped article excerpts."""
-    results = ddg_search_fn(query, max_results=5)
+    raw_results = ddg_search_fn(query, max_results=5)
+    results = _filter_and_rank_search_results(query, raw_results) if raw_results else []
     snippets = format_ddg_fn(query, results) if results else ""
     if not snippets or not results:
         return "No web results returned."
@@ -1079,6 +1538,35 @@ def resolve_noiro_tool_context(
             f"scrape:{scrape_url}",
         )
 
+    # Step A1a: Explicit image / on-Google browser asks open a real results URL (never a bare homepage)
+    direct_item = _build_direct_browser_search_url(clean_msg)
+    if direct_item is None and wants_browser_open(clean_msg) and not recent_links:
+        cleaned_deictic = clean_link_search_query(clean_msg)
+        if not cleaned_deictic or _DEICTIC_ONLY_RE.fullmatch(cleaned_deictic):
+            direct_item = _recover_direct_search_from_history(history)
+    if direct_item is not None:
+        target_url = direct_item["url"]
+        _append_links([direct_item])
+        opened_url = _maybe_open_url(target_url, force=bool(desktop_mode and allow_open_browser))
+        title_lbl = direct_item["title"]
+        if desktop_mode:
+            status = (
+                f"Opened {title_lbl} in the user's browser." if opened_url
+                else f"Could not open {title_lbl} in the browser."
+            )
+            payload = (
+                f"User request: {clean_msg}\n\n{status}\n\n"
+                "Desktop voice mode: confirm concisely in 1 short sentence without outputting, "
+                "printing, or reading any raw URL."
+            )
+        else:
+            payload = (
+                f"User request: {clean_msg}\n\n"
+                f"Verified search results URL: {target_url}\nTitle: {title_lbl}\n\n"
+                "Give this exact URL concisely. Never invent or alter the URL."
+            )
+        return payload, f"search_url:{target_url}"
+
     # Step A1b: Follow-up against recent verified links (e.g. "open that link", "pull it up", "open the Reuters link")
     if (
         (wants_browser_open(clean_msg) or wants_direct_link(clean_msg))
@@ -1141,6 +1629,22 @@ def resolve_noiro_tool_context(
     # Step A3: Live web search (grounded with recent subject on ambiguous follow-ups)
     subject = _extract_recent_subject(history)
     search_q = extract_noiro_search_query(clean_msg)
+    if (
+        search_q is None
+        and (wants_browser_open(clean_msg) or wants_direct_link(clean_msg))
+        and not _FLIGHT_GUARD_RE.search(clean_msg)
+        and not _is_meta_capability_question(clean_msg)
+        and not extract_noiro_stock_symbol(clean_msg)
+    ):
+        if wants_browser_open(clean_msg) and re.search(
+            r"\b(?:news|articles?|story|stories|headlines?)\b", clean_msg, re.IGNORECASE
+        ):
+            search_q = _extract_recent_news_headline_query(history, subject)
+        if not search_q:
+            topic_q = _extract_recent_conversation_topic(history)
+            if topic_q and topic_q.strip().lower() in COMPANY_TICKERS:
+                topic_q = f"{topic_q} stock news"
+            search_q = topic_q
     if search_q:
         grounded_q = (
             _enrich_query_with_subject(search_q, subject)

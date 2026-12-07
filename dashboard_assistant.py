@@ -53,8 +53,10 @@ from core.noiro_tools import (
     extract_noiro_search_query,
     extract_noiro_stock_symbol,
     match_recent_link,
+    rank_links_for_reply,
     resolve_noiro_tool_context,
     scrape_webpage,
+    should_clear_recent_links,
     wants_browser_open,
     wants_direct_link,
 )
@@ -1604,6 +1606,8 @@ def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any
 
     if turn_links:
         _SESSIONS.set_recent_links(sid, "noiro", turn_links)
+    elif tool_label is None and should_clear_recent_links(clean_msg, recent_links_snapshot):
+        _SESSIONS.set_recent_links(sid, "noiro", [])
 
     msgs = history_snapshot + [{"role": "user", "content": user_payload}]
     try:
@@ -1620,6 +1624,9 @@ def _handle_noiro_turn(session: dict[str, Any], clean_msg: str) -> dict[str, Any
 
     _SESSIONS.append_noiro_turn(sid, "user", build_tool_history_digest(clean_msg, tool_label, user_payload))
     _SESSIONS.append_noiro_turn(sid, "assistant", reply)
+    if turn_links and not (tool_label or "").startswith(("link:", "stock:")):
+        turn_links = rank_links_for_reply(turn_links, reply)
+        _SESSIONS.set_recent_links(sid, "noiro", turn_links)
     out: dict[str, Any] = {
         "status": "completed",
         "assistant_state": "success",

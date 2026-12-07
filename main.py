@@ -1175,9 +1175,17 @@ class JarvisLive:
             if not getattr(self.ui, "muted", False):
                 self.ui.set_state("LISTENING")
             return
+        from core.noiro_tools import extract_noiro_stock_symbol, wants_browser_open
+
+        fresh_command = bool(
+            re.match(r"^(?:hey\s+)?noiro\b", transcript.strip(), re.IGNORECASE)
+            or wants_browser_open(transcript)
+            or extract_noiro_stock_symbol(transcript) is not None
+        )
         with self._noiro_state_lock:
             if (
-                self._noiro_pending_user_prefix
+                not fresh_command
+                and self._noiro_pending_user_prefix
                 and (time.monotonic() - self._noiro_pending_user_ts) <= 8.0
             ):
                 prefix = self._noiro_pending_user_prefix
@@ -1292,8 +1300,10 @@ class JarvisLive:
             from core.noiro_tools import (
                 _extract_domain,
                 build_tool_history_digest,
+                rank_links_for_reply,
                 resolve_noiro_tool_context,
                 scrape_webpage,
+                should_clear_recent_links,
             )
 
             tool_label: str | None = None
@@ -1336,6 +1346,9 @@ class JarvisLive:
             if turn_links:
                 with self._noiro_lock:
                     self._noiro_recent_links = turn_links[:6]
+            elif tool_label is None and should_clear_recent_links(clean_msg, recent_links):
+                with self._noiro_lock:
+                    self._noiro_recent_links = []
             for opened_u in opened_urls:
                 dom = _extract_domain(opened_u) or "page"
                 self.ui.write_log(f"SYS: Opened {dom} in browser.")
@@ -1349,11 +1362,14 @@ class JarvisLive:
             reply = ""
             mood = "polite_cold"
             spoke = False
+            speech_started = False
 
             def _on_noiro_start() -> None:
+                nonlocal speech_started
                 with self._noiro_state_lock:
                     if my_gen != self._noiro_turn_gen or my_abort.is_set():
                         return
+                    speech_started = True
                     self._noiro_pending_user_prefix = ""
                     self._noiro_pending_user_ts = 0.0
                     self._noiro_tool_active = False
@@ -1407,7 +1423,12 @@ class JarvisLive:
                         )
                     )
 
-            if reply and not (my_abort.is_set() and not spoke):
+            spoken_any = speech_started or spoke
+            if reply and not (my_abort.is_set() and not spoken_any):
+                if turn_links and not (tool_label or "").startswith(("link:", "stock:")):
+                    ranked_links = rank_links_for_reply(turn_links, reply)
+                    with self._noiro_lock:
+                        self._noiro_recent_links = ranked_links[:6]
                 if not my_abort.is_set() and my_gen == self._noiro_turn_gen:
                     with self._noiro_state_lock:
                         self._noiro_pending_user_prefix = ""
@@ -1420,7 +1441,7 @@ class JarvisLive:
                         self._noiro_history = self._noiro_history[-10:]
 
                 self.ui.write_log(f"Noiro: {reply}")
-            elif my_abort.is_set() and not spoke:
+            elif my_abort.is_set() and not spoken_any:
                 return ""
             return reply
         except NoiroOfflineError as exc:
