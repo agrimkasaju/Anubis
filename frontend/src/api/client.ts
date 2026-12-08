@@ -46,6 +46,22 @@ export async function resolveJob(approved: boolean): Promise<{
   return res.json();
 }
 
+export async function submitJobLocation(payload: {
+  location?: string;
+  description?: string;
+  skipped?: boolean;
+}): Promise<{ status: string; location?: string; skipped?: boolean }> {
+  const token = getStoredToken();
+  const url = token ? `/api/job/location?token=${encodeURIComponent(token)}` : '/api/job/location';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`Failed to submit job location: ${res.statusText}`);
+  return res.json();
+}
+
 export async function selectCandidate(jobKey: string | number): Promise<{ status: string; candidate?: any }> {
   const token = getStoredToken();
   const url = token ? `/api/job/select?token=${encodeURIComponent(token)}` : '/api/job/select';
@@ -110,6 +126,8 @@ export async function startPipeline(payload: {
   url?: string;
   company?: string;
   title?: string;
+  location?: string;
+  description?: string;
 }): Promise<{ status: string; pid?: number; message?: string }> {
   const token = getStoredToken();
   const url = token ? `/api/job/start?token=${encodeURIComponent(token)}` : '/api/job/start';

@@ -14,6 +14,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -1765,6 +1766,8 @@ def launch_job_pipeline(
     seasons: str = "all",
     locations: str = "all",
     roles: str = "all",
+    location: str = "",
+    description: str = "",
 ) -> tuple[bool, int | None, str]:
     """Helper to start the headless job search pipeline in background with proper environment."""
     python_bin = "/home/grim/Downloads/ai_job_search/.venv/bin/python"
@@ -1777,6 +1780,18 @@ def launch_job_pipeline(
             cmd.extend(["--company", company])
         if title:
             cmd.extend(["--title", title])
+        if location:
+            cmd.extend(["--location", location])
+        if description:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                prefix="orion_manual_desc_",
+                suffix=".txt",
+                delete=False,
+            ) as tmp_desc:
+                tmp_desc.write(description)
+                cmd.extend(["--description-file", tmp_desc.name])
     elif mode == "scrape":
         if seasons and seasons != "all":
             cmd.extend(["--seasons", seasons])
@@ -2031,6 +2046,17 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         }
                 except Exception:
                     pass
+
+            if state and state.get("stage") == "need_location" and state.get("status") == "pending":
+                self._send_json({
+                    "pending": True,
+                    "stage": "need_location",
+                    "status": "pending",
+                    "needs_description": bool(state.get("needs_description", False)),
+                    "tailoring_status": tailoring_status,
+                    "job": state.get("job") or {},
+                })
+                return
 
             # If pipeline is running and actively tailoring a job:
             if tailoring_status and tailoring_status.get("running"):
@@ -2633,6 +2659,18 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"status": "resolved", "approved": False, "message": "Job skipped."})
             return
 
+        # API: Supply Missing Location (and Optional Description) When Scraper Cannot Detect It
+        if path == "/api/job/location":
+            location = (body.get("location") or "").strip()
+            description = (body.get("description") or "").strip()
+            skipped = bool(body.get("skipped", False))
+            ok = bridge.submit_location_input(location=location, description=description, skipped=skipped)
+            if not ok:
+                self._send_json({"error": "No pending location request"}, status=409)
+            else:
+                self._send_json({"status": "submitted", "location": location, "skipped": skipped})
+            return
+
         # API: Launch One-Time Interactive Simplify Login Window
         if path == "/api/simplify/login":
             _, status_code, payload = start_simplify_login_async()
@@ -2656,6 +2694,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             seasons = body.get("seasons", "all").strip()
             locations = body.get("locations", "all").strip()
             roles = body.get("roles", "all").strip()
+            location = (body.get("location") or "").strip()
+            description = (body.get("description") or "").strip()
 
             success, pid, msg = launch_job_pipeline(
                 mode=mode,
@@ -2665,6 +2705,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 seasons=seasons,
                 locations=locations,
                 roles=roles,
+                location=location,
+                description=description,
             )
             if success:
                 self._send_json({"status": "started", "pid": pid, "message": msg})

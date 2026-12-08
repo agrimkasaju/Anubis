@@ -19,6 +19,8 @@ export const JobPipelineCard: React.FC<JobPipelineCardProps> = ({
   const [url, setUrl] = useState('');
   const [company, setCompany] = useState('');
   const [title, setTitle] = useState('');
+  const [location, setLocation] = useState('');
+  const [description, setDescription] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -41,6 +43,8 @@ export const JobPipelineCard: React.FC<JobPipelineCardProps> = ({
         url: mode === 'manual' ? url.trim() : undefined,
         company: mode === 'manual' ? company.trim() : undefined,
         title: mode === 'manual' ? title.trim() : undefined,
+        location: mode === 'manual' && location.trim() ? location.trim() : undefined,
+        description: mode === 'manual' && description.trim() ? description.trim() : undefined,
       });
       setTimeout(() => {
         onRefresh();
@@ -218,6 +222,22 @@ export const JobPipelineCard: React.FC<JobPipelineCardProps> = ({
               className="w-full px-3 py-2 bg-slate-950 border border-sky-900/40 rounded-xl text-xs font-mono text-slate-100 placeholder-slate-600 focus:outline-none focus:border-cyan-500"
             />
           </div>
+
+          <input
+            type="text"
+            value={location}
+            onChange={(e) => setLocation(e.target.value)}
+            placeholder="Location (optional, e.g. Markham, ON or Toronto, ON)"
+            className="w-full px-3 py-2 bg-slate-950 border border-sky-900/40 rounded-xl text-xs font-mono text-slate-100 placeholder-slate-600 focus:outline-none focus:border-cyan-500"
+          />
+
+          <textarea
+            rows={4}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Job Description (optional — paste posting text if site blocks scraping)"
+            className="w-full px-3 py-2 bg-slate-950 border border-sky-900/40 rounded-xl text-xs font-mono text-slate-100 placeholder-slate-600 focus:outline-none focus:border-cyan-500 resize-y"
+          />
 
           <button
             type="button"
