@@ -5,6 +5,7 @@ export interface PendingJob {
   title: string;
   apply_url: string;
   stage?: 'screen' | 'review' | string;
+  reason?: string;
   resume_pdf?: string;
   resume_exists?: boolean;
   cover_letter_pdf?: string;
@@ -41,8 +42,9 @@ export interface TailoringStatus {
 
 export interface JobPendingResponse {
   pending: boolean;
-  stage?: 'screen_batch' | 'review' | 'screen' | 'tailoring' | string;
+  stage?: 'screen_batch' | 'review' | 'screen' | 'tailoring' | 'need_location' | string;
   status?: string;
+  needs_description?: boolean;
   selected_key?: string;
   tailoring_status?: TailoringStatus | null;
   job?: PendingJob;

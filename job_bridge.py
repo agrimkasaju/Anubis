@@ -139,6 +139,49 @@ class JobSubmissionBridge:
                     pass
                 return data["status"] == "approved"
 
+    async def request_location_input(self, job_data: dict, needs_description: bool = False) -> dict:
+        """
+        Prompts the user in Orion Dashboard when a job's location cannot be scraped/inferred.
+        Optionally requests the pasted job description when page scraping failed.
+        """
+        payload = {
+            "version": 2,
+            "stage": "need_location",
+            "status": "pending",
+            "needs_description": bool(needs_description),
+            "job": job_data,
+        }
+        _write_atomic(payload)
+        print(f"\n[JobBridge] 📍 Requesting location input for {job_data.get('company')}...")
+
+        while True:
+            await asyncio.sleep(0.5)
+            data = _read_ipc()
+            if not data:
+                continue
+            if data.get("stage") == "need_location" and data.get("status") in ("submitted", "skipped", "cancelled"):
+                try:
+                    if IPC_FILE.exists():
+                        IPC_FILE.unlink()
+                except Exception:
+                    pass
+                return {
+                    "status": data["status"],
+                    "location": (data.get("location") or "").strip(),
+                    "description": (data.get("description") or "").strip(),
+                }
+
+    def submit_location_input(self, location: str = "", description: str = "", skipped: bool = False) -> bool:
+        """Called by Orion Dashboard (POST /api/job/location) to supply missing location/description."""
+        data = _read_ipc()
+        if not data or data.get("stage") != "need_location":
+            return False
+        data["location"] = (location or "").strip()
+        data["description"] = (description or "").strip()
+        data["status"] = "skipped" if skipped else "submitted"
+        _write_atomic(data)
+        return True
+
     def get_current_state(self) -> Optional[dict]:
         """Returns the full active IPC state dictionary."""
         return _read_ipc()
@@ -151,6 +194,8 @@ class JobSubmissionBridge:
         """
         data = _read_ipc()
         if not data:
+            return None
+        if data.get("stage") in ("screen_batch", "need_location"):
             return None
         if data.get("status") == "pending" and data.get("stage") == "review":
             return data.get("job")

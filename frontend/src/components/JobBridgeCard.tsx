@@ -17,10 +17,12 @@ import {
   RotateCcw,
   UploadCloud,
   AlertTriangle,
+  MapPin,
 } from 'lucide-react';
 import { JobPendingResponse, CandidateJob, SimplifyStatus } from '../types/orion';
 import {
   resolveJob,
+  submitJobLocation,
   selectCandidate,
   skipCandidate,
   applyCandidate,
@@ -55,6 +57,9 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
   const [selectingKey, setSelectingKey] = useState<string | null>(null);
   const [skippingKeys, setSkippingKeys] = useState<Set<string>>(new Set());
   const [skippingAll, setSkippingAll] = useState(false);
+  const [locationInput, setLocationInput] = useState('');
+  const [descriptionInput, setDescriptionInput] = useState('');
+  const [submittingLocation, setSubmittingLocation] = useState(false);
 
   const loadSimplifyStatus = async () => {
     try {
@@ -93,6 +98,14 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
       setSelectingKey(null);
     }
   }, [pendingBridge?.stage, pendingBridge?.pending]);
+
+  useEffect(() => {
+    if (pendingBridge?.stage !== 'need_location') {
+      setLocationInput('');
+      setDescriptionInput('');
+      setSubmittingLocation(false);
+    }
+  }, [pendingBridge?.stage, pendingBridge?.job?.job_key]);
 
   const activeTailoringKey =
     selectingKey ||
@@ -213,8 +226,35 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
 
   const pendingJob = pendingBridge?.job;
   const isScreenBatch = pendingBridge?.stage === 'screen_batch';
+  const isNeedLocation = pendingBridge?.stage === 'need_location';
   const allCandidates: CandidateJob[] = pendingBridge?.candidates || [];
   const activeCandidates = allCandidates.filter((c) => !skippingKeys.has(c.job_key));
+
+  const handleSubmitLocation = async (skipped: boolean) => {
+    if (!skipped && !locationInput.trim()) {
+      setFeedbackTone('warning');
+      setFeedback('Enter a job location (e.g., Markham, ON) or click Omit Location.');
+      return;
+    }
+    setSubmittingLocation(true);
+    setFeedback(null);
+    setFeedbackTone('info');
+    try {
+      await submitJobLocation({
+        location: skipped ? '' : locationInput.trim(),
+        description: descriptionInput.trim() || undefined,
+        skipped,
+      });
+      setFeedbackTone('info');
+      setFeedback('Location submitted — tailoring application...');
+      onRefresh();
+    } catch (err: unknown) {
+      setFeedbackTone('warning');
+      setFeedback(err instanceof Error ? err.message : 'Failed to submit location');
+    } finally {
+      setSubmittingLocation(false);
+    }
+  };
 
   const openPreview = (pdfFile: string, docLabel: string = 'Document') => {
     const url = getJobPdfUrl(pdfFile);
@@ -270,6 +310,8 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
                   ? 'bg-cyan-950/60 text-cyan-300 border-cyan-500/50 animate-pulse font-semibold'
                   : isScreenBatch
                   ? 'bg-cyan-950/50 text-cyan-300 border-cyan-500/40 font-semibold'
+                  : isNeedLocation
+                  ? 'bg-amber-950/50 text-amber-300 border-amber-500/50 animate-pulse font-semibold'
                   : pendingBridge?.stage === 'tailoring'
                   ? 'bg-cyan-950/60 text-cyan-300 border-cyan-500/50 animate-pulse font-semibold'
                   : pendingJob
@@ -283,6 +325,8 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
                 ? `● ${(pendingBridge?.tailoring_status?.model || 'GEMINI 3.8 FLASH HIGH').toUpperCase()} TAILORING`
                 : isScreenBatch
                 ? `● ${activeCandidates.length} CANDIDATES READY`
+                : isNeedLocation
+                ? '● LOCATION REQUIRED'
                 : pendingBridge?.stage === 'tailoring'
                 ? '● TAILORING IN PROGRESS'
                 : pendingJob
@@ -535,8 +579,96 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
           </div>
         )}
 
+        {/* STAGE: Interactive Location / Description Prompt */}
+        {isPending && isNeedLocation && pendingJob && (
+          <div className="space-y-4 pt-1">
+            <div className="bg-amber-950/20 border border-amber-500/40 rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-mono uppercase tracking-wider text-amber-300 font-bold px-2 py-0.5 bg-amber-500/15 rounded flex items-center space-x-1.5">
+                  <MapPin className="w-3 h-3" />
+                  <span>Location Required</span>
+                </span>
+                {pendingJob.apply_url && pendingJob.apply_url !== 'N/A' && (
+                  <a
+                    href={pendingJob.apply_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex items-center space-x-1 text-xs text-cyan-400 hover:text-cyan-300 underline font-mono"
+                  >
+                    <span>Posting</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </div>
+
+              <div>
+                <h3 className="text-base md:text-lg font-bold text-white tracking-tight">
+                  {pendingJob.title || 'Target Role'}
+                </h3>
+                <p className="text-xs font-mono text-slate-300 mt-0.5">
+                  {pendingJob.company || 'Target Company'}
+                </p>
+                {pendingJob.reason && (
+                  <p className="text-xs text-amber-200/90 mt-2 leading-relaxed">
+                    {pendingJob.reason}
+                  </p>
+                )}
+              </div>
+
+              <div className="space-y-2.5">
+                <input
+                  type="text"
+                  value={locationInput}
+                  onChange={(e) => setLocationInput(e.target.value)}
+                  placeholder="Location (e.g., Markham, ON or San Francisco, CA)"
+                  className="w-full px-3.5 py-2.5 bg-slate-950 border border-amber-500/40 rounded-xl text-xs font-mono text-slate-100 placeholder-slate-600 focus:outline-none focus:border-cyan-500"
+                />
+
+                {pendingBridge?.needs_description && (
+                  <div className="space-y-1">
+                    <p className="text-[11px] font-mono text-slate-400">
+                      Automated scraping was blocked by the site. Paste the job description from your browser for better tailoring (optional):
+                    </p>
+                    <textarea
+                      rows={5}
+                      value={descriptionInput}
+                      onChange={(e) => setDescriptionInput(e.target.value)}
+                      placeholder="Paste job description here (optional)..."
+                      className="w-full px-3.5 py-2.5 bg-slate-950 border border-sky-900/40 rounded-xl text-xs font-mono text-slate-100 placeholder-slate-600 focus:outline-none focus:border-cyan-500 resize-y"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center space-x-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => handleSubmitLocation(false)}
+                  disabled={submittingLocation}
+                  className="flex-1 flex items-center justify-center space-x-2 py-2.5 px-4 bg-cyan-600 hover:bg-cyan-500 active:scale-95 text-slate-950 font-mono font-bold rounded-xl text-xs transition disabled:opacity-50"
+                >
+                  {submittingLocation ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Check className="w-4 h-4" />
+                  )}
+                  <span>Continue & Tailor</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSubmitLocation(true)}
+                  disabled={submittingLocation}
+                  className="px-3.5 py-2.5 bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 font-mono text-xs rounded-xl transition disabled:opacity-50"
+                >
+                  Omit Location
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* STAGE 2: Single Tailored Application Review State */}
-        {isPending && !isScreenBatch && pendingBridge?.stage !== 'tailoring' && pendingJob && (
+        {isPending && !isScreenBatch && !isNeedLocation && pendingBridge?.stage !== 'tailoring' && pendingJob && (
           <div className="space-y-4 pt-1">
             {/* Job Summary Banner */}
             <div className="bg-amber-950/20 border border-amber-500/30 rounded-xl p-3.5 space-y-1.5">
