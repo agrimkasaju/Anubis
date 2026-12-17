@@ -1918,7 +1918,7 @@ def _read_configured_cv_model_label() -> str:
                             thinking = v
             except Exception:
                 pass
-    return _format_model_label(cv_model or "gemini-3.8-flash", thinking)
+    return _format_model_label(cv_model or "gemini-4-hydrogen-medium", thinking)
 
 
 class DashboardRequestHandler(BaseHTTPRequestHandler):
