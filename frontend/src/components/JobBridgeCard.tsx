@@ -195,7 +195,7 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
 
   const handleSelectCandidate = async (jobKey: string) => {
     setSelectingKey(jobKey);
-    const activeModel = pendingBridge?.tailoring_status?.model || 'Gemini 3.8 Flash High';
+    const activeModel = pendingBridge?.tailoring_status?.model || 'AI Model';
     setFeedback(`Scraping posting and tailoring application documents with ${activeModel}...`);
     try {
       await selectCandidate(jobKey);
@@ -349,7 +349,7 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
               {isLoading
                 ? 'POLLING...'
                 : isAnyTailoring
-                ? `● ${(pendingBridge?.tailoring_status?.model || 'GEMINI 3.8 FLASH HIGH').toUpperCase()} TAILORING`
+                ? `● ${(pendingBridge?.tailoring_status?.model || 'AI MODEL').toUpperCase()} TAILORING`
                 : isScreenBatch
                 ? `● ${activeCandidates.length} CANDIDATES READY`
                 : isNeedLocation
@@ -433,7 +433,7 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
                   <div className="min-w-0">
                     <div className="flex items-center space-x-2">
                       <span className="text-xs font-mono font-bold text-cyan-300">
-                        {pendingBridge?.tailoring_status?.model || 'Gemini 3.8 Flash High'} Active
+                        {pendingBridge?.tailoring_status?.model || 'AI Model'} Active
                       </span>
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 font-mono">
                         Tailoring Documents
@@ -441,7 +441,7 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
                     </div>
                     <p className="text-xs text-slate-300 truncate mt-0.5">
                       {pendingBridge?.tailoring_status?.status_text ||
-                        'Synthesizing LaTeX CV and Cover Letter in parallel...'}
+                        'Synthesizing CV and Cover Letter in parallel...'}
                     </p>
                   </div>
                 </div>
@@ -578,7 +578,7 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-mono uppercase tracking-wider text-cyan-300 font-bold px-2 py-0.5 bg-cyan-500/15 rounded flex items-center space-x-1.5">
                   <span className="w-2 h-2 rounded-full bg-cyan-400 animate-ping inline-block" />
-                  <span>{pendingBridge?.tailoring_status?.model || 'Gemini 3.8 Flash High'} Active</span>
+                  <span>{pendingBridge?.tailoring_status?.model || 'AI Model'} Active</span>
                 </span>
                 <span className="text-xs font-mono text-cyan-400/80">AI Job Pipeline</span>
               </div>
@@ -595,7 +595,7 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
                 <div className="flex-1 min-w-0">
                   <p className="text-xs font-mono text-cyan-200 truncate">
                     {pendingBridge.tailoring_status?.status_text ||
-                      'Synthesizing LaTeX document templates and tailoring experience...'}
+                      'Tailoring CV and Cover Letter documents...'}
                   </p>
                   <p className="text-[10px] text-slate-400 mt-0.5">
                     Live dynamic state: Review documents will appear automatically once compiled.

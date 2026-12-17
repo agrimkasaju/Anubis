@@ -727,7 +727,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const isTailoring = (data.status === 'selected' || (data.tailoring_status && data.tailoring_status.running));
             const selectedKey = data.selected_key;
 
-            const activeModel = data.tailoring_status?.model || 'Gemini 3.8 Flash';
+            const activeModel = data.tailoring_status?.model || 'AI Model';
             pill.innerText = isTailoring ? `● Tailoring with ${activeModel}...` : `● ${candidates.length} Candidate${candidates.length === 1 ? '' : 's'}`;
             pill.className = isTailoring
               ? 'text-xs px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-semibold animate-pulse'
@@ -797,7 +797,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             emptyState.classList.add('hidden');
             batchState.classList.add('hidden');
             pendingState.classList.remove('hidden');
-            pill.innerText = `● ${data.tailoring_status?.model || 'Gemini 3.8 Flash High'} Active`;
+            pill.innerText = `● ${data.tailoring_status?.model || 'AI Model'} Active`;
             pill.className = 'text-xs px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-semibold animate-pulse';
             document.getElementById('job-card-header').className = 'bg-cyan-500/10 border border-cyan-500/20 rounded-xl p-3.5 transition-colors';
             document.getElementById('job-stage-badge').innerText = '🧠 Synthesizing Tailored Application';
@@ -1859,17 +1859,66 @@ def launch_job_pipeline(
             start_new_session=True
         )
         status_file = Path.home() / ".orion_job_status.json"
+        active_model_label = _format_model_label(
+            env.get("CV_MODEL") or _read_configured_cv_model_label(),
+            env.get("GEMINI_THINKING_LEVEL", ""),
+        )
         status_file.write_text(json.dumps({
             "running": True,
             "status_text": "Starting background pipeline...",
             "current_job": f"{company or 'Auto'} {title or ''}".strip(),
             "progress": "Starting",
+            "model": active_model_label,
             "pid": proc.pid,
             "timestamp": time.time()
         }))
         return True, proc.pid, "Pipeline started in background."
     except Exception as e:
         return False, None, str(e)
+
+
+def _format_model_label(model_name: str, thinking_level: str = "") -> str:
+    raw = (model_name or "").strip()
+    if not raw:
+        return "AI Model"
+    if " " in raw and "-" not in raw:
+        return raw
+    level = (thinking_level or "").strip().lower()
+    base = raw
+    for suffix in ("-high", "-medium", "-low"):
+        if base.lower().endswith(suffix):
+            base = base[: -len(suffix)]
+            if not level:
+                level = suffix[1:]
+            break
+    parts = [part.capitalize() if part.isalpha() else part for part in base.replace("_", "-").split("-") if part]
+    label = " ".join(parts) if parts else raw
+    if level in ("low", "medium", "high") and level not in label.lower():
+        label = f"{label} {level.capitalize()}"
+    return label
+
+
+def _read_configured_cv_model_label() -> str:
+    cv_model = os.environ.get("CV_MODEL", "")
+    thinking = os.environ.get("GEMINI_THINKING_LEVEL", "")
+    for env_path in (
+        Path("~/Downloads/ai_job_search/.env"),
+        Path("~/Downloads/ai_job_search/ai_job_search/.env"),
+    ):
+        if env_path.exists():
+            try:
+                for line in env_path.read_text(encoding="utf-8").splitlines():
+                    if "=" in line and not line.lstrip().startswith("#"):
+                        k, v = line.split("=", 1)
+                        k = k.strip()
+                        v = v.strip().strip("'\"")
+                        if k == "CV_MODEL" and v:
+                            cv_model = v
+                        elif k == "GEMINI_THINKING_LEVEL" and v:
+                            thinking = v
+            except Exception:
+                pass
+    return _format_model_label(cv_model or "gemini-3.8-flash", thinking)
 
 
 class DashboardRequestHandler(BaseHTTPRequestHandler):
@@ -2068,7 +2117,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                             "status_text": s_data.get("status_text", ""),
                             "current_job": s_data.get("current_job", ""),
                             "progress": s_data.get("progress", ""),
-                            "model": s_data.get("model", "Gemini 3.8 Flash High"),
+                            "model": s_data.get("model") or _read_configured_cv_model_label(),
                         }
                 except Exception:
                     pass
