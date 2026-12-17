@@ -18,10 +18,13 @@ import {
   UploadCloud,
   AlertTriangle,
   MapPin,
+  BookmarkPlus,
+  BookmarkCheck,
 } from 'lucide-react';
 import { JobPendingResponse, CandidateJob, SimplifyStatus } from '../types/orion';
 import {
   resolveJob,
+  saveJobCopy,
   submitJobLocation,
   selectCandidate,
   skipCandidate,
@@ -46,6 +49,7 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
 }) => {
   const [resolving, setResolving] = useState(false);
   const [resolvingApprove, setResolvingApprove] = useState(false);
+  const [savingCopy, setSavingCopy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [feedbackTone, setFeedbackTone] = useState<'info' | 'warning'>('info');
   const [simplifyStatus, setSimplifyStatus] = useState<SimplifyStatus | null>(null);
@@ -167,6 +171,28 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
     }
   };
 
+  const handleSaveCopy = async () => {
+    if (savingCopy) return;
+    setSavingCopy(true);
+    setFeedback(null);
+    setFeedbackTone('info');
+    try {
+      const res = await saveJobCopy();
+      setFeedbackTone('info');
+      setFeedback(res.message || 'Saved copy to output/saved/.');
+      onRefresh();
+      setTimeout(() => {
+        setFeedback(null);
+        setFeedbackTone('info');
+      }, 3000);
+    } catch (err: unknown) {
+      setFeedbackTone('warning');
+      setFeedback(err instanceof Error ? err.message : 'Failed to save copy');
+    } finally {
+      setSavingCopy(false);
+    }
+  };
+
   const handleSelectCandidate = async (jobKey: string) => {
     setSelectingKey(jobKey);
     const activeModel = pendingBridge?.tailoring_status?.model || 'Gemini 3.8 Flash High';
@@ -260,7 +286,8 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
     const url = getJobPdfUrl(pdfFile);
     const companyClean = (pendingJob?.company || 'Job').replace(/[^a-zA-Z0-9_-]/g, '_');
     const fileClean = pdfFile.split('/').pop() || `${docLabel}.pdf`;
-    setPreviewPdfFilename(`${companyClean}_${fileClean}`);
+    const hasCompanyPrefix = fileClean.toLowerCase().startsWith(`${companyClean.toLowerCase()}_`);
+    setPreviewPdfFilename(hasCompanyPrefix ? fileClean : `${companyClean}_${fileClean}`);
     setPreviewPdfUrl(url);
   };
 
@@ -698,8 +725,30 @@ export const JobBridgeCard: React.FC<JobBridgeCardProps> = ({
 
             {/* Application Documents */}
             <div className="space-y-2">
-              <div className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
-                Generated Documents
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
+                  Generated Documents
+                </div>
+                <button
+                  type="button"
+                  onClick={handleSaveCopy}
+                  disabled={savingCopy || resolving}
+                  title="Archive a company-named copy into output/saved/ so later runs don't overwrite it"
+                  className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono border transition disabled:opacity-50 ${
+                    pendingJob.saved_copy
+                      ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300 hover:bg-emerald-900/50'
+                      : 'bg-slate-950/80 border-cyan-500/40 text-cyan-300 hover:bg-cyan-950/50 hover:border-cyan-400'
+                  }`}
+                >
+                  {savingCopy ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : pendingJob.saved_copy ? (
+                    <BookmarkCheck className="w-3 h-3 text-emerald-400" />
+                  ) : (
+                    <BookmarkPlus className="w-3 h-3 text-cyan-400" />
+                  )}
+                  <span>{savingCopy ? 'Saving...' : pendingJob.saved_copy ? 'Saved Copy' : 'Save Copy'}</span>
+                </button>
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <button

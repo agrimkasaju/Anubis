@@ -46,6 +46,26 @@ export async function resolveJob(approved: boolean): Promise<{
   return res.json();
 }
 
+export async function saveJobCopy(): Promise<{
+  status: string;
+  saved_copy: boolean;
+  files?: Record<string, unknown>;
+  message: string;
+}> {
+  const token = getStoredToken();
+  const url = token ? `/api/job/save_copy?token=${encodeURIComponent(token)}` : '/api/job/save_copy';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Failed to save copy: ${res.statusText}`);
+  }
+  return data;
+}
+
 export async function submitJobLocation(payload: {
   location?: string;
   description?: string;

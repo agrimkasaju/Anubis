@@ -12,6 +12,7 @@ export interface PendingJob {
   combined_pdf?: string;
   cv_pdf?: string;
   cl_pdf?: string;
+  saved_copy?: boolean;
   [key: string]: unknown;
 }
 
@@ -153,6 +154,7 @@ export interface JobHistoryItem {
   resume_exists?: boolean;
   cover_letter_pdf?: string;
   combined_pdf?: string;
+  saved_copy?: boolean;
   simplify_upload?: SimplifyUploadResult | null;
   company_domain?: string | null;
   outreach_cached_at?: number | null;
