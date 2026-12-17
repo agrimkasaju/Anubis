@@ -326,6 +326,22 @@ class JobSubmissionBridge:
         _write_atomic(data)
         return True
 
+    def update_pending_job_pdfs(self, updates: dict) -> Optional[dict]:
+        """Merges updated PDF metadata (e.g. archived saved/ paths) into the active Stage 2 review job."""
+        if not isinstance(updates, dict):
+            return None
+        data = _read_ipc()
+        if (
+            not data
+            or data.get("stage") != "review"
+            or data.get("status") != "pending"
+            or not isinstance(data.get("job"), dict)
+        ):
+            return None
+        data["job"].update(updates)
+        _write_atomic(data)
+        return data["job"]
+
     def resolve_approval(self, approved: bool) -> None:
         """Called by Orion Dashboard to resolve Stage 2 review approval."""
         status = "approved" if approved else "rejected"

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -18,7 +19,12 @@ from pathlib import Path
 from typing import Any
 
 from job_bridge import bridge
-from job_history import get_job_history, record_job_history, update_simplify_upload_status
+from job_history import (
+    get_job_history,
+    record_job_history,
+    update_job_history_pdfs,
+    update_simplify_upload_status,
+)
 
 AI_JOB_SEARCH_APP_DIR = Path("/home/grim/Downloads/ai_job_search/ai_job_search")
 AI_JOB_SEARCH_OUTPUT_DIR = AI_JOB_SEARCH_APP_DIR / "output"
@@ -136,6 +142,118 @@ def finalize_tailored_approval(
         "approved": True,
         "message": _format_approval_message(upload_result),
         "simplify_upload": upload_dict,
+    }
+
+
+def _resolve_output_pdf_for_archive(raw: str, base_dir: Path) -> Path | None:
+    """Resolve an existing PDF strictly inside `base_dir`, rejecting path traversal."""
+    clean = (raw or "").strip()
+    if not clean:
+        return None
+    raw_path = Path(clean)
+    if ".." in raw_path.parts:
+        return None
+
+    candidates: list[Path] = []
+    if raw_path.is_absolute():
+        resolved_abs = raw_path.resolve()
+        if resolved_abs.is_relative_to(base_dir):
+            candidates.append(resolved_abs)
+        else:
+            return None
+    else:
+        rel_parts = raw_path.parts[1:] if raw_path.parts and raw_path.parts[0].lower() == "output" else raw_path.parts
+        if rel_parts:
+            rel_cand = (base_dir / Path(*rel_parts)).resolve()
+            if rel_cand.is_relative_to(base_dir):
+                candidates.append(rel_cand)
+        name_cand = (base_dir / raw_path.name).resolve()
+        if name_cand.is_relative_to(base_dir) and name_cand not in candidates:
+            candidates.append(name_cand)
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def archive_job_pdfs(
+    job: dict[str, Any],
+    *,
+    output_dir: Path | None = None,
+    bridge_obj: Any = None,
+) -> tuple[int, dict[str, Any]]:
+    """
+    Copy the current Stage 2 application PDFs to `output/saved/<Company>_Agrim_Kasaju_*.pdf`
+    and update both pending IPC metadata and any matching `job_history.json` entry.
+    """
+    if not isinstance(job, dict):
+        return 400, {"error": "Invalid job payload."}
+
+    base_dir = (output_dir or AI_JOB_SEARCH_OUTPUT_DIR).resolve()
+    saved_dir = (base_dir / "saved").resolve()
+    if not saved_dir.is_relative_to(base_dir):
+        return 400, {"error": "Invalid archive directory."}
+
+    raw_company = (job.get("company") or "Application").strip()
+    safe_company = "".join(x for x in raw_company if x.isalnum() or x in " _-").strip().replace(" ", "_")
+    if not safe_company:
+        safe_company = "Application"
+
+    doc_specs = [
+        (
+            job.get("resume_pdf") or job.get("cv_pdf") or "output/Agrim_Kasaju_Resume.pdf",
+            f"{safe_company}_Agrim_Kasaju_Resume.pdf",
+            ("resume_pdf", "cv_pdf"),
+        ),
+        (
+            job.get("cover_letter_pdf") or job.get("cl_pdf") or "output/Agrim_Kasaju_Cover_Letter.pdf",
+            f"{safe_company}_Agrim_Kasaju_Cover_Letter.pdf",
+            ("cover_letter_pdf", "cl_pdf"),
+        ),
+        (
+            job.get("combined_pdf") or "output/Agrim_Kasaju_Combined.pdf",
+            f"{safe_company}_Agrim_Kasaju_Combined.pdf",
+            ("combined_pdf",),
+        ),
+    ]
+
+    resolved_docs: list[tuple[Path, str, tuple[str, ...]]] = []
+    for raw_src, dest_name, fields in doc_specs:
+        src_path = _resolve_output_pdf_for_archive(str(raw_src), base_dir)
+        if src_path is not None:
+            resolved_docs.append((src_path, dest_name, fields))
+
+    if not resolved_docs:
+        return 404, {"error": "No generated PDFs found to save."}
+
+    saved_dir.mkdir(parents=True, exist_ok=True)
+    updates: dict[str, Any] = {}
+    for src_path, dest_name, fields in resolved_docs:
+        dest_path = (saved_dir / dest_name).resolve()
+        if not dest_path.is_relative_to(base_dir):
+            continue
+        if src_path.resolve() != dest_path:
+            shutil.copy2(src_path, dest_path)
+        rel_saved = f"output/saved/{dest_name}"
+        for field in fields:
+            updates[field] = rel_saved
+
+    updates["saved_copy"] = True
+
+    active_bridge = bridge_obj or bridge
+    if hasattr(active_bridge, "update_pending_job_pdfs"):
+        active_bridge.update_pending_job_pdfs(updates)
+
+    job_key = (job.get("job_key") or "").strip()
+    if job_key:
+        update_job_history_pdfs(job_key, updates)
+
+    return 200, {
+        "status": "saved",
+        "saved_copy": True,
+        "files": updates,
+        "message": f"Saved copy for {raw_company or safe_company} to output/saved/.",
     }
 
 

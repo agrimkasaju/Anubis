@@ -83,7 +83,9 @@ REMOTE_LLM_HOST = str(os.getenv("REMOTE_LLM_HOST") or _config.get("remote_llm_ho
 
 from job_bridge import bridge
 from job_history import get_job_history, remove_from_job_history, record_job_history, save_job_contacts
+import job_approval
 from job_approval import (
+    archive_job_pdfs,
     finalize_tailored_approval,
     get_simplify_status,
     retry_simplify_upload,
@@ -255,7 +257,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           <!-- Tailored Application Documents (PDF Download / Preview) -->
           <div id="job-pdf-docs" class="space-y-1.5">
-            <div class="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider">Generated Application Documents</div>
+            <div class="flex items-center justify-between">
+              <div class="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider">Generated Application Documents</div>
+              <button id="job-btn-save-copy" type="button" onclick="saveJobCopy()" class="px-2.5 py-1 rounded-lg bg-zinc-950 hover:bg-cyan-950/60 text-cyan-300 border border-cyan-500/40 text-[11px] font-medium transition">
+                Save Copy
+              </button>
+            </div>
             <div class="grid grid-cols-3 gap-2 text-xs">
               <a id="pdf-resume-link" href="#" target="_blank" class="py-2.5 px-2 bg-zinc-950 hover:bg-zinc-800 text-zinc-200 font-medium rounded-xl text-center border border-zinc-800 hover:border-cyan-500/50 transition flex items-center justify-center space-x-1 shadow-sm">
                 <span>📄</span>
@@ -821,14 +828,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           if (data.job) {
             const tParam = token ? `&token=${encodeURIComponent(token)}` : '';
-            const comp = data.job.company || 'Application';
-            const cvFile = data.job.resume_pdf || data.job.cv_pdf || `${comp}_Resume.pdf`;
-            const clFile = data.job.cover_letter_pdf || data.job.cl_pdf || `${comp}_Cover_Letter.pdf`;
-            const combFile = data.job.combined_pdf || `${comp}_Combined_Application.pdf`;
+            const cvFile = data.job.resume_pdf || data.job.cv_pdf || 'Agrim_Kasaju_Resume.pdf';
+            const clFile = data.job.cover_letter_pdf || data.job.cl_pdf || 'Agrim_Kasaju_Cover_Letter.pdf';
+            const combFile = data.job.combined_pdf || 'Agrim_Kasaju_Combined.pdf';
 
             document.getElementById('pdf-resume-link').href = `/api/job/pdf?file=${encodeURIComponent(cvFile)}${tParam}`;
             document.getElementById('pdf-cl-link').href = `/api/job/pdf?file=${encodeURIComponent(clFile)}${tParam}`;
             document.getElementById('pdf-combined-link').href = `/api/job/pdf?file=${encodeURIComponent(combFile)}${tParam}`;
+            const saveBtn = document.getElementById('job-btn-save-copy');
+            if (saveBtn) {
+              saveBtn.innerText = data.job.saved_copy ? '✓ Saved Copy' : 'Save Copy';
+            }
 
             document.getElementById('job-title').innerText = data.job.title || 'Unknown Role';
             document.getElementById('job-company').innerText = data.job.company || 'Unknown Company';
@@ -859,6 +869,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         pollJobBridge();
       } catch (err) {
         alert("Action failed: " + err);
+      }
+    }
+
+    async function saveJobCopy() {
+      try {
+        const res = await fetch('/api/job/save_copy', {
+          method: 'POST',
+          headers: { ...authHeader(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        const out = await res.json();
+        if (!res.ok) throw new Error(out.error || 'Failed to save copy');
+        showToast(out.message || 'Saved copy to output/saved/', '✓');
+        pollJobBridge();
+      } catch (err) {
+        alert("Save copy failed: " + err);
       }
     }
 
@@ -2184,33 +2210,69 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Missing file parameter"}, status=400)
                 return
 
-            clean_name = Path(req_file).name
-            if not clean_name.lower().endswith(".pdf"):
-                clean_name += ".pdf"
+            raw_path = Path(req_file)
+            if ".." in raw_path.parts or raw_path.is_absolute():
+                self._send_json({"error": "Invalid file path"}, status=400)
+                return
 
-            pdf_dir = Path("/home/grim/Downloads/ai_job_search/ai_job_search/output").resolve()
-            target_pdf = (pdf_dir / clean_name).resolve()
+            rel_parts = (
+                list(raw_path.parts[1:])
+                if raw_path.parts and raw_path.parts[0].lower() == "output"
+                else list(raw_path.parts)
+            )
+            if not rel_parts:
+                self._send_json({"error": "Missing file parameter"}, status=400)
+                return
 
-            # Intelligent resolution for space vs underscore variants
+            if not rel_parts[-1].lower().endswith(".pdf"):
+                rel_parts[-1] += ".pdf"
+
+            pdf_dir = Path(job_approval.AI_JOB_SEARCH_OUTPUT_DIR).resolve()
+            if not pdf_dir.is_dir():
+                self._send_json({"error": "PDF output directory not found"}, status=404)
+                return
+
+            rel_sub = Path(*rel_parts)
+            clean_name = rel_parts[-1]
+            search_dir = (pdf_dir / rel_sub.parent).resolve()
+            target_pdf = (pdf_dir / rel_sub).resolve()
+
+            # Intelligent resolution for space vs underscore variants within the target directory
             if not (target_pdf.is_relative_to(pdf_dir) and target_pdf.is_file()):
-                for alt in [
-                    clean_name.replace(" ", "_"),
-                    clean_name.replace("_", " "),
-                    "".join(x for x in clean_name if x.isalnum() or x in "._-").replace(" ", "_"),
-                ]:
-                    cand = (pdf_dir / alt).resolve()
-                    if cand.is_relative_to(pdf_dir) and cand.is_file():
-                        target_pdf = cand
-                        clean_name = alt
-                        break
+                if search_dir.is_relative_to(pdf_dir) and search_dir.is_dir():
+                    for alt in [
+                        clean_name.replace(" ", "_"),
+                        clean_name.replace("_", " "),
+                        "".join(x for x in clean_name if x.isalnum() or x in "._-").replace(" ", "_"),
+                    ]:
+                        cand = (search_dir / alt).resolve()
+                        if cand.is_relative_to(pdf_dir) and cand.is_file():
+                            target_pdf = cand
+                            clean_name = alt
+                            break
 
             if not (target_pdf.is_relative_to(pdf_dir) and target_pdf.is_file()):
-                cand_norm = clean_name.lower().replace(" ", "_")
-                for p in pdf_dir.iterdir():
-                    if p.is_file() and p.name.lower().replace(" ", "_") == cand_norm:
-                        target_pdf = p.resolve()
-                        clean_name = p.name
-                        break
+                if search_dir.is_relative_to(pdf_dir) and search_dir.is_dir():
+                    cand_norm = clean_name.lower().replace(" ", "_")
+                    for p in search_dir.iterdir():
+                        if p.is_file() and p.name.lower().replace(" ", "_") == cand_norm:
+                            cand_res = p.resolve()
+                            if cand_res.is_relative_to(pdf_dir):
+                                target_pdf = cand_res
+                                clean_name = p.name
+                                break
+
+            def _resolve_pending_rel(job_file: str | None) -> Path | None:
+                if not job_file:
+                    return None
+                jp = Path(str(job_file).strip())
+                if ".." in jp.parts or jp.is_absolute():
+                    return None
+                jparts = jp.parts[1:] if jp.parts and jp.parts[0].lower() == "output" else jp.parts
+                if not jparts:
+                    return None
+                cand = (pdf_dir / Path(*jparts)).resolve()
+                return cand if cand.is_file() and cand.is_relative_to(pdf_dir) else None
 
             # Intelligent resolution for generic names (e.g. resume.pdf, cover_letter.pdf, combined.pdf)
             if not (target_pdf.is_relative_to(pdf_dir) and target_pdf.is_file()):
@@ -2219,11 +2281,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
                 resolved_path = None
                 if generic_lower in ("resume.pdf", "cv.pdf"):
-                    job_file = pending.get("resume_pdf") or pending.get("cv_pdf")
-                    if job_file:
-                        cand = (pdf_dir / Path(job_file).name).resolve()
-                        if cand.is_file() and cand.is_relative_to(pdf_dir):
-                            resolved_path = cand
+                    resolved_path = _resolve_pending_rel(pending.get("resume_pdf") or pending.get("cv_pdf"))
                     if not resolved_path:
                         resumes = sorted(
                             pdf_dir.glob("*[Rr]esume*.pdf"),
@@ -2234,11 +2292,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                             resolved_path = resumes[0]
 
                 elif generic_lower in ("cover_letter.pdf", "coverletter.pdf", "cl.pdf"):
-                    job_file = pending.get("cover_letter_pdf") or pending.get("cl_pdf")
-                    if job_file:
-                        cand = (pdf_dir / Path(job_file).name).resolve()
-                        if cand.is_file() and cand.is_relative_to(pdf_dir):
-                            resolved_path = cand
+                    resolved_path = _resolve_pending_rel(pending.get("cover_letter_pdf") or pending.get("cl_pdf"))
                     if not resolved_path:
                         letters = sorted(
                             pdf_dir.glob("*[Cc]over*[Ll]etter*.pdf"),
@@ -2249,11 +2303,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                             resolved_path = letters[0]
 
                 elif generic_lower in ("combined.pdf", "combined_application.pdf"):
-                    job_file = pending.get("combined_pdf")
-                    if job_file:
-                        cand = (pdf_dir / Path(job_file).name).resolve()
-                        if cand.is_file() and cand.is_relative_to(pdf_dir):
-                            resolved_path = cand
+                    resolved_path = _resolve_pending_rel(pending.get("combined_pdf"))
                     if not resolved_path:
                         combineds = sorted(
                             pdf_dir.glob("*[Cc]ombined*.pdf"),
@@ -2640,6 +2690,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 "applied",
             )
             self._send_json({"status": "applied", "job_key": chosen.get("job_key", job_key), "candidate": chosen})
+            return
+
+        # API: Archive Current Stage 2 PDFs into output/saved/
+        if path == "/api/job/save_copy":
+            job = bridge.get_pending_job()
+            if not job:
+                self._send_json({"error": "No pending Stage 2 application to save."}, status=409)
+                return
+            status_code, payload = archive_job_pdfs(job, bridge_obj=bridge)
+            self._send_json(payload, status=status_code)
             return
 
         # API: Resolve Job Bridge (Approve / Skip)

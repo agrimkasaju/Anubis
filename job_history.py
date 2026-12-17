@@ -161,6 +161,8 @@ def record_job_history(job_data: dict, status: str = "applied") -> dict:
                 entry["cover_letter_pdf"] = job_data["cover_letter_pdf"]
             if job_data.get("combined_pdf"):
                 entry["combined_pdf"] = job_data["combined_pdf"]
+            if "saved_copy" in job_data:
+                entry["saved_copy"] = bool(job_data["saved_copy"])
             if job_data.get("stage"):
                 entry["stage"] = job_data["stage"]
             if isinstance(simplify_upload, dict) and simplify_upload:
@@ -180,6 +182,8 @@ def record_job_history(job_data: dict, status: str = "applied") -> dict:
                 "cover_letter_pdf": job_data.get("cover_letter_pdf") or job_data.get("cl_pdf"),
                 "combined_pdf": job_data.get("combined_pdf"),
             }
+            if job_data.get("saved_copy"):
+                entry["saved_copy"] = True
             if team_keywords:
                 entry["team_keywords"] = team_keywords
             if description_excerpt:
@@ -216,6 +220,26 @@ def update_simplify_upload_status(job_key: str, upload_result: dict) -> dict | N
         for item in history:
             if (item.get("job_key") or "").strip().lower() == clean_key:
                 item["simplify_upload"] = upload_result
+                _save_json(HISTORY_FILE, history)
+                return item
+    return None
+
+
+def update_job_history_pdfs(job_key: str, pdf_updates: dict) -> dict | None:
+    """Update PDF paths and saved_copy flag on an existing job history entry."""
+    clean_key = (job_key or "").strip().lower()
+    if not clean_key or not isinstance(pdf_updates, dict):
+        return None
+
+    with _history_lock():
+        history = _load_json(HISTORY_FILE, [])
+        for item in history:
+            if (item.get("job_key") or "").strip().lower() == clean_key:
+                for field in ("resume_pdf", "cover_letter_pdf", "combined_pdf"):
+                    if pdf_updates.get(field):
+                        item[field] = pdf_updates[field]
+                if "saved_copy" in pdf_updates:
+                    item["saved_copy"] = bool(pdf_updates["saved_copy"])
                 _save_json(HISTORY_FILE, history)
                 return item
     return None
