@@ -82,6 +82,7 @@ from noiro_client import (
     is_noiro_stop_command,
     noiro_client,
 )
+from core.audio_analyzer import analyze_audio_frame
 from core.noiro_aec import ensure_anubis_aec
 from core.noiro_stt import NoiroVoiceVAD, noiro_stt
 from core.noiro_voice import noiro_voice
@@ -891,6 +892,7 @@ class JarvisLive:
             self.ui.on_persona_toggle = self.toggle_persona
         if hasattr(self.ui, "on_interrupt"):
             self.ui.on_interrupt = self.interrupt_noiro
+        noiro_voice.set_audio_level_callback(self._emit_audio_level)
         if hasattr(self.ui, "_win"):
             win = self.ui._win
             self._capture_desired = bool(win.isVisible() and not win.isMinimized() and not self.ui.muted)
@@ -1534,6 +1536,33 @@ class JarvisLive:
                 except Exception:
                     break
 
+    def _emit_audio_level(
+        self, level: float, low: float = 0.0, mid: float = 0.0, high: float = 0.0
+    ) -> None:
+        if hasattr(self.ui, "set_audio_level"):
+            try:
+                self.ui.set_audio_level(level, low, mid, high)
+            except Exception:
+                pass
+
+    def _write_pcm_with_metering(self, stream, pcm_bytes: bytes) -> None:
+        """Write 24 kHz int16 mono PCM in ~25 ms sub-chunks while emitting 3-band speech levels."""
+        sub_bytes = 1200  # 600 samples * 2 bytes = 25 ms at 24 kHz
+        n = len(pcm_bytes)
+        if n <= sub_bytes:
+            if n >= 2:
+                arr = np.frombuffer(pcm_bytes[: n - (n % 2)], dtype=np.int16)
+                self._emit_audio_level(*analyze_audio_frame(arr, RECEIVE_SAMPLE_RATE))
+            stream.write(pcm_bytes)
+            return
+        for pos in range(0, n, sub_bytes):
+            sub = pcm_bytes[pos : pos + sub_bytes]
+            usable = len(sub) - (len(sub) % 2)
+            if usable >= 2:
+                arr = np.frombuffer(sub[:usable], dtype=np.int16)
+                self._emit_audio_level(*analyze_audio_frame(arr, RECEIVE_SAMPLE_RATE))
+            stream.write(sub)
+
     def stop_speaking(self):
         """Immediately drains incoming audio and silences speech."""
         noiro_voice.stop()
@@ -1543,6 +1572,7 @@ class JarvisLive:
                     self.audio_in_queue.get_nowait()
                 except Exception:
                     break
+        self._emit_audio_level(0.0, 0.0, 0.0, 0.0)
         self.set_speaking(False)
         self.set_thinking(False)
 
@@ -2416,12 +2446,13 @@ class JarvisLive:
                 self.set_speaking(True)
                 self._is_playing_chunk = True
                 try:
-                    await asyncio.to_thread(self._out_stream.write, chunk)
+                    await asyncio.to_thread(self._write_pcm_with_metering, self._out_stream, chunk)
                 finally:
                     self._is_playing_chunk = False
 
                 if self.audio_in_queue.empty() and self._turn_complete:
                     self._mic_unmute_after = time.monotonic() + 0.45
+                    self._emit_audio_level(0.0, 0.0, 0.0, 0.0)
                     self.set_speaking(False)
                     self.set_thinking(False)
         except asyncio.CancelledError:
@@ -2430,6 +2461,7 @@ class JarvisLive:
             print(f"[ORION] ❌ Play stream error: {e}")
         finally:
             self._is_playing_chunk = False
+            self._emit_audio_level(0.0, 0.0, 0.0, 0.0)
             self.set_speaking(False)
             self.set_thinking(False)
 

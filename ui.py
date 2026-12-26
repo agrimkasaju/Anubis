@@ -1016,6 +1016,7 @@ class SetupOverlay(QWidget):
 class MainWindow(QMainWindow):
     _log_sig   = pyqtSignal(str)
     _state_sig = pyqtSignal(str)
+    _audio_sig = pyqtSignal(float, float, float, float)
     _vitals_sig = pyqtSignal(dict)
     _persona_sig = pyqtSignal(str)
     wake_signal = pyqtSignal()
@@ -1104,6 +1105,7 @@ class MainWindow(QMainWindow):
 
         self._log_sig.connect(self._log.append_log)
         self._state_sig.connect(self._apply_state)
+        self._audio_sig.connect(self._apply_audio_levels)
         self._vitals_sig.connect(self._vitals_toast.display)
         self._persona_sig.connect(self._apply_persona)
         self.wake_signal.connect(self.bring_to_front)
@@ -1584,7 +1586,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_mute(self):
         self._muted = not self._muted
-        self.hud.muted = self._muted
+        self.hud.set_muted(self._muted)
         self._style_mute_btn()
         if self._muted:
             self._apply_state("MUTED")
@@ -1639,8 +1641,13 @@ class MainWindow(QMainWindow):
             threading.Thread(target=self.on_text_command, args=(txt,), daemon=True).start()
 
     def _apply_state(self, state: str):
-        self.hud.state    = state
-        self.hud.speaking = (state == "SPEAKING")
+        self.hud.set_state(state)
+
+    def _apply_audio_levels(self, level: float, low: float, mid: float, high: float):
+        if hasattr(self.hud, "set_audio_bands"):
+            self.hud.set_audio_bands(level, low, mid, high)
+        elif hasattr(self.hud, "set_audio_level"):
+            self.hud.set_audio_level(level)
 
     def _on_persona_toggle_clicked(self):
         if self.on_persona_toggle:
@@ -1828,6 +1835,19 @@ class JarvisUI:
 
     def set_state(self, state: str):
         self._win._state_sig.emit(state)
+
+    def set_audio_level(
+        self,
+        level: float,
+        low: float | None = None,
+        mid: float | None = None,
+        high: float | None = None,
+    ):
+        lv = float(level)
+        lo = lv if low is None else float(low)
+        mi = lv if mid is None else float(mid)
+        hi = lv if high is None else float(high)
+        self._win._audio_sig.emit(lv, lo, mi, hi)
 
     def write_log(self, text: str):
         self._win._log_sig.emit(text)

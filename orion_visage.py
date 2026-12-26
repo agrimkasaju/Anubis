@@ -218,26 +218,36 @@ layout(location = 3) in float a_dist;
 uniform mat4 u_mvp;
 uniform float u_time;
 uniform float u_audio;
-uniform int u_state; // 0=IDLE, 1=LISTENING, 2=SPEAKING, 3=MUTED
+uniform float u_audio_low;
+uniform float u_audio_mid;
+uniform float u_audio_high;
+uniform float u_pulse;
+uniform int u_state; // 0=IDLE, 1=LISTENING/THINKING, 2=SPEAKING, 3=MUTED
 uniform float u_persona; // 0.0=ORION cyan, 1.0=NOIRO crimson
 
 out vec3 v_color;
 out float v_alpha;
 out float v_persona;
+out float v_role;
+out float v_energy;
 
 void main() {
     vec3 p = a_position;
     vec3 animated_pos = p;
+    float energy = 0.0;
 
     if (a_role >= 1.5) {
         // 1. 3D SPHERICAL BODY OF ORION:
         // Swirling internal fluid vortex filling the sphere.
-        // No left-to-right sway; particles orbit smoothly around the vertical Y-axis
-        // with differential rotation and convective vertical circulation inside the sphere.
         float rxz = length(vec2(p.x, p.z));
         float psi = atan(p.z, p.x);
 
-        float swirl_speed = (u_state == 1) ? 1.6 : 0.85;
+        float swirl_speed = 0.85;
+        if (u_state == 1) {
+            swirl_speed = 1.6;
+        } else if (u_state == 2) {
+            swirl_speed = 0.85 + 1.45 * u_audio_mid + 0.85 * u_audio_low;
+        }
         // Differential angular velocity (faster near equatorial core, smooth taper at poles)
         float ang_vel = swirl_speed * (0.80 + 0.35 * cos(p.y * 1.4));
         float new_psi = psi + ang_vel * u_time + a_phase * 0.15;
@@ -249,21 +259,34 @@ void main() {
         float new_x = rxz * cos(new_psi);
         float new_z = rxz * sin(new_psi);
 
-        // Keep strictly within spherical boundary R <= 1.02
         vec3 cand_pos = vec3(new_x, new_y, new_z);
         float len_cand = length(cand_pos);
         if (len_cand > 1.02) {
             cand_pos = (cand_pos / len_cand) * 1.015;
         }
+
+        if (u_state == 2) {
+            // JARVIS concentric acoustic shockwaves + Ultron sibilant filament turbulence
+            float r_orig = length(p);
+            float ring_wave = sin(11.5 * r_orig - 18.0 * u_time + a_phase * 0.35);
+            float radial_disp = u_audio_low * 0.075 + (u_audio_mid * 0.065 + u_pulse * 0.055) * ring_wave;
+            float tangent_jitter = u_audio_high * 0.040 * sin(14.0 * p.y + 22.0 * u_time + a_phase);
+            vec3 radial_dir = normalize(cand_pos + vec3(0.0001));
+            vec3 tangent_dir = vec3(-sin(new_psi), 0.0, cos(new_psi));
+            cand_pos += radial_dir * radial_disp + tangent_dir * tangent_jitter;
+            float len_speak = length(cand_pos);
+            if (len_speak > 1.08) {
+                cand_pos = (cand_pos / len_speak) * 1.08;
+            }
+            energy = clamp(max(0.0, ring_wave) * u_audio_mid + u_pulse * 0.60 + u_audio_low * 0.35, 0.0, 1.0);
+        }
         animated_pos = cand_pos;
     } else {
         // 2. FOREGROUND CYBERNETIC VISAGE ON SPHERE SURFACE:
-        // Projected onto front hemisphere. Particles swirl along internal streamlines to form the logo.
-        // No left-to-right swerve! Dynamic fluid vortex forming the face.
         float r_xy = length(p.xy);
         float theta = atan(p.y, p.x);
 
-        float swirl_rate = (u_state == 1) ? 2.5 : 1.2;
+        float swirl_rate = (u_state == 1) ? 2.5 : (u_state == 2 ? 1.5 + 1.1 * u_audio_mid : 1.2);
         float flow_phase = swirl_rate * u_time + a_phase + r_xy * 3.2;
 
         vec2 tangential = vec2(-sin(theta), cos(theta));
@@ -285,13 +308,20 @@ void main() {
             float sphere_z = sqrt(max(0.04, 1.0 - current_r * current_r));
             animated_pos.z = mix(animated_pos.z, sphere_z + (a_role >= 0.5 ? 0.035 : 0.01), 0.65);
         }
-    }
 
-    // Audio reactive displacement in speaking mode
-    if (u_state == 2 && u_audio > 0.01) {
-        float d_vocal = length(vec2(p.x, p.y + 0.25));
-        float wave = u_audio * (0.045 * sin(16.0 * d_vocal - 18.0 * u_time) + 0.020 * cos(8.0 * p.y + a_phase));
-        animated_pos += normalize(p + vec3(0.001)) * wave;
+        if (u_state == 2) {
+            // Vocal articulation & propagating acoustic wave across the visage
+            vec2 vocal_center = vec2(0.0, -0.22);
+            float d_vocal = length(p.xy - vocal_center);
+            float face_wave = sin(14.0 * d_vocal - 21.0 * u_time);
+            float articulation = (a_role < 0.5) ? 1.0 : 0.65;
+            vec2 out_dir = normalize((p.xy - vocal_center) + vec2(0.0001));
+            float radial_surge = (u_audio_low * 0.055 + (u_audio_mid * 0.075 + u_pulse * 0.050) * face_wave) * articulation;
+            float shimmer = u_audio_high * 0.025 * sin(16.0 * p.y + 24.0 * u_time + a_phase) * articulation;
+            animated_pos.xy += out_dir * radial_surge + tangential * shimmer;
+            animated_pos.z += (u_audio_low * 0.045 + u_audio_mid * 0.065 * face_wave + u_pulse * 0.055) * articulation;
+            energy = clamp(max(0.0, face_wave) * u_audio_mid + u_pulse * 0.65 + u_audio_low * 0.30, 0.0, 1.0);
+        }
     }
 
     gl_Position = u_mvp * vec4(animated_pos, 1.0);
@@ -312,23 +342,23 @@ void main() {
 
         float depth_fade = clamp(1.0 + animated_pos.z * 0.45, 0.30, 1.0);
         float r_norm = length(animated_pos);
-        float edge_falloff = smoothstep(1.02, 0.88, r_norm);
-        alpha = mix(0.35, 0.72, depth_fade) * edge_falloff;
-        pt_size = mix(2.6, 4.4, t);
+        float edge_falloff = smoothstep(1.08, 0.88, r_norm);
+        alpha = mix(0.42, 0.78, depth_fade) * edge_falloff;
+        pt_size = mix(3.2, 4.8, t);
     } else if (a_role >= 0.5) {
         // Visage Perimeter Contours: Luminous electric cyan #59D4E6 or Noiro crimson #FF2A55
         col = mix(vec3(0.35, 0.88, 0.95), vec3(1.0, 0.16, 0.33), u_persona);
-        alpha = 0.95;
-        pt_size = 5.2;
+        alpha = 0.96;
+        pt_size = 6.0;
     } else {
         // Visage Interior Lattice
         col = mix(vec3(0.06, 0.68, 0.82), vec3(0.82, 0.08, 0.24), u_persona);
-        alpha = 0.72;
-        pt_size = 3.8;
+        alpha = 0.78;
+        pt_size = 4.4;
     }
 
     // State modulation
-    if (u_state == 1) { // LISTENING
+    if (u_state == 1) { // LISTENING / THINKING
         float scan_y = mod(1.8 * u_time, 2.6) - 1.3;
         float scan_dist = abs(animated_pos.y - scan_y);
         float scan_glow = exp(-16.0 * scan_dist * scan_dist);
@@ -337,11 +367,17 @@ void main() {
         alpha = clamp(alpha + scan_glow * 0.45, 0.0, 1.0);
         pt_size += scan_glow * 2.0;
     } else if (u_state == 2) { // SPEAKING
-        float boost = clamp(u_audio * 1.5, 0.0, 1.0);
-        vec3 speak_hi = mix(vec3(0.1, 0.95, 1.0), vec3(1.0, 0.25, 0.42), u_persona);
+        float boost = clamp(energy * 0.85 + u_audio * 0.35, 0.0, 1.0);
+        vec3 speak_hi = mix(vec3(0.20, 0.96, 1.0), vec3(1.0, 0.26, 0.45), u_persona);
         col = mix(col, speak_hi, boost);
-        alpha = clamp(alpha + boost * 0.35, 0.0, 1.0);
-        pt_size += u_audio * 2.2;
+        alpha = clamp(alpha + boost * 0.30, 0.0, 1.0);
+        if (a_role >= 1.5) {
+            pt_size += energy * 2.2;
+        } else if (a_role >= 0.5) {
+            pt_size += energy * 2.6;
+        } else {
+            pt_size += energy * 2.0;
+        }
     } else if (u_state == 3) { // MUTED
         col = mix(vec3(0.20, 0.32, 0.38), vec3(0.38, 0.14, 0.20), u_persona);
         alpha *= 0.45;
@@ -351,6 +387,8 @@ void main() {
     v_color = col;
     v_alpha = alpha;
     v_persona = u_persona;
+    v_role = a_role;
+    v_energy = energy;
 }
 """
 
@@ -358,26 +396,55 @@ FRAGMENT_SHADER_SRC = """#version 330 core
 in vec3 v_color;
 in float v_alpha;
 in float v_persona;
+in float v_role;
+in float v_energy;
 out vec4 fragColor;
 
 void main() {
     vec2 coord = gl_PointCoord * 2.0 - 1.0;
-    float r2 = dot(coord, coord);
+    float d;
+    float shape;
+
     if (gl_PointCoord.x <= 0.001 && gl_PointCoord.y <= 0.001) {
-        r2 = 0.0;
-    } else if (r2 > 1.0) {
-        discard;
+        d = 0.0;
+        shape = 1.0;
+    } else {
+        if (v_role >= 1.5) {
+            // Faceted micro-disc / octagon for spherical body & shell
+            float d_oct = max(
+                max(abs(coord.x), abs(coord.y)),
+                (abs(coord.x) + abs(coord.y)) * 0.70710678
+            );
+            d = d_oct;
+            if (d > 0.96) discard;
+            shape = 1.0 - smoothstep(0.64, 0.92, d);
+        } else if (v_role >= 0.5) {
+            // Crisp beveled diamond / crystal for visage perimeter
+            float d_dia = (abs(coord.x) + abs(coord.y)) * 0.78;
+            d = mix(d_dia, length(coord), 0.30);
+            if (d > 0.96) discard;
+            shape = 1.0 - smoothstep(0.68, 0.94, d);
+        } else {
+            // Crisp hexagonal micro-cell for visage interior lattice
+            float d_hex = max(abs(coord.x) * 0.8660254 + abs(coord.y) * 0.5, abs(coord.y));
+            d = d_hex;
+            if (d > 0.96) discard;
+            shape = 1.0 - smoothstep(0.66, 0.92, d);
+        }
     }
 
-    // Dual-lobe radial falloff: hot sharp core + soft corona
-    float core = exp(-r2 * 4.5);
-    float halo = exp(-r2 * 1.8) * 0.55;
-    float intensity = (core + halo) * v_alpha;
+    // High-contrast dark rim + localized specular core so neon particles stay crisp & saturated
+    float rim = smoothstep(0.48, 0.74, d);
+    float inner = 1.0 - smoothstep(0.0, 0.36, d);
 
-    vec3 core_tint = mix(vec3(0.88, 1.0, 1.0), vec3(1.0, 0.85, 0.88), v_persona);
-    vec3 final_rgb = mix(v_color, core_tint, core * 0.55) * intensity;
-    float final_alpha = clamp(intensity * 0.90, 0.0, 1.0);
-    fragColor = vec4(final_rgb, final_alpha);
+    vec3 rim_col = mix(vec3(0.015, 0.08, 0.14), vec3(0.12, 0.01, 0.03), v_persona);
+    vec3 core_tint = mix(vec3(0.86, 1.0, 1.0), vec3(1.0, 0.82, 0.86), v_persona);
+
+    vec3 rgb = mix(v_color, core_tint, inner * (0.32 + 0.18 * v_energy));
+    rgb = mix(rgb, rim_col, rim * 0.65);
+
+    float final_alpha = clamp(shape * v_alpha, 0.0, 1.0);
+    fragColor = vec4(rgb * final_alpha, final_alpha);
 }
 """
 
@@ -397,6 +464,10 @@ class _GLVisageWidget(QOpenGLWidget):
 
         self.state_code = 0  # 0=IDLE, 1=LISTENING, 2=SPEAKING, 3=MUTED
         self.audio_level = 0.0
+        self.audio_low = 0.0
+        self.audio_mid = 0.0
+        self.audio_high = 0.0
+        self.vocal_pulse = 0.0
         self.persona = "orion"
         self.persona_val = 0.0
         self.start_time = time.monotonic()
@@ -502,6 +573,10 @@ class _GLVisageWidget(QOpenGLWidget):
             gl.glUniformMatrix4fv(loc_mvp, 1, gl.GL_FALSE, mvp)
             self.program.setUniformValue("u_time", now)
             self.program.setUniformValue("u_audio", float(self.audio_level))
+            self.program.setUniformValue("u_audio_low", float(self.audio_low))
+            self.program.setUniformValue("u_audio_mid", float(self.audio_mid))
+            self.program.setUniformValue("u_audio_high", float(self.audio_high))
+            self.program.setUniformValue("u_pulse", float(self.vocal_pulse))
             self.program.setUniformValue("u_state", int(self.state_code))
             self.program.setUniformValue("u_persona", float(self.persona_val))
 
@@ -525,15 +600,21 @@ class _SoftwareVisageWidget(QWidget):
 
         self.state_code = 0
         self.audio_level = 0.0
+        self.audio_low = 0.0
+        self.audio_mid = 0.0
+        self.audio_high = 0.0
+        self.vocal_pulse = 0.0
         self.persona = "orion"
         self.persona_val = 0.0
         self.start_time = time.monotonic()
 
     def paintEvent(self, _):
+        from PyQt6.QtGui import QPen
+
         now = time.monotonic() - self.start_time
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
         w = self.width()
         h = self.height()
@@ -547,11 +628,20 @@ class _SoftwareVisageWidget(QWidget):
         role = self.points[:, 3]
         phase = self.points[:, 4]
 
-        # 3D Spherical vortex swirl (NO left-to-right sway)
+        is_speaking = self.state_code == 2
+        is_listening = self.state_code == 1
+        is_muted = self.state_code == 3
+        a_low = float(getattr(self, "audio_low", self.audio_level))
+        a_mid = float(getattr(self, "audio_mid", self.audio_level))
+        a_high = float(getattr(self, "audio_high", self.audio_level))
+        a_pulse = float(getattr(self, "vocal_pulse", 0.0))
+
+        # 3D Spherical vortex swirl
         is_body = role >= 1.5
         rxz = np.sqrt(x0 * x0 + z0 * z0)
         psi = np.arctan2(z0, x0)
-        ang_vel = 0.85 * (0.80 + 0.35 * np.cos(y0 * 1.4))
+        swirl_speed = 1.6 if is_listening else (0.85 + 1.45 * a_mid + 0.85 * a_low if is_speaking else 0.85)
+        ang_vel = swirl_speed * (0.80 + 0.35 * np.cos(y0 * 1.4))
         new_psi = psi + ang_vel * now + phase * 0.15
         dy = 0.032 * np.sin(2.0 * new_psi + now * 1.5 + phase)
         new_y = np.clip(y0 + dy, -0.98, 0.98)
@@ -561,7 +651,8 @@ class _SoftwareVisageWidget(QWidget):
         # Front visage flow along streamlines
         r_xy = np.sqrt(x0 * x0 + y0 * y0)
         theta = np.arctan2(y0, x0)
-        flow_phase = 1.2 * now + phase + r_xy * 3.2
+        swirl_rate = 2.5 if is_listening else (1.5 + 1.1 * a_mid if is_speaking else 1.2)
+        flow_phase = swirl_rate * now + phase + r_xy * 3.2
         swirl_amp = np.where(role >= 0.5, 0.014, 0.028)
         radial_amp = np.where(role >= 0.5, 0.008, 0.018)
         swirl_x = -np.sin(theta) * (swirl_amp * np.sin(flow_phase)) + np.cos(theta) * (radial_amp * np.cos(flow_phase * 0.8))
@@ -571,33 +662,70 @@ class _SoftwareVisageWidget(QWidget):
         fx = np.where(is_body, new_x, (x0 + swirl_x) * breath)
         fy = np.where(is_body, new_y, (y0 + swirl_y) * breath)
 
+        if is_speaking:
+            r_orig = np.sqrt(x0 * x0 + y0 * y0 + z0 * z0) + 1e-4
+            ring_wave = np.sin(11.5 * r_orig - 18.0 * now + phase * 0.35)
+            body_disp = a_low * 0.075 + (a_mid * 0.065 + a_pulse * 0.055) * ring_wave
+            body_dx = (new_x / r_orig) * body_disp - np.sin(new_psi) * (a_high * 0.040 * np.sin(14.0 * y0 + 22.0 * now + phase))
+            body_dy = (new_y / r_orig) * body_disp
+
+            d_vocal = np.sqrt(x0 * x0 + (y0 + 0.22) ** 2) + 1e-4
+            face_wave = np.sin(14.0 * d_vocal - 21.0 * now)
+            artic = np.where(role < 0.5, 1.0, 0.65)
+            face_surge = (a_low * 0.055 + (a_mid * 0.075 + a_pulse * 0.050) * face_wave) * artic
+            shimmer = a_high * 0.025 * np.sin(16.0 * y0 + 24.0 * now + phase) * artic
+            face_dx = (x0 / d_vocal) * face_surge - np.sin(theta) * shimmer
+            face_dy = ((y0 + 0.22) / d_vocal) * face_surge + np.cos(theta) * shimmer
+
+            fx = fx + np.where(is_body, body_dx, face_dx)
+            fy = fy + np.where(is_body, body_dy, face_dy)
+
         px = cx + fx * scale
         py = cy - fy * scale  # screen Y is inverted
 
         if getattr(self, "persona", "orion") == "noiro":
-            color_body = QColor(48, 8, 20, 125)
-            color_edge = QColor(255, 42, 85, 235)
-            color_fill = QColor(200, 24, 66, 160)
+            color_body = QColor(58, 12, 26, 175)
+            color_edge = QColor(255, 42, 85, 245)
+            color_fill = QColor(210, 28, 70, 200)
+            pen_rim = QPen(QColor(30, 4, 10, 210), 0.7)
         else:
-            color_body = QColor(10, 37, 64, 115)       # deep midnight cyber-navy #0a2540
-            color_edge = QColor(89, 212, 230, 225)     # electric cyan #59d4e6
-            color_fill = QColor(15, 173, 209, 150)     # cyan fill
+            color_body = QColor(14, 52, 88, 170)
+            color_edge = QColor(89, 212, 230, 245)
+            color_fill = QColor(18, 176, 212, 195)
+            pen_rim = QPen(QColor(4, 22, 36, 210), 0.7)
 
-        # Batch draw points
+        if is_muted:
+            color_body.setAlpha(85)
+            color_edge.setAlpha(110)
+            color_fill.setAlpha(90)
+
+        speak_boost = (1.0 + 0.45 * min(1.0, self.audio_level + a_pulse * 0.5)) if is_speaking else 1.0
+
+        # Batch draw crisp geometric particles
         for i in range(self.num_points):
             r_val = role[i]
+            x_i = float(px[i])
+            y_i = float(py[i])
             if r_val >= 1.5:
-                r_pt = 1.8
-                c = color_body
+                r_pt = 1.9 * speak_boost
+                p.setPen(pen_rim)
+                p.setBrush(color_body)
+                p.drawEllipse(QPointF(x_i, y_i), r_pt, r_pt)
             elif r_val > 0.5:
-                r_pt = 2.4
-                c = color_edge
+                r_pt = 2.8 * speak_boost
+                p.setPen(pen_rim)
+                p.setBrush(color_edge)
+                p.drawPolygon(QPolygonF([
+                    QPointF(x_i, y_i - r_pt),
+                    QPointF(x_i + r_pt, y_i),
+                    QPointF(x_i, y_i + r_pt),
+                    QPointF(x_i - r_pt, y_i),
+                ]))
             else:
-                r_pt = 1.5
-                c = color_fill
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(c)
-            p.drawEllipse(QPointF(px[i], py[i]), r_pt, r_pt)
+                r_pt = 1.8 * speak_boost
+                p.setPen(pen_rim)
+                p.setBrush(color_fill)
+                p.drawEllipse(QPointF(x_i, y_i), r_pt, r_pt)
 
         p.end()
 
@@ -628,6 +756,16 @@ class OrionParticleCanvas(QWidget):
         self.persona = "orion"
         self.state = "INITIALISING"
         self._audio_level = 0.0
+        self._audio_low = 0.0
+        self._audio_mid = 0.0
+        self._audio_high = 0.0
+        self._target_audio = 0.0
+        self._target_low = 0.0
+        self._target_mid = 0.0
+        self._target_high = 0.0
+        self._vocal_pulse = 0.0
+        self._prev_audio = 0.0
+        self._last_audio_ts = 0.0
 
         # Disambiguation state
         self._press_global_pos = None
@@ -662,14 +800,46 @@ class OrionParticleCanvas(QWidget):
         self._renderer.setGeometry(0, 0, event.size().width(), event.size().height())
 
     def _tick(self):
-        # Audio decay
+        now = time.monotonic()
+        has_live_audio = (now - self._last_audio_ts) < 0.28
+
         if self.speaking:
-            target_level = np.random.uniform(0.35, 0.95)
-            self._audio_level += (target_level - self._audio_level) * 0.35
+            if not has_live_audio:
+                # Natural multi-syllable cadence fallback when speaking without live PCM metering
+                t = now
+                cadence = 0.42 + 0.28 * math.sin(9.5 * t) + 0.16 * math.sin(15.2 * t + 0.7)
+                cadence = max(0.10, min(0.92, cadence))
+                self._target_audio = cadence
+                self._target_low = max(0.08, min(0.85, cadence * (0.85 + 0.15 * math.sin(5.2 * t))))
+                self._target_mid = cadence
+                self._target_high = max(0.05, min(0.80, cadence * (0.65 + 0.35 * math.sin(19.0 * t))))
+
+            def _smooth(curr: float, target: float) -> float:
+                rate = 0.48 if target >= curr else 0.20
+                return curr + (target - curr) * rate
+
+            self._audio_level = _smooth(self._audio_level, self._target_audio)
+            self._audio_low = _smooth(self._audio_low, self._target_low)
+            self._audio_mid = _smooth(self._audio_mid, self._target_mid)
+            self._audio_high = _smooth(self._audio_high, self._target_high)
         else:
-            self._audio_level *= 0.85
+            for attr in ("_audio_level", "_audio_low", "_audio_mid", "_audio_high"):
+                val = getattr(self, attr) * 0.80
+                setattr(self, attr, 0.0 if val < 0.002 else val)
+            self._target_audio = 0.0
+            self._target_low = 0.0
+            self._target_mid = 0.0
+            self._target_high = 0.0
+
+        onset = max(0.0, self._audio_level - self._prev_audio) * 3.2
+        self._vocal_pulse = max(0.0, min(1.0, max(self._vocal_pulse * 0.84, onset)))
+        self._prev_audio = self._audio_level
 
         self._renderer.audio_level = self._audio_level
+        self._renderer.audio_low = self._audio_low
+        self._renderer.audio_mid = self._audio_mid
+        self._renderer.audio_high = self._audio_high
+        self._renderer.vocal_pulse = self._vocal_pulse
         self._renderer.update()
 
     # --- API Parity with Legacy HudCanvas ---
@@ -680,7 +850,7 @@ class OrionParticleCanvas(QWidget):
             self._renderer.state_code = 3
         elif state == "SPEAKING":
             self._renderer.state_code = 2
-        elif state in ("LISTENING", "PROCESSING"):
+        elif state in ("LISTENING", "PROCESSING", "THINKING"):
             self._renderer.state_code = 1
         else:
             self._renderer.state_code = 0
@@ -697,8 +867,21 @@ class OrionParticleCanvas(QWidget):
         self.set_state(self.state)
 
     def set_audio_level(self, level: float):
-        self._audio_level = max(0.0, min(1.0, level))
-        self._renderer.audio_level = self._audio_level
+        lv = max(0.0, min(1.0, float(level)))
+        self._audio_level = lv
+        self._target_audio = lv
+        self._target_low = lv
+        self._target_mid = lv
+        self._target_high = lv
+        self._last_audio_ts = time.monotonic()
+        self._renderer.audio_level = lv
+
+    def set_audio_bands(self, level: float, low: float, mid: float, high: float):
+        self._target_audio = max(0.0, min(1.0, float(level)))
+        self._target_low = max(0.0, min(1.0, float(low)))
+        self._target_mid = max(0.0, min(1.0, float(mid)))
+        self._target_high = max(0.0, min(1.0, float(high)))
+        self._last_audio_ts = time.monotonic()
 
     def set_persona(self, persona: str):
         target = "noiro" if str(persona).strip().lower() == "noiro" else "orion"

@@ -17,9 +17,11 @@ from typing import Any, Callable, Iterable
 try:
     import numpy as np
     from scipy import signal
+    from core.audio_analyzer import analyze_audio_frame
 except ImportError:  # Headless standby server without local TTS deps
     np = None  # type: ignore[assignment]
     signal = None  # type: ignore[assignment]
+    analyze_audio_frame = None  # type: ignore[assignment]
 
 
 def _get_base_dir() -> Path:
@@ -254,9 +256,15 @@ class NoiroVoiceEngine:
         self.active_provider: str = ""
         self.current_playback_rms: float = 0.0
         self.output_device: int | str | None = None
+        self._audio_level_cb: Callable[[float, float, float, float], None] | None = None
 
     def set_output_device(self, device: int | str | None) -> None:
         self.output_device = device
+
+    def set_audio_level_callback(
+        self, cb: Callable[[float, float, float, float], None] | None
+    ) -> None:
+        self._audio_level_cb = cb
 
     def is_available(self) -> bool:
         return (
@@ -389,6 +397,7 @@ class NoiroVoiceEngine:
         on_start: Callable[[], None] | None = None,
         on_end: Callable[[], None] | None = None,
         abort_event: threading.Event | None = None,
+        on_audio_level: Callable[[float, float, float, float], None] | None = None,
     ) -> bool:
         """Pipelined synthesis + playback overlapping Sentence N+1 gen with Sentence N audio."""
         if not self.warmup():
@@ -440,6 +449,7 @@ class NoiroVoiceEngine:
 
             prod_thread = threading.Thread(target=_producer, daemon=True)
             prod_thread.start()
+            level_cb = on_audio_level if on_audio_level is not None else self._audio_level_cb
             try:
                 import sounddevice as sd
 
@@ -460,13 +470,28 @@ class NoiroVoiceEngine:
                         if on_start:
                             on_start()
 
+                    sub_step = max(1, STREAM_BLOCK_SAMPLES // 2)
                     for pos in range(0, pcm.size, STREAM_BLOCK_SAMPLES):
                         if _is_aborted():
                             break
                         block = np.ascontiguousarray(pcm[pos : pos + STREAM_BLOCK_SAMPLES].reshape(-1, 1))
                         self.current_playback_rms = float(np.sqrt(np.mean(block * block)))
-                        stream.write(block)
+                        for sub_pos in range(0, block.shape[0], sub_step):
+                            if _is_aborted():
+                                break
+                            sub = np.ascontiguousarray(block[sub_pos : sub_pos + sub_step])
+                            if level_cb is not None and analyze_audio_frame is not None:
+                                try:
+                                    level_cb(*analyze_audio_frame(sub[:, 0], sr))
+                                except Exception:
+                                    pass
+                            stream.write(sub)
                     self.current_playback_rms = 0.0
+                    if level_cb is not None:
+                        try:
+                            level_cb(0.0, 0.0, 0.0, 0.0)
+                        except Exception:
+                            pass
 
                 aborted = _is_aborted()
                 prod_thread.join(timeout=1.0)
@@ -481,6 +506,11 @@ class NoiroVoiceEngine:
             finally:
                 was_aborted = _is_aborted()
                 self.current_playback_rms = 0.0
+                if level_cb is not None:
+                    try:
+                        level_cb(0.0, 0.0, 0.0, 0.0)
+                    except Exception:
+                        pass
                 self._abort_event.set()
                 prod_thread.join(timeout=1.0)
                 if stream is not None:
@@ -542,6 +572,7 @@ class NoiroVoiceEngine:
         on_start: Callable[[], None] | None = None,
         on_end: Callable[[], None] | None = None,
         abort_event: threading.Event | None = None,
+        on_audio_level: Callable[[float, float, float, float], None] | None = None,
     ) -> bool:
         chunks = split_sentences(text)
         if not chunks:
@@ -553,6 +584,7 @@ class NoiroVoiceEngine:
             on_start=on_start,
             on_end=on_end,
             abort_event=abort_event,
+            on_audio_level=on_audio_level,
         )
 
 
