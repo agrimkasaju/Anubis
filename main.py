@@ -98,8 +98,8 @@ from config import (
     save_orion_voice_prefs,
 )
 from memory.memory_manager import (
-    load_memory, update_memory, format_memory_for_prompt,
-    should_extract_memory, extract_memory
+    load_memory, update_memory, delete_memory, format_memory_for_prompt,
+    should_extract_memory, extract_memory, VALID_CATEGORIES
 )
 
 from actions.file_processor import file_processor
@@ -700,9 +700,11 @@ TOOL_DECLARATIONS = [
     {
         "name": "save_memory",
         "description": (
-            "Save an important personal fact about the user to long-term memory. "
-            "Call this silently whenever the user reveals something worth remembering: "
+            "Save or update an important personal fact about the user in long-term memory. "
+            "Call this silently whenever the user reveals or corrects something worth remembering: "
             "name, age, city, job, preferences, hobbies, relationships, projects, or future plans. "
+            "Reuse existing keys when updating a fact instead of creating duplicates, and use delete_memory "
+            "to remove erroneous or duplicate entries. "
             "Do NOT call for: weather, reminders, searches, or one-time commands. "
             "Do NOT announce that you are saving — just call it silently. "
             "Values must be in English regardless of the conversation language."
@@ -726,6 +728,34 @@ TOOL_DECLARATIONS = [
                 "value": {"type": "STRING", "description": "Concise value in English (e.g. Fatih, pizza, older sister)"},
             },
             "required": ["category", "key", "value"]
+        }
+    },
+    {
+        "name": "delete_memory",
+        "description": (
+            "Delete erroneous, outdated, duplicate, or unwanted entries from long-term memory. "
+            "Call this immediately whenever the user asks to forget, remove, delete, or purge a name, person, "
+            "or fact from memory, or corrects a stored fact that has wrong/duplicate entries. "
+            "You can delete by exact category + key, by key across categories, or by a case-insensitive "
+            "substring query (e.g. query='Meena') to remove all matching entries. "
+            "NEVER claim you deleted or purged memory without calling this tool first."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "category": {
+                    "type": "STRING",
+                    "description": "Optional category to scope deletion (identity, personality, preferences, projects, relationships, wishes, notes)."
+                },
+                "key": {
+                    "type": "STRING",
+                    "description": "Optional exact snake_case key to delete (e.g. mother_meena_shrestha)."
+                },
+                "query": {
+                    "type": "STRING",
+                    "description": "Optional case-insensitive substring (min 2 chars) matching key or value (e.g. 'Meena')."
+                },
+            },
         }
     },
     {
@@ -1760,6 +1790,8 @@ class JarvisLive:
         self.ui.set_state("THINKING")
         if name == "save_memory":
             category = args.get("category", "notes")
+            if category not in VALID_CATEGORIES:
+                category = "notes"
             key      = args.get("key", "")
             value    = args.get("value", "")
             if key and value:
@@ -1767,7 +1799,19 @@ class JarvisLive:
                 print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
             return types.FunctionResponse(
                 id=fc.id, name=name,
-                response={"result": "ok", "silent": True}
+                response={"result": "ok", "saved": f"{category}/{key}", "silent": True}
+            )
+
+        if name == "delete_memory":
+            res = delete_memory(
+                category=args.get("category", ""),
+                key=args.get("key", ""),
+                query=args.get("query", ""),
+            )
+            print(f"[Memory] 🗑️ delete_memory: {res}")
+            return types.FunctionResponse(
+                id=fc.id, name=name,
+                response=res
             )
 
         loop   = asyncio.get_event_loop()
