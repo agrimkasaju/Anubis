@@ -98,8 +98,10 @@ from config import (
     save_orion_voice_prefs,
 )
 from memory.memory_manager import (
-    load_memory, update_memory, delete_memory, format_memory_for_prompt,
-    should_extract_memory, extract_memory, VALID_CATEGORIES
+    load_memory, update_memory, delete_memory, get_memory,
+    canonicalize_key, is_protected_key, MemoryConfirmationGate,
+    format_memory_for_prompt, should_extract_memory, extract_memory,
+    VALID_CATEGORIES,
 )
 
 from actions.file_processor import file_processor
@@ -197,6 +199,7 @@ def _load_system_prompt() -> str:
         )
     
 _last_memory_input = ""
+_memory_async_lock = threading.Lock()
 
 def _update_memory_async(user_text: str, jarvis_text: str) -> None:
     global _last_memory_input
@@ -206,22 +209,26 @@ def _update_memory_async(user_text: str, jarvis_text: str) -> None:
 
     if len(user_text) < 5 or user_text == _last_memory_input:
         return
-    _last_memory_input = user_text
 
-    try:
-        api_key = _get_api_key()
-        if not should_extract_memory(user_text, jarvis_text, api_key):
+    with _memory_async_lock:
+        if user_text == _last_memory_input:
             return
-        data = extract_memory(user_text, jarvis_text, api_key)
-        if data:
-            update_memory(data)
-            print(f"[Memory] ✅ {list(data.keys())}")
-    except Exception as e:
-        # Ignore rate limit errors so they don't stall the app thread
-        if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-            print("[Memory] ⏳ Rate limited on memory extraction — skipping silently.")
-        else:
-            print(f"[Memory] ⚠️ {e}")
+        _last_memory_input = user_text
+
+        try:
+            api_key = _get_api_key()
+            if not should_extract_memory(user_text, jarvis_text, api_key):
+                return
+            data = extract_memory(user_text, jarvis_text, api_key)
+            if data:
+                update_memory(data, source="background")
+                print(f"[Memory] ✅ {list(data.keys())}")
+        except Exception as e:
+            # Ignore rate limit errors so they don't stall the app thread
+            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                print("[Memory] ⏳ Rate limited on memory extraction — skipping silently.")
+            else:
+                print(f"[Memory] ⚠️ {e}")
 
 TOOL_DECLARATIONS = [
     {
@@ -698,15 +705,35 @@ TOOL_DECLARATIONS = [
         }
     },
     {
+        "name": "get_memory",
+        "description": (
+            "Read the user's live long-term memory from disk. "
+            "Call this before answering questions about who the user is, their family, or what is currently saved "
+            "whenever you are unsure or after a recent memory edit."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "category": {
+                    "type": "STRING",
+                    "description": "Optional category filter (identity, personality, preferences, projects, relationships, wishes, notes)."
+                },
+                "query": {
+                    "type": "STRING",
+                    "description": "Optional case-insensitive substring filter."
+                },
+            },
+        }
+    },
+    {
         "name": "save_memory",
         "description": (
             "Save or update an important personal fact about the user in long-term memory. "
-            "Call this silently whenever the user reveals or corrects something worth remembering: "
-            "name, age, city, job, preferences, hobbies, relationships, projects, or future plans. "
-            "Reuse existing keys when updating a fact instead of creating duplicates, and use delete_memory "
-            "to remove erroneous or duplicate entries. "
-            "Do NOT call for: weather, reminders, searches, or one-time commands. "
-            "Do NOT announce that you are saving — just call it silently. "
+            "Reuse existing canonical keys when updating a fact instead of creating duplicates. "
+            "Protected core memory (identity.* and core family like mother/father/brother/sister) CANNOT be overwritten "
+            "without explicit user confirmation: if this returns status='confirmation_required', ask the user out loud "
+            "and STOP, then pass confirmed=true ONLY after the user confirms in their next turn. "
+            "Do NOT call for: jokes, sarcastic banter, weather, reminders, searches, or one-time commands. "
             "Values must be in English regardless of the conversation language."
         ),
         "parameters": {
@@ -715,17 +742,18 @@ TOOL_DECLARATIONS = [
                 "category": {
                     "type": "STRING",
                     "description": (
-                        "identity — name, age, birthday, city, job, language, nationality | "
+                        "identity — user's own name, age, birthday, city, job, language, nationality | "
                         "personality — tone of voice, slang preferences, speaking vibe, humor, companion traits | "
                         "preferences — favorite food/color/music/film/game/sport, hobbies | "
                         "projects — active projects, goals, things being built | "
-                        "relationships — friends, family, partner, colleagues | "
+                        "relationships — friends, family, partner, colleagues (separate people, NOT the user) | "
                         "wishes — future plans, things to buy, travel dreams | "
                         "notes — habits, schedule, anything else worth remembering"
                     )
                 },
-                "key":   {"type": "STRING", "description": "Short snake_case key (e.g. name, favorite_food, sister_name)"},
-                "value": {"type": "STRING", "description": "Concise value in English (e.g. Fatih, pizza, older sister)"},
+                "key":       {"type": "STRING", "description": "Short snake_case key (e.g. name, mother, father, brother)"},
+                "value":     {"type": "STRING", "description": "Concise value in English"},
+                "confirmed": {"type": "BOOLEAN", "description": "Set true ONLY after the user explicitly confirms in a subsequent turn when modifying protected core memory."},
             },
             "required": ["category", "key", "value"]
         }
@@ -734,10 +762,10 @@ TOOL_DECLARATIONS = [
         "name": "delete_memory",
         "description": (
             "Delete erroneous, outdated, duplicate, or unwanted entries from long-term memory. "
-            "Call this immediately whenever the user asks to forget, remove, delete, or purge a name, person, "
-            "or fact from memory, or corrects a stored fact that has wrong/duplicate entries. "
             "You can delete by exact category + key, by key across categories, or by a case-insensitive "
             "substring query (e.g. query='Meena') to remove all matching entries. "
+            "If any matched entry is protected core memory (identity.* or core family), this returns "
+            "status='confirmation_required' — ask the user out loud and pass confirmed=true ONLY after they confirm. "
             "NEVER claim you deleted or purged memory without calling this tool first."
         ),
         "parameters": {
@@ -749,11 +777,15 @@ TOOL_DECLARATIONS = [
                 },
                 "key": {
                     "type": "STRING",
-                    "description": "Optional exact snake_case key to delete (e.g. mother_meena_shrestha)."
+                    "description": "Optional exact snake_case key to delete (e.g. mother)."
                 },
                 "query": {
                     "type": "STRING",
                     "description": "Optional case-insensitive substring (min 2 chars) matching key or value (e.g. 'Meena')."
+                },
+                "confirmed": {
+                    "type": "BOOLEAN",
+                    "description": "Set true ONLY after the user explicitly confirms in a subsequent turn when deleting protected core memory."
                 },
             },
         }
@@ -908,6 +940,8 @@ class JarvisLive:
         self._aec_active: bool = False
         self._aec_input_device: int | None = None
         self._aec_output_device: int | None = None
+        self._memory_tool_used_this_turn: bool = False
+        self._memory_gate = MemoryConfirmationGate()
         self._aec_rebind_needed: bool = False
         self._last_aec_retry_ts: float = 0.0
         self._noiro_voice_barge_in = _resolve_noiro_voice_barge_in(aec_active=False)
@@ -1788,26 +1822,58 @@ class JarvisLive:
 
         print(f"[ORION] 🔧 {name}  {args}")
         self.ui.set_state("THINKING")
+        if name == "get_memory":
+            res = get_memory(
+                category=args.get("category", ""),
+                query=args.get("query", ""),
+            )
+            return types.FunctionResponse(
+                id=fc.id, name=name,
+                response={"memory": res}
+            )
+
         if name == "save_memory":
+            self._memory_tool_used_this_turn = True
             category = args.get("category", "notes")
             if category not in VALID_CATEGORIES:
                 category = "notes"
             key      = args.get("key", "")
             value    = args.get("value", "")
+            confirmed = bool(args.get("confirmed", False))
             if key and value:
-                update_memory({category: {key: {"value": value}}})
-                print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
+                halt = self._memory_gate.check_save(category, key, value, confirmed=confirmed)
+                if halt is not None:
+                    print(f"[Memory] 🛑 Confirmation required for {category}/{key}")
+                    return types.FunctionResponse(id=fc.id, name=name, response=halt)
+                canon_key = canonicalize_key(category, key)
+                update_memory({category: {canon_key: {"value": value}}}, source="explicit")
+                print(f"[Memory] 💾 save_memory: {category}/{canon_key} = {value}")
+                return types.FunctionResponse(
+                    id=fc.id, name=name,
+                    response={
+                        "result": "ok",
+                        "saved": f"{category}/{canon_key}",
+                        "category_memory": get_memory(category=category).get(category, {}),
+                        "silent": not is_protected_key(category, canon_key),
+                    }
+                )
             return types.FunctionResponse(
                 id=fc.id, name=name,
-                response={"result": "ok", "saved": f"{category}/{key}", "silent": True}
+                response={"result": "ignored", "reason": "missing key or value"}
             )
 
         if name == "delete_memory":
-            res = delete_memory(
-                category=args.get("category", ""),
-                key=args.get("key", ""),
-                query=args.get("query", ""),
-            )
+            self._memory_tool_used_this_turn = True
+            cat = args.get("category", "")
+            key = args.get("key", "")
+            query = args.get("query", "")
+            confirmed = bool(args.get("confirmed", False))
+            halt = self._memory_gate.check_delete(category=cat, key=key, query=query, confirmed=confirmed)
+            if halt is not None:
+                print(f"[Memory] 🛑 Confirmation required for delete_memory ({cat}/{key or query})")
+                return types.FunctionResponse(id=fc.id, name=name, response=halt)
+            res = delete_memory(category=cat, key=key, query=query)
+            res["remaining_memory"] = get_memory(category=cat) if cat else get_memory()
             print(f"[Memory] 🗑️ delete_memory: {res}")
             return types.FunctionResponse(
                 id=fc.id, name=name,
@@ -2402,9 +2468,11 @@ class JarvisLive:
                                 print("🐺 [ANUBIS]: Wake-word listener resumed.")
 
                             voice_switch = detect_persona_switch(full_in) if full_in else None
+                            tool_handled_mem = self._memory_tool_used_this_turn
+                            self._memory_tool_used_this_turn = False
                             if voice_switch == "noiro" and self._active_persona != "noiro":
                                 threading.Thread(target=self.set_persona, args=("noiro",), daemon=True).start()
-                            elif full_in and len(full_in) > 5:
+                            elif full_in and len(full_in) > 5 and not tool_handled_mem:
                                 threading.Thread(
                                     target=_update_memory_async,
                                     args=(full_in, full_out),

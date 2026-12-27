@@ -67,22 +67,26 @@ class OpenRouterClient:
         system: str = "Return ONLY valid JSON.",
         model: Optional[str] = None,
         max_tokens: int = 4096,
+        temperature: float = 0.2,
     ) -> dict:
-        try:
-            resp = self.client.chat.completions.create(
-                model=model or DEFAULT_MODEL,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt}
-                ],
-                response_format={"type": "json_object"},
-                max_tokens=max_tokens,
-                temperature=0.2
-            )
-            return json.loads(resp.choices[0].message.content)
-        except Exception as e:
-            logger.error(f"[Groq Client] JSON error: {e}")
-            return {}
+        target_model = model or DEFAULT_MODEL
+        attempts = (target_model, FALLBACK_MODEL) if target_model != FALLBACK_MODEL else (target_model,)
+        for attempt_model in attempts:
+            try:
+                resp = self.client.chat.completions.create(
+                    model=attempt_model,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": prompt}
+                    ],
+                    response_format={"type": "json_object"},
+                    max_tokens=max_tokens,
+                    temperature=temperature
+                )
+                return json.loads(resp.choices[0].message.content)
+            except Exception as e:
+                logger.error(f"[Groq Client] JSON error ({attempt_model}): {e}")
+        return {}
 
     def multi_turn(
         self,
