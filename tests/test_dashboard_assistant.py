@@ -361,3 +361,255 @@ def test_orion_dashboard_direct_web_tracker_and_flight_links(monkeypatch: pytest
     assert r_flt["card"]["type"] == "web_links"
     assert r_flt["card"]["links"][0]["url"].startswith("https://www.google.ca/travel/flights")
     assert any(chip["label"] == "Run live fare scan" for chip in r_flt["followups"])
+
+
+def _sample_stock_payload(ticker: str = "NVDA") -> dict:
+    return {
+        "ticker": ticker,
+        "current_price": 142.07,
+        "two_week_low": 118.25,
+        "two_week_high": 145.93,
+        "macro_regime": "Death Cross (50 < 200)",
+        "rsi_14": 47.6,
+        "drawdown_2w_pct": -2.6,
+        "exhaustion_label": "NORMAL_DISTRIBUTION",
+        "is_dip_regime": True,
+        "price_regime": "NEUTRAL_CONSOLIDATION",
+        "portfolio_action": "HOLD_TRAIL",
+        "trailing_stop_level": 137.13,
+        "hard_invalidation_level": 118.25,
+        "profit_target_t1": 152.45,
+        "profit_target_t2": 162.82,
+        "stance": "ACCUMULATE (DIP-BUY)",
+        "composite_score": 70.8,
+        "news_source": "Local Qwen 9B",
+        "news_summary": (
+            "1. Key Catalysts & Market Drivers:\n"
+            "- AI infrastructure demand drives strong revenue growth.\n"
+            "- Regulatory probe creates near-term export risk.\n\n"
+            "3. News-Based Directional Stance: UP (HIGH)"
+        ),
+        "qwen_synthesis": {
+            "earnings_quality_regime": "PROFITABLE_GROWTH",
+            "dip_buying_legitimacy": "HIGH_CONVICTION_DIP",
+            "key_catalysts": [
+                f"{ticker} AI infrastructure demand fuels revenue growth rally",
+                f"{ticker} faces regulatory export probe and premarket drop risk",
+            ],
+            "immediate_risks": [f"{ticker} margin compression risk if hyperscaler capex slows"],
+        },
+        "ensemble": {
+            "ticker": ticker,
+            "stance": "ACCUMULATE (DIP-BUY)",
+            "composite_score": 70.8,
+            "regime_mode": "DIP_MEAN_REVERSION_REGIME",
+            "is_dip_regime": True,
+            "price_regime": "NEUTRAL_CONSOLIDATION",
+            "dip_support_score": 88.0,
+            "dip_buying_legitimacy": "HIGH_CONVICTION_DIP",
+            "earnings_quality_regime": "PROFITABLE_GROWTH",
+            "exit_strategy": {
+                "portfolio_action": "HOLD_TRAIL",
+                "trailing_stop_level": 137.13,
+                "hard_invalidation_level": 118.25,
+                "profit_target_t1": 152.45,
+                "profit_target_t2": 162.82,
+                "execution_mandate": "Trail stop at $137.13; exit on daily close below floor.",
+            },
+        },
+        "news": [
+            {
+                "title": f"{ticker} wins multi-billion cloud expansion contract",
+                "publisher": "Reuters",
+                "snippet": "Revenue visibility rises on strong demand.",
+                "catalyst_badge": "PRIMARY WIRE",
+                "potency_score": 105.0,
+            },
+            {
+                "title": f"{ticker} faces tariff investigation headwind",
+                "publisher": "Bloomberg",
+                "snippet": "Export restrictions pose downside risk.",
+                "catalyst_badge": "PRIMARY WIRE",
+                "potency_score": 95.0,
+            },
+        ],
+        "analysis": "Final Operational Stance: ACCUMULATE\nStrong support.",
+    }
+
+
+def test_orion_stock_slash_command_generic_tickers_and_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(da, "_ddg_search", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("_ddg_search must never run for /stock")))
+
+    fetch_calls: list[tuple[str, bool]] = []
+
+    def fake_fetch(sym: str, launch_browser: bool = False):
+        fetch_calls.append((sym, launch_browser))
+        return _sample_stock_payload(sym), None
+
+    monkeypatch.setattr(da, "fetch_stock_analysis_data", fake_fetch)
+
+    def fake_chat(prompt: str, system: str = "", **kw) -> str:
+        # Echo grounded sections cleanly while including <think> to verify stripping
+        ticker = "NVDA"
+        for line in prompt.splitlines():
+            if line.startswith("Analyzer Data for "):
+                ticker = line.split("Analyzer Data for ", 1)[1].rstrip(":").strip()
+                break
+        return (
+            f"<think>internal reasoning</think>\n"
+            f"**{ticker}** — $142.07 | Stance: ACCUMULATE (DIP-BUY) | Composite Score: 70.8/100\n\n"
+            f"**Top Good News (Bullish Catalysts)**\n"
+            f"- {ticker} wins multi-billion cloud expansion contract (Reuters)\n\n"
+            f"**Top Bad News (Headwinds & Risks)**\n"
+            f"- {ticker} faces tariff investigation headwind (Bloomberg)\n\n"
+            f"**Dip-Buy Regime**\n"
+            f"- Dip Regime: Active | Regime Mode: DIP_MEAN_REVERSION_REGIME | Price Regime: NEUTRAL_CONSOLIDATION\n"
+            f"- Dip-Buying Legitimacy: HIGH_CONVICTION_DIP | Dip Support Score: 88.0/100 | RSI(14): 47.6 | 2W Drawdown: -2.6% | Exhaustion: NORMAL_DISTRIBUTION | Earnings Quality: PROFITABLE_GROWTH\n"
+            f"- Key Risk Levels: Trailing Stop $137.13 | Hard Invalidation $118.25 | T1 $152.45 / T2 $162.82 | HOLD_TRAIL"
+        )
+
+    monkeypatch.setattr(da.client, "chat", fake_chat)
+
+    cases = [
+        ("/stock NVDA", "NVDA"),
+        ("/stock aapl", "AAPL"),
+        ("/stock $TSLA", "TSLA"),
+        ("/stock BRK.B", "BRK.B"),
+        ("/stock BTC-USD", "BTC-USD"),
+        ("/stock nvidia", "NVDA"),
+    ]
+    for idx, (cmd, expected_sym) in enumerate(cases):
+        sid = f"s_orion_stock_{idx}"
+        da.reset_session(sid)
+        res = da.handle_chat(sid, message=cmd, today=FIXED_TODAY)
+        assert res["status"] == "running"
+        assert res["assistant_state"] == "searching"
+        task = _wait_for_task(res["task_id"])
+        assert task["status"] == "completed"
+        payload = task["result"]
+        assert payload["assistant_state"] == "success"
+        msg = payload["message"]
+        assert "<think>" not in msg
+        assert expected_sym in msg
+        assert "Top Good News" in msg
+        assert "Top Bad News" in msg
+        assert "Dip-Buy Regime" in msg
+        assert "DIP_MEAN_REVERSION_REGIME" in msg
+        assert "HIGH_CONVICTION_DIP" in msg
+        assert "47.6" in msg
+        assert "-2.6%" in msg
+        assert "NORMAL_DISTRIBUTION" in msg
+        assert "$137.13" in msg
+        assert payload["card"]["type"] == "web_links"
+        assert any(expected_sym in link["url"] for link in payload["card"]["links"])
+        assert da._SESSIONS.get_recent_links(sid, "orion")
+
+    assert fetch_calls == [(sym, False) for _, sym in cases]
+
+
+def test_orion_stock_bare_invalid_offline_and_llm_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(da, "_ddg_search", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("_ddg_search must never run for /stock")))
+
+    # 1. Bare /stock
+    da.reset_session("s_stock_edge")
+    bare = da.handle_chat("s_stock_edge", message="/stock", today=FIXED_TODAY)
+    assert bare["status"] == "completed"
+    assert bare["assistant_state"] == "idle"
+    assert "Usage: /stock <TICKER>" in bare["message"]
+
+    # 2. Invalid ticker
+    inv = da.handle_chat("s_stock_edge", message="/stock invalid!", today=FIXED_TODAY)
+    assert inv["status"] == "completed"
+    assert inv["assistant_state"] == "idle"
+    assert "Invalid ticker" in inv["message"]
+
+    # 3. Offline stock server
+    monkeypatch.setattr(
+        da,
+        "fetch_stock_analysis_data",
+        lambda sym, launch_browser=False: (None, "Sir, the stock analyzer Docker container is offline. Please make sure the container is running."),
+    )
+    off = da.handle_chat("s_stock_edge", message="/stock MSFT", today=FIXED_TODAY)
+    assert off["status"] == "running"
+    off_task = _wait_for_task(off["task_id"])
+    assert off_task["result"]["assistant_state"] == "error"
+    assert "offline" in off_task["result"]["message"].lower()
+
+    # 4. LLM failure triggers deterministic fallback with all required sections & regime fields
+    monkeypatch.setattr(da, "fetch_stock_analysis_data", lambda sym, launch_browser=False: (_sample_stock_payload(sym), None))
+    monkeypatch.setattr(da.client, "chat", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("Groq unavailable")))
+    fb = da.handle_chat("s_stock_edge", message="/stock AAPL", today=FIXED_TODAY)
+    fb_task = _wait_for_task(fb["task_id"])
+    fb_msg = fb_task["result"]["message"]
+    assert fb_task["result"]["assistant_state"] == "success"
+    for expected in (
+        "AAPL",
+        "Top Good News (Bullish Catalysts)",
+        "Top Bad News (Headwinds & Risks)",
+        "Dip-Buy Regime",
+        "Dip Regime: Active",
+        "DIP_MEAN_REVERSION_REGIME",
+        "NEUTRAL_CONSOLIDATION",
+        "HIGH_CONVICTION_DIP",
+        "88.0/100",
+        "RSI(14) 47.6",
+        "-2.6%",
+        "NORMAL_DISTRIBUTION",
+        "PROFITABLE_GROWTH",
+        "$137.13",
+        "$118.25",
+        "$152.45",
+        "$162.82",
+        "HOLD_TRAIL",
+    ):
+        assert expected in fb_msg
+
+
+def test_fetch_stock_analysis_data_and_get_stock_analysis_levels(monkeypatch: pytest.MonkeyPatch) -> None:
+    from actions import stock_actions as sa
+
+    monkeypatch.setattr(sa, "ensure_llm_connected", lambda: True)
+    browser_calls: list[bool] = []
+    monkeypatch.setattr(sa, "open_dashboard", lambda: browser_calls.append(True))
+
+    requested_urls: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict | None = None, text: str = "") -> None:
+            self.status_code = status_code
+            self._payload = payload or {}
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url: str, timeout: int = 120):
+        requested_urls.append(url)
+        return FakeResp(200, _sample_stock_payload("AAPL"))
+
+    monkeypatch.setattr(sa.requests, "get", fake_get)
+
+    data, err = sa.fetch_stock_analysis_data("appl", launch_browser=False)
+    assert err is None and data is not None and data["ticker"] == "AAPL"
+    assert requested_urls[-1].endswith("/analyze/AAPL")
+    assert browser_calls == []
+
+    summary_text = sa.get_stock_analysis("fb", launch_browser=True)
+    assert requested_urls[-1].endswith("/analyze/META")
+    assert browser_calls == [True]
+    assert "DIP_MEAN_REVERSION_REGIME" in summary_text
+    assert "Dip Regime (is_dip_regime): ACTIVE" in summary_text
+    assert "HIGH_CONVICTION_DIP" in summary_text
+    assert "NORMAL_DISTRIBUTION" in summary_text
+
+    monkeypatch.setattr(sa.requests, "get", lambda *a, **kw: FakeResp(404, text="Ticker not found"))
+    d404, e404 = sa.fetch_stock_analysis_data("ZZZZ", launch_browser=False)
+    assert d404 is None and "not found" in (e404 or "").lower()
+
+    monkeypatch.setattr(sa.requests, "get", lambda *a, **kw: (_ for _ in ()).throw(sa.requests.exceptions.Timeout()))
+    d_to, e_to = sa.fetch_stock_analysis_data("AAPL", launch_browser=False)
+    assert d_to is None and "timed out" in (e_to or "").lower()
+
+    monkeypatch.setattr(sa.requests, "get", lambda *a, **kw: (_ for _ in ()).throw(sa.requests.exceptions.ConnectionError()))
+    d_ce, e_ce = sa.fetch_stock_analysis_data("AAPL", launch_browser=False)
+    assert d_ce is None and "offline" in (e_ce or "").lower()

@@ -38,7 +38,7 @@ from actions.flight_tracker import (
     poll_all_active_trackers,
     poll_tracker,
 )
-from actions.stock_actions import get_stock_analysis
+from actions.stock_actions import fetch_stock_analysis_data, get_stock_analysis
 from actions.web_search import _ddg_search, _format_ddg
 from core.noiro_tools import (
     _build_scraped_link_item,
@@ -1479,6 +1479,224 @@ def _noiro_followups(offline: bool = False) -> list[dict[str, Any]]:
     return chips
 
 
+_BEARISH_NEWS_RE = re.compile(
+    r"\b(?:fall(?:s|ing)?|drop(?:s|ped)?|declin(?:e|ed|ing)|los[et]|loss(?:es)?|risks?|charg(?:e|ed|es)|"
+    r"lawsuit|illegal(?:ly)?|problem|headwind|warning|cut|downgrad(?:e|ed)|ended|threat|probe|tariff|"
+    r"miss(?:ed|es)?|weak(?:er|ness)?|bearish|underweight|sell-?off|concern|investigation|fine|penalty)\b",
+    re.IGNORECASE,
+)
+_BULLISH_NEWS_RE = re.compile(
+    r"\b(?:upgrad(?:e|ed)|rall(?:y|ies)|demand|growth|beat(?:s|ing)?|surg(?:e|ed|ing)|soar(?:s|ed|ing)|"
+    r"jump(?:s|ed)?|contract(?:ed|s)?|revenue|profit(?:able|ability)?|moat|bullish|buy|all in|record|"
+    r"expansion|unlock|outperform|strong(?:er)?|accelerate)\b",
+    re.IGNORECASE,
+)
+
+
+def _fmt_num(value: Any, prefix: str = "", suffix: str = "", decimals: int = 2) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "N/A"
+    return f"{prefix}{float(value):.{decimals}f}{suffix}"
+
+
+def _format_orion_stock_summary(stock_sym: str, data: dict[str, Any]) -> str:
+    """Formats rated stock-analyzer news and dip-buy regime metrics concisely for Orion."""
+    ticker = str(data.get("ticker") or stock_sym).upper().strip()
+    ensemble = data.get("ensemble") if isinstance(data.get("ensemble"), dict) else {}
+    qwen_syn = data.get("qwen_synthesis") if isinstance(data.get("qwen_synthesis"), dict) else {}
+    exit_strat = (
+        data.get("exit_strategy")
+        if isinstance(data.get("exit_strategy"), dict)
+        else (ensemble.get("exit_strategy") if isinstance(ensemble.get("exit_strategy"), dict) else {})
+    )
+    vision = data.get("vision_scores") if isinstance(data.get("vision_scores"), dict) else {}
+
+    price_str = _fmt_num(data.get("current_price"), prefix="$", decimals=2)
+    stance = str(data.get("stance") or ensemble.get("stance") or qwen_syn.get("fundamental_stance") or "N/A").strip()
+    comp_score = data.get("composite_score") if data.get("composite_score") is not None else ensemble.get("composite_score")
+    score_str = _fmt_num(comp_score, suffix="/100", decimals=1)
+
+    is_dip = data.get("is_dip_regime") if data.get("is_dip_regime") is not None else ensemble.get("is_dip_regime")
+    dip_active_str = "Active" if is_dip is True else ("Inactive" if is_dip is False else "N/A")
+    regime_mode = str(ensemble.get("regime_mode") or data.get("regime_mode") or "N/A").strip()
+    price_regime = str(ensemble.get("price_regime") or data.get("price_regime") or "N/A").strip()
+    dip_legit = str(qwen_syn.get("dip_buying_legitimacy") or ensemble.get("dip_buying_legitimacy") or "N/A").strip()
+    dip_support = ensemble.get("dip_support_score") if ensemble.get("dip_support_score") is not None else vision.get("dip_support_score")
+    dip_support_str = _fmt_num(dip_support, suffix="/100", decimals=1)
+    rsi_str = _fmt_num(data.get("rsi_14"), decimals=1)
+    dd_val = data.get("drawdown_2w_pct")
+    dd_str = (
+        f"{float(dd_val):+.1f}%"
+        if not isinstance(dd_val, bool) and isinstance(dd_val, (int, float))
+        else "N/A"
+    )
+    exhaustion = str(data.get("exhaustion_label") or "N/A").strip()
+    earnings_quality = str(qwen_syn.get("earnings_quality_regime") or ensemble.get("earnings_quality_regime") or "N/A").strip()
+
+    trail = data.get("trailing_stop_level") if data.get("trailing_stop_level") is not None else exit_strat.get("trailing_stop_level")
+    inval = data.get("hard_invalidation_level") if data.get("hard_invalidation_level") is not None else exit_strat.get("hard_invalidation_level")
+    t1 = data.get("profit_target_t1") if data.get("profit_target_t1") is not None else exit_strat.get("profit_target_t1")
+    t2 = data.get("profit_target_t2") if data.get("profit_target_t2") is not None else exit_strat.get("profit_target_t2")
+    portfolio_action = str(
+        exit_strat.get("portfolio_action") or ensemble.get("portfolio_action") or data.get("portfolio_action") or "N/A"
+    ).strip()
+    exec_mandate = str(exit_strat.get("execution_mandate") or "").strip()
+
+    trail_str = _fmt_num(trail, prefix="$", decimals=2)
+    inval_str = _fmt_num(inval, prefix="$", decimals=2)
+    t1_str = _fmt_num(t1, prefix="$", decimals=2)
+    t2_str = _fmt_num(t2, prefix="$", decimals=2)
+
+    news_summary = str(data.get("news_summary") or qwen_syn.get("news_summary_formatted") or "").strip()
+    key_catalysts = qwen_syn.get("key_catalysts") if isinstance(qwen_syn.get("key_catalysts"), list) else []
+    immediate_risks = qwen_syn.get("immediate_risks") if isinstance(qwen_syn.get("immediate_risks"), list) else []
+    raw_news = data.get("news") if isinstance(data.get("news"), list) else []
+
+    sorted_news = sorted(
+        [item for item in raw_news if isinstance(item, dict)],
+        key=lambda item: float(item.get("potency_score") or 0.0)
+        if isinstance(item.get("potency_score"), (int, float))
+        else 0.0,
+        reverse=True,
+    )
+
+    good_news: list[str] = []
+    bad_news: list[str] = []
+    neutral_news: list[str] = []
+    seen_keys: set[str] = set()
+
+    def _add_unique(bucket: list[str], text: str) -> None:
+        clean = " ".join(str(text).split()).strip()
+        if not clean:
+            return
+        norm_key = re.sub(r"[^a-z0-9]+", "", clean.lower())[:48]
+        if norm_key and norm_key not in seen_keys:
+            seen_keys.add(norm_key)
+            bucket.append(clean)
+
+    for r in immediate_risks:
+        _add_unique(bad_news, str(r))
+
+    for cat in key_catalysts:
+        txt = str(cat).strip()
+        if not txt:
+            continue
+        bear_hits = len(_BEARISH_NEWS_RE.findall(txt))
+        bull_hits = len(_BULLISH_NEWS_RE.findall(txt))
+        if bear_hits > bull_hits:
+            _add_unique(bad_news, txt)
+        elif bull_hits > 0:
+            _add_unique(good_news, txt)
+        else:
+            _add_unique(neutral_news, txt)
+
+    for item in sorted_news:
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        pub = str(item.get("publisher") or "").strip()
+        snip = str(item.get("snippet") or "").strip()
+        badge = str(item.get("catalyst_badge") or "").strip()
+        label = f"[{badge}] {title}" if badge else title
+        if pub:
+            label = f"{label} ({pub})"
+        if snip and snip.lower() not in title.lower():
+            label = f"{label} — {snip}"
+        combined = f"{title} {snip}"
+        bear_hits = len(_BEARISH_NEWS_RE.findall(combined))
+        bull_hits = len(_BULLISH_NEWS_RE.findall(combined))
+        if bear_hits > bull_hits:
+            _add_unique(bad_news, label)
+        elif bull_hits > 0:
+            _add_unique(good_news, label)
+        else:
+            _add_unique(neutral_news, label)
+
+    if not good_news and neutral_news:
+        good_news.extend(neutral_news[:2])
+        neutral_news = neutral_news[2:]
+    if not bad_news and neutral_news:
+        bad_news.extend(neutral_news[:2])
+
+    good_bullets = "\n".join(f"- {b}" for b in good_news[:3]) if good_news else "- No clear bullish catalysts reported in the rated feed."
+    bad_bullets = "\n".join(f"- {b}" for b in bad_news[:3]) if bad_news else "- No explicit bearish headwinds flagged in the rated feed."
+
+    mandate_line = f"\n- Execution Mandate: {exec_mandate}" if exec_mandate else ""
+    fallback = (
+        f"{ticker} — {price_str} | Stance: {stance} | Composite Score: {score_str}\n\n"
+        f"Top Good News (Bullish Catalysts)\n"
+        f"{good_bullets}\n\n"
+        f"Top Bad News (Headwinds & Risks)\n"
+        f"{bad_bullets}\n\n"
+        f"Dip-Buy Regime\n"
+        f"- Dip Regime: {dip_active_str} | Regime Mode: {regime_mode} | Price Regime: {price_regime}\n"
+        f"- Dip-Buying Legitimacy: {dip_legit} | Dip Support Score: {dip_support_str}\n"
+        f"- Technicals: RSI(14) {rsi_str} | 2W Drawdown {dd_str} | Exhaustion: {exhaustion} | Earnings Quality: {earnings_quality}\n"
+        f"- Key Risk Levels: Trailing Stop {trail_str} | Hard Invalidation {inval_str} | Targets T1 {t1_str} / T2 {t2_str} | Action: {portfolio_action}"
+        f"{mandate_line}"
+    )
+
+    rated_news_lines: list[str] = []
+    for item in sorted_news[:5]:
+        t = str(item.get("title") or "").strip()
+        p = str(item.get("publisher") or "").strip()
+        s = str(item.get("snippet") or "").strip()
+        b = str(item.get("catalyst_badge") or "").strip()
+        ps = item.get("potency_score")
+        score_tag = f"potency={ps}" if ps is not None else ""
+        meta = ", ".join(x for x in (b, p, score_tag) if x)
+        rated_news_lines.append(f"- ({meta}) {t}: {s}" if meta else f"- {t}: {s}")
+
+    sys_prompt = (
+        "You are Orion's stock-analysis summarizer. "
+        "Base your response STRICTLY on the Analyzer Data provided below. "
+        "NEVER invent, extrapolate, or alter any news headlines, prices, percentages, levels, or metrics. "
+        "DO NOT use <think> tags, numbered prefixes (no '1. Header:'), or Markdown formatting (no **bold** or * bullets; use plain text and '- ' bullets). "
+        "Format concisely using these exact plain-text sections:\n"
+        f"- First line: {ticker} — Price | Stance | Composite Score\n"
+        "- Section 'Top Good News (Bullish Catalysts)' (1-2 concise '- ' bullets)\n"
+        "- Section 'Top Bad News (Headwinds & Risks)' (1-2 concise '- ' bullets)\n"
+        "- Section 'Dip-Buy Regime' (concise '- ' bullets for Dip Regime Active/Inactive, Regime Mode, Price Regime, "
+        "Dip-Buying Legitimacy, Dip Support Score, RSI(14), 2W Drawdown, Exhaustion, Earnings Quality, and Key Risk Levels: "
+        "Trailing Stop / Hard Invalidation / T1-T2 / Portfolio Action)."
+    )
+    user_prompt = (
+        f"Analyzer Data for {ticker}:\n"
+        f"- Price: {price_str}\n"
+        f"- Stance: {stance}\n"
+        f"- Composite Score: {score_str}\n"
+        f"- Dip Regime Active: {dip_active_str}\n"
+        f"- Regime Mode: {regime_mode}\n"
+        f"- Price Regime: {price_regime}\n"
+        f"- Dip-Buying Legitimacy: {dip_legit}\n"
+        f"- Dip Support Score: {dip_support_str}\n"
+        f"- RSI(14): {rsi_str}\n"
+        f"- 2W Drawdown: {dd_str}\n"
+        f"- Exhaustion: {exhaustion}\n"
+        f"- Earnings Quality: {earnings_quality}\n"
+        f"- Key Risk Levels: Trailing Stop {trail_str} | Hard Invalidation {inval_str} | T1 {t1_str} | T2 {t2_str} | Portfolio Action: {portfolio_action}\n"
+        f"- Execution Mandate: {exec_mandate or 'N/A'}\n"
+        f"- Rated Key Catalysts: {key_catalysts[:5]}\n"
+        f"- Immediate Risks: {immediate_risks[:5]}\n"
+        f"- News Summary:\n{news_summary[:1200]}\n"
+        f"- Rated News Articles:\n" + ("\n".join(rated_news_lines) or "None")
+    )
+
+    try:
+        llm_out = client.chat(user_prompt, system=sys_prompt, max_tokens=750, temperature=0.2)
+    except Exception:
+        return fallback
+
+    clean_out = re.sub(r"<think>.*?</think>", "", llm_out or "", flags=re.DOTALL).strip()
+    clean_out = re.sub(r"\*\*(.+?)\*\*", r"\1", clean_out)
+    clean_out = re.sub(r"(?m)^\s*\*\s+", "- ", clean_out)
+    low_out = clean_out.lower()
+    required_markers = ("top good news", "top bad news", "dip-buy regime", ticker.lower())
+    if not clean_out or not all(marker in low_out for marker in required_markers):
+        return fallback
+    return clean_out
+
+
 def _detect_persona_switch(lower_msg: str) -> str | None:
     return detect_persona_switch(lower_msg)
 
@@ -1745,6 +1963,71 @@ def handle_chat(
             )
 
     # Tier 3: Deterministic fast commands
+    m_stock_cmd = re.match(r"^/stock(?:\s+(.*))?$", clean_msg, re.IGNORECASE)
+    if m_stock_cmd:
+        _SESSIONS.set_pending_flow(sid, None)
+        stock_arg = (m_stock_cmd.group(1) or "").strip()
+        if not stock_arg:
+            usage_msg = "Usage: /stock <TICKER> (e.g., /stock NVDA or /stock AAPL)"
+            _SESSIONS.append_turn(sid, "assistant", usage_msg)
+            return {
+                "status": "completed",
+                "assistant_state": "idle",
+                "message": usage_msg,
+                "followups": _starter_chips(),
+            }
+
+        stock_sym = _extract_noiro_stock_symbol(clean_msg)
+        if not stock_sym:
+            hint_msg = (
+                f"Invalid ticker '{stock_arg}'. Usage: /stock <TICKER> "
+                "(e.g., /stock NVDA, /stock AAPL, /stock BRK.B, or /stock BTC-USD)"
+            )
+            _SESSIONS.append_turn(sid, "assistant", hint_msg)
+            return {
+                "status": "completed",
+                "assistant_state": "idle",
+                "message": hint_msg,
+                "followups": _starter_chips(),
+            }
+
+        direct_req = wants_direct_link(clean_msg) or wants_browser_open(clean_msg)
+
+        def _run_orion_stock(on_progress: Callable[[str], None]) -> dict[str, Any]:
+            on_progress(f"Analyzing {stock_sym}...")
+            data, err_msg = fetch_stock_analysis_data(stock_sym, launch_browser=False)
+            if err_msg or not data:
+                return {
+                    "status": "completed",
+                    "assistant_state": "error",
+                    "message": err_msg or f"Unable to analyze {stock_sym}.",
+                    "followups": _starter_chips(),
+                }
+
+            on_progress(f"Summarizing {stock_sym} catalysts and dip-buy regime...")
+            summary = _format_orion_stock_summary(stock_sym, data)
+            summary = re.sub(r"<think>.*?</think>", "", summary or "", flags=re.DOTALL).strip()
+            stock_links = _build_stock_links(stock_sym)
+            if stock_links:
+                _SESSIONS.set_recent_links(sid, "orion", stock_links)
+            out: dict[str, Any] = {
+                "status": "completed",
+                "assistant_state": "success",
+                "message": summary,
+                "followups": _starter_chips(),
+            }
+            if stock_links:
+                out["card"] = _build_web_links_card(stock_links, f"{stock_sym} stock", direct_req)
+            return out
+
+        task_id = _TASKS.start_task(sid, f"Analyzing {stock_sym}...", _run_orion_stock)
+        return {
+            "status": "running",
+            "task_id": task_id,
+            "assistant_state": "searching",
+            "latest_progress": f"Analyzing {stock_sym}...",
+        }
+
     if re.search(r"\b(what can (?:you|i) (?:do|ask|say)|help|capabilities|commands)\b", lower):
         return _handle_action(session, {"type": "show_help", "payload": {}}, now)
 

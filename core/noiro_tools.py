@@ -889,9 +889,16 @@ def extract_noiro_stock_symbol(clean_msg: str) -> str | None:
     if not msg or _FLIGHT_GUARD_RE.search(msg) or _is_meta_capability_question(msg):
         return None
 
-    m_slash = re.match(r"^/stock\s+\$?([A-Za-z][A-Za-z0-9.\-]{0,7})\b", msg, re.IGNORECASE)
-    if m_slash:
-        return m_slash.group(1).upper()
+    if re.match(r"^/stock(?:\s|$)", msg, re.IGNORECASE):
+        m_slash = re.match(
+            r"^/stock\s+\$?([A-Za-z](?:[A-Za-z0-9.\-]{0,14}[A-Za-z0-9])?)(?=\s|$)",
+            msg,
+            re.IGNORECASE,
+        )
+        if m_slash:
+            raw = m_slash.group(1)
+            return COMPANY_TICKERS.get(raw.lower(), raw.upper())
+        return None
 
     m_dollar = re.search(r"\$([A-Za-z]{1,5}(?:-[A-Za-z]{1,4})?)\b", msg)
     if m_dollar:

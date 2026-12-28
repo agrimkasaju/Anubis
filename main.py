@@ -1546,6 +1546,50 @@ class JarvisLive:
                 if not self._is_speaking and not getattr(self.ui, "muted", False):
                     self.ui.set_state("LISTENING")
 
+    def _handle_orion_desktop_stock(self, text: str) -> str:
+        """Deterministically executes `/stock <TICKER>` in Desktop Orion mode."""
+        clean_cmd = (text or "").strip()
+        m_stock = re.match(r"^/stock(?:\s+(.*))?$", clean_cmd, re.IGNORECASE)
+        if not m_stock:
+            return ""
+        stock_arg = (m_stock.group(1) or "").strip()
+        if not stock_arg:
+            msg = "Usage: /stock <TICKER> (e.g., /stock NVDA or /stock AAPL)"
+            self.ui.write_log(f"ORION: {msg}")
+            return msg
+
+        from core.noiro_tools import extract_noiro_stock_symbol
+
+        sym = extract_noiro_stock_symbol(clean_cmd)
+        if not sym:
+            msg = f"Invalid ticker '{stock_arg}'. Usage: /stock <TICKER> (e.g., /stock NVDA or /stock AAPL)"
+            self.ui.write_log(f"ORION: {msg}")
+            return msg
+
+        self.set_thinking(True)
+        self.ui.write_log(f"SYS: Analyzing {sym}...")
+        spoke = False
+        try:
+            from actions.stock_actions import get_stock_analysis
+
+            raw_analysis = get_stock_analysis(sym, launch_browser=True)
+            self.ui.write_log(f"ORION: {raw_analysis}")
+            if self._loop and getattr(self, "session", None) is not None:
+                spoke = True
+                self.speak(
+                    f"Deliver a concise spoken summary of this stock analysis for {sym} "
+                    f"(strictly obey FINAL OPERATIONAL VERDICT, mention top good/bad news and dip-buy regime):\n"
+                    f"{raw_analysis[:2500]}"
+                )
+            return raw_analysis
+        except Exception as exc:
+            err = f"Stock analysis failed for {sym}: {exc}"
+            self.ui.write_log(f"ERR: {err}")
+            return err
+        finally:
+            if not spoke:
+                self.set_thinking(False)
+
     def _on_text_command(self, text: str):
         switch_target = detect_persona_switch(text)
         if switch_target in ("noiro", "orion"):
@@ -1553,6 +1597,11 @@ class JarvisLive:
             return
         if self._active_persona == "noiro":
             threading.Thread(target=self._handle_noiro_desktop_text, args=(text,), daemon=True).start()
+            return
+
+        clean_cmd = (text or "").strip()
+        if re.match(r"^/stock(?:\s+.*)?$", clean_cmd, re.IGNORECASE):
+            threading.Thread(target=self._handle_orion_desktop_stock, args=(clean_cmd,), daemon=True).start()
             return
 
         if not self._loop:

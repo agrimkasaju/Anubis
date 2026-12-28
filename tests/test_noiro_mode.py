@@ -3308,3 +3308,59 @@ def test_noiro_stt_small_en_cuda_fallback_soft_limit_trim_and_barge_stop(
     assert nc.is_noiro_stop_command("News, stop.", from_barge_in=True) is True
     assert nc.is_noiro_stop_command("News, stop.", from_barge_in=False) is False
     assert nc.is_noiro_stop_command("bus stop", from_barge_in=True) is False
+
+
+def test_noiro_extract_stock_symbol_slash_and_company_names() -> None:
+    from core import noiro_tools as nt
+
+    assert nt.extract_noiro_stock_symbol("/stock NVDA") == "NVDA"
+    assert nt.extract_noiro_stock_symbol("/stock aapl") == "AAPL"
+    assert nt.extract_noiro_stock_symbol("/stock $TSLA") == "TSLA"
+    assert nt.extract_noiro_stock_symbol("/stock BRK.B") == "BRK.B"
+    assert nt.extract_noiro_stock_symbol("/stock BTC-USD") == "BTC-USD"
+    assert nt.extract_noiro_stock_symbol("/stock nvidia") == "NVDA"
+    assert nt.extract_noiro_stock_symbol("/stock") is None
+    assert nt.extract_noiro_stock_symbol("/stock invalid!") is None
+    assert nt.extract_noiro_stock_symbol("/stock BAD!") is None
+
+
+def test_desktop_orion_text_command_stock_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from actions import stock_actions as sa
+
+    logged: list[str] = []
+    fake_ui = SimpleNamespace(
+        muted=False,
+        on_text_command=None,
+        on_persona_toggle=None,
+        set_persona=lambda p: None,
+        set_state=lambda s: None,
+        write_log=lambda txt: logged.append(txt),
+    )
+    jl = anubis_main.JarvisLive(fake_ui)
+    assert jl._active_persona == "orion"
+    jl._send_text_reliable = lambda *a, **kw: (_ for _ in ()).throw(
+        AssertionError("Gemini Live must not receive raw /stock command")
+    )
+
+    stock_calls: list[tuple[str, bool]] = []
+
+    def fake_stock(sym: str, launch_browser: bool = True) -> str:
+        stock_calls.append((sym, launch_browser))
+        return f"=== Stock Analysis for {sym} ===\nFINAL OPERATIONAL VERDICT: ACCUMULATE"
+
+    monkeypatch.setattr(sa, "get_stock_analysis", fake_stock)
+
+    jl._on_text_command("/stock aapl")
+    deadline = time.time() + 2.0
+    while not stock_calls and time.time() < deadline:
+        time.sleep(0.02)
+    assert stock_calls == [("AAPL", True)]
+    assert any("Stock Analysis for AAPL" in line for line in logged)
+
+    logged.clear()
+    jl._handle_orion_desktop_stock("/stock")
+    assert any("Usage: /stock <TICKER>" in line for line in logged)
+
+    logged.clear()
+    jl._handle_orion_desktop_stock("/stock invalid!")
+    assert any("Invalid ticker" in line for line in logged)
