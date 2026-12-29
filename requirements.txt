@@ -1,21 +1,43 @@
+# CPU-safe base dependencies for Anubis.
+# On NVIDIA CUDA 12 hosts, run after installing requirements.txt to avoid CPU onnxruntime clobbering onnxruntime-gpu:
+#   uv pip uninstall onnxruntime && uv pip install -r requirements-gpu.txt
+#   (or: pip uninstall -y onnxruntime && pip install -r requirements-gpu.txt)
+
+# Core AI / LLM / HTTP
 google-genai
 google-generativeai
-sounddevice
-pillow
+groq
+httpx
+pydantic
 requests
-beautifulsoup4
 ddgs
-playwright          
+
+# UI / Desktop / Automation
+PyQt6
+PyOpenGL
+playwright
 pyautogui
 pyperclip
-opencv-python
-numpy
 mss
 psutil
 send2trash
-youtube-transcript-api
-pyaudio
-PyQt6
+pillow
+opencv-python
 fpdf2
+python-dateutil
+
+# Audio / Media / Wake Word / Noiro Voice (CPU-safe base)
+numpy
+scipy
+sounddevice
+pyaudio
+youtube-transcript-api
+openwakeword
+kokoro-onnx==0.6.1
+faster-whisper==1.2.1
+ctranslate2==4.9.2
+
+# Google OAuth / Workspace
+google-auth
 google-auth-oauthlib
 google-api-python-client
