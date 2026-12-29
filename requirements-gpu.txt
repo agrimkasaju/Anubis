@@ -1,6 +1,0 @@
-# NVIDIA CUDA 12 acceleration for Noiro TTS (kokoro-onnx) and STT (faster-whisper / ctranslate2).
-# Install AFTER requirements.txt so CPU onnxruntime does not clobber onnxruntime-gpu:
-#   uv pip uninstall onnxruntime && uv pip install -r requirements-gpu.txt
-#   (or: pip uninstall -y onnxruntime && pip install -r requirements-gpu.txt)
-onnxruntime-gpu[cuda,cudnn]==1.26.0
-nvidia-cublas-cu12

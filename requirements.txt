@@ -1,7 +1,7 @@
-# CPU-safe base dependencies for Anubis.
-# On NVIDIA CUDA 12 hosts, run after installing requirements.txt to avoid CPU onnxruntime clobbering onnxruntime-gpu:
-#   uv pip uninstall onnxruntime && uv pip install -r requirements-gpu.txt
-#   (or: pip uninstall -y onnxruntime && pip install -r requirements-gpu.txt)
+# All Anubis Python dependencies (includes NVIDIA CUDA 12 GPU acceleration for Noiro TTS/STT).
+# Note: openwakeword, kokoro-onnx, and faster-whisper also pull CPU `onnxruntime`.
+# After a fresh install on an NVIDIA GPU host, ensure GPU onnxruntime wins:
+#   uv pip uninstall onnxruntime && uv pip install --reinstall --no-deps onnxruntime-gpu==1.26.0
 
 # Core AI / LLM / HTTP
 google-genai
@@ -26,7 +26,7 @@ opencv-python
 fpdf2
 python-dateutil
 
-# Audio / Media / Wake Word / Noiro Voice (CPU-safe base)
+# Audio / Media / Wake Word / Noiro Voice
 numpy
 scipy
 sounddevice
@@ -41,3 +41,7 @@ ctranslate2==4.9.2
 google-auth
 google-auth-oauthlib
 google-api-python-client
+
+# NVIDIA CUDA 12 GPU Acceleration
+onnxruntime-gpu[cuda,cudnn]==1.26.0
+nvidia-cublas-cu12
