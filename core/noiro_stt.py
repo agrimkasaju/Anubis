@@ -63,9 +63,9 @@ class NoiroVoiceVAD:
         self.pre_roll_frames = max(1, int(pre_roll_frames))
         if hangover_frames is None:
             try:
-                hangover_ms = float(os.getenv("NOIRO_VAD_HANGOVER_MS", "1500"))
+                hangover_ms = float(os.getenv("NOIRO_VAD_HANGOVER_MS", "900"))
             except Exception:
-                hangover_ms = 1500.0
+                hangover_ms = 900.0
             self.hangover_frames = max(8, min(40, round(hangover_ms / 64.0)))
         else:
             self.hangover_frames = max(1, int(hangover_frames))
@@ -199,7 +199,7 @@ class NoiroVoiceVAD:
                             self._bleed_rms = min(600.0, 0.70 * self._bleed_rms + 0.30 * mic_rms)
                     return False
 
-                rms_thresh = max(550.0, self._bleed_rms * 2.2)
+                rms_thresh = max(420.0, self._bleed_rms * 2.0)
                 prob_thresh = 0.72
                 fast_interrupt = (
                     prob is not None
@@ -296,6 +296,13 @@ class NoiroVoiceVAD:
                 max_prob = prob
         return max_prob
 
+    def pop_active_chunks(self) -> list[np.ndarray]:
+        """Returns any buffered pre-roll/speech chunks from a triggered barge-in and resets VAD state."""
+        with self._state_lock:
+            chunks = list(self._utterance_chunks)
+            self._reset_locked()
+            return chunks
+
     @staticmethod
     def compute_ac_rms(frame_int16: np.ndarray) -> float:
         if frame_int16.size == 0:
@@ -334,7 +341,8 @@ class NoiroVoiceVAD:
             prob = self._score_silero(frame)
             if prob is not None:
                 if self._in_speech:
-                    is_voiced = prob >= self.end_threshold
+                    cont_rms_floor = max(90.0, self.min_speech_rms * 0.55)
+                    is_voiced = (prob >= self.end_threshold) and (rms >= cont_rms_floor)
                 else:
                     is_voiced = (prob >= self.start_threshold) and (rms >= self.min_speech_rms)
             else:
@@ -440,6 +448,9 @@ class NoiroSTTEngine:
                 attempts.append(("cpu", pref_compute or "int8"))
 
             self.model_dir.mkdir(parents=True, exist_ok=True)
+            has_cached_snapshot = any(
+                self.model_dir.glob(f"models--*{model_name.replace('/', '--')}*/snapshots/*")
+            )
             last_exc: Exception | None = None
             for dev, compute_type in attempts:
                 try:
@@ -450,9 +461,17 @@ class NoiroSTTEngine:
                         "compute_type": compute_type,
                         "download_root": str(self.model_dir),
                     }
+                    if has_cached_snapshot:
+                        kwargs["local_files_only"] = True
                     if dev == "cpu":
                         kwargs["cpu_threads"] = 4
-                    model = WhisperModel(model_name, **kwargs)
+                    try:
+                        model = WhisperModel(model_name, **kwargs)
+                    except Exception:
+                        if kwargs.pop("local_files_only", False):
+                            model = WhisperModel(model_name, **kwargs)
+                        else:
+                            raise
                     if dev == "cuda" and hasattr(model, "transcribe"):
                         segs, _ = model.transcribe(
                             np.zeros(4000, dtype=np.float32),
@@ -507,18 +526,29 @@ class NoiroSTTEngine:
             return ""
 
         clip_rms = float(np.sqrt(np.mean((audio - float(np.mean(audio))) ** 2)))
-        prompt = "Noiro, Orion, Nvidia, NVDA, Tesla, TSLA, stock analyzer, news catalysts, catalysts, stop, stop it, back to Orion."
+        prompt = "Noiro, NVDA, TSLA, stock analyzer, stop."
 
         def _run_once() -> list[Any]:
-            beam = 5 if self._active_device == "cuda" else 3
-            segments, _ = self._model.transcribe(
-                audio,
-                language="en",
-                beam_size=beam,
-                vad_filter=False,
-                condition_on_previous_text=False,
-                initial_prompt=prompt,
-            )
+            beam = 2 if self._active_device == "cuda" else 2
+            try:
+                segments, _ = self._model.transcribe(
+                    audio,
+                    language="en",
+                    beam_size=beam,
+                    vad_filter=True,
+                    vad_parameters={"min_silence_duration_ms": 400, "speech_pad_ms": 250},
+                    condition_on_previous_text=False,
+                    initial_prompt=prompt,
+                )
+            except TypeError:
+                segments, _ = self._model.transcribe(
+                    audio,
+                    language="en",
+                    beam_size=beam,
+                    vad_filter=False,
+                    condition_on_previous_text=False,
+                    initial_prompt=prompt,
+                )
             return list(segments)
 
         try:
@@ -540,11 +570,11 @@ class NoiroSTTEngine:
             comp_ratio = float(getattr(seg, "compression_ratio", 1.0) or 1.0)
             if not text:
                 continue
-            if no_speech > 0.65:
+            if no_speech > 0.60:
                 continue
-            if avg_logprob < -1.15 and no_speech > 0.35:
+            if avg_logprob < -1.00 and no_speech > 0.30:
                 continue
-            if comp_ratio > 2.4:
+            if comp_ratio > 2.2:
                 continue
             max_no_speech = max(max_no_speech, no_speech)
             kept.append(text)

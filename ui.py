@@ -1136,7 +1136,7 @@ class MainWindow(QMainWindow):
         )
 
     def _on_visage_clicked(self):
-        if self._persona == "noiro" and self.hud.speaking and self.on_interrupt:
+        if self.hud.speaking and self.on_interrupt:
             self.on_interrupt()
             return
         if not self._hud_expanded:
@@ -1307,7 +1307,7 @@ class MainWindow(QMainWindow):
             self.showFullScreen()
 
     def _handle_escape(self):
-        if self._persona == "noiro" and self.hud.speaking and self.on_interrupt:
+        if self.hud.speaking and self.on_interrupt:
             self.on_interrupt()
             return
         if self.isFullScreen() or self.isMaximized():

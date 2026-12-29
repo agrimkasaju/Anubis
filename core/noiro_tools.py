@@ -8,6 +8,7 @@ import re
 import shutil
 import socket
 import subprocess
+import time
 import webbrowser
 from datetime import datetime
 from html.parser import HTMLParser
@@ -177,7 +178,7 @@ _STOCK_INTENT_RE = re.compile(
 _STOCK_VERB_RE = re.compile(r"\b(?:analy[sz]e|check|run|pull|evaluate|show|look\s+at)\b", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://[^\s<>\"')]+", re.IGNORECASE)
 _EXPLICIT_SEARCH_RE = re.compile(
-    r"^(?:/search|search(?:\s+the\s+web)?(?:\s+for)?|look\s+up|google|web\s+search(?:\s+for)?|scrape(?:\s+the\s+web)?\s+for)\s+(.+)$",
+    r"^(?:/search|search(?:\s+up|\s+the\s+web)?(?:\s+for)?|look\s+up|google|web\s+search(?:\s+for)?|scrape(?:\s+the\s+web)?\s+for)\s+(.+)$",
     re.IGNORECASE,
 )
 _LIVE_NEWS_RE = re.compile(
@@ -310,12 +311,36 @@ def _is_public_url(url: str) -> tuple[bool, str]:
     return True, "ok"
 
 
-def open_public_url_in_browser(url: str) -> tuple[bool, str]:
-    """Safely opens a validated public http/https URL in Vivaldi, xdg-open, or webbrowser."""
+_RECENT_OPENED_URLS: dict[str, float] = {}
+
+
+def open_url_in_native_browser(
+    url: str, *, allow_local: bool = False, dedupe_sec: float = 0.0
+) -> tuple[bool, str]:
+    """Safely opens an http/https URL in native Vivaldi, xdg-open, or webbrowser."""
     target = (url or "").strip()
-    allowed, reason = _is_public_url(target)
-    if not allowed:
-        return False, reason
+    if allow_local:
+        try:
+            parsed = urlparse(target)
+            host = (parsed.hostname or "").strip().lower()
+            is_local = parsed.scheme in ("http", "https") and host in ("localhost", "127.0.0.1")
+        except Exception:
+            is_local = False
+        if not is_local:
+            allowed, reason = _is_public_url(target)
+            if not allowed:
+                return False, reason
+    else:
+        allowed, reason = _is_public_url(target)
+        if not allowed:
+            return False, reason
+
+    if dedupe_sec > 0.0:
+        now = time.monotonic()
+        last_ts = _RECENT_OPENED_URLS.get(target, 0.0)
+        if now - last_ts < dedupe_sec:
+            return True, "already_opened"
+        _RECENT_OPENED_URLS[target] = now
 
     vivaldi_bin = shutil.which("vivaldi") or shutil.which("vivaldi-stable") or "/usr/bin/vivaldi"
     try:
@@ -341,6 +366,11 @@ def open_public_url_in_browser(url: str) -> tuple[bool, str]:
         return False, "No desktop browser launcher available."
     except Exception as exc:
         return False, str(exc)
+
+
+def open_public_url_in_browser(url: str) -> tuple[bool, str]:
+    """Safely opens a validated public http/https URL in Vivaldi, xdg-open, or webbrowser."""
+    return open_url_in_native_browser(url, allow_local=False, dedupe_sec=0.0)
 
 
 _AD_URL_MARKERS = ("bing.com/aclick", "googleadservices.com", "doubleclick.net")
@@ -391,7 +421,7 @@ def extract_links_from_search_results(
 
 
 _NEGATED_BROWSER_RE = re.compile(
-    r"\b(?:didn'?t|did\s+not|haven'?t|have\s+not|never|won'?t|can'?t|not)\s+(?:go|open|pull|navigate|show|visit)\b",
+    r"\b(?:didn'?t|did\s+not|don'?t|do\s+not|haven'?t|have\s+not|never|won'?t|can'?t|not)\s+(?:go|open|pull|navigate|show|visit)\b",
     re.IGNORECASE,
 )
 
@@ -456,6 +486,26 @@ _PUBLICATION_BRAND_ALIASES: dict[str, tuple[str, ...]] = {
 _SEARCH_ENGINE_HOSTS = frozenset({
     "google.com", "images.google.com", "bing.com", "duckduckgo.com", "search.yahoo.com",
 })
+_ENCYCLOPEDIA_HOSTS = frozenset({
+    "wikipedia.org",
+    "en.wikipedia.org",
+    "m.wikipedia.org",
+    "britannica.com",
+    "merriam-webster.com",
+    "dictionary.com",
+    "wiktionary.org",
+})
+_EXPLICIT_ENCYCLOPEDIA_QUERY_RE = re.compile(
+    r"\b(?:wikipedia|wiki|britannica|define|definition|meaning\s+of|what\s+is|who\s+(?:is|was)|history\s+of|biography)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_encyclopedia_url(url: str) -> bool:
+    dom = _extract_domain(url)
+    if not dom:
+        return False
+    return dom in _ENCYCLOPEDIA_HOSTS or dom.endswith(".wikipedia.org")
 
 
 def _is_low_signal_news_url(url: str, title: str = "") -> bool:
@@ -483,7 +533,7 @@ def _is_low_signal_news_url(url: str, title: str = "") -> bool:
 def _filter_and_rank_search_results(
     query: str, results: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Removes ad tracking links and demotes forum/driver pages behind articles for non-support queries."""
+    """Removes ad tracking links and demotes forum/driver/generic-encyclopedia pages behind articles."""
     valid_items = [item for item in (results or []) if isinstance(item, dict)]
     if not valid_items:
         return []
@@ -495,14 +545,17 @@ def _filter_and_rank_search_results(
         )
     ]
     cleaned = non_ad if non_ad else valid_items
-    if _EXPLICIT_TECH_FORUM_QUERY_RE.search(query or ""):
-        return cleaned
+    allow_support = bool(_EXPLICIT_TECH_FORUM_QUERY_RE.search(query or ""))
+    allow_encyclopedia = bool(_EXPLICIT_ENCYCLOPEDIA_QUERY_RE.search(query or ""))
     primary: list[dict[str, Any]] = []
     demoted: list[dict[str, Any]] = []
     for item in cleaned:
         u = str(item.get("url") or item.get("href") or "").strip()
         t = str(item.get("title") or "").strip()
-        if _is_low_signal_news_url(u, t):
+        low_sig = (not allow_support and _is_low_signal_news_url(u, t)) or (
+            not allow_encyclopedia and _is_encyclopedia_url(u)
+        )
+        if low_sig:
             demoted.append(item)
         else:
             primary.append(item)
@@ -559,10 +612,21 @@ def rank_links_for_reply(
 _BROWSER_OPEN_RE = re.compile(
     r"(?:"
     r"\b(?:open|show(?:\s+me)?|pull\s+up|bring\s+up|load)\b.{0,70}\bin\s+(?:my|the)\s+browser\b"
-    r"|\bpull\s+(?:[A-Za-z0-9.\-]+\s+){0,4}up\b|\bpull\s+up\b"
+    r"|\bpull\s+(?:[A-Za-z0-9.\-]+\s+){0,4}up\b|\bpull\s+up\b|\bbring\s+up\b"
     r"|\bshow\s+(?:it|them|that|this|those|these)\s+to\s+me\b"
     r"|\bshow\s+me\s+(?:it|them|that|this|those|these)\b"
-    r"|\bshow\s+me\s+(?:that|this|the|those|these)\s+"
+    r"|\b(?:show(?:\s+me)?|open|find(?:\s+me)?|get(?:\s+me)?|give(?:\s+me)?|pull\s+up)\s+"
+    r"(?:some\s+|a\s+few\s+)?(?:[A-Za-z0-9'\-]+\s+){0,5}(?:images?|photos?|pictures?|pics?|wallpapers?)\b"
+    r"|^\s*(?!tell\b|explain\b|describe\b|what\b|why\b|how\b|who\b|when\b|where\b|talk\b|ask\b|about\b)(?:some\s+|a\s+few\s+)?(?:[A-Za-z0-9'\-]+\s+){1,3}(?:pics?|pictures?|photos?|images?|wallpapers?)[?!.\s]*$"
+    r"|\b(?:go\s+to|open|visit|navigate\s+to|pull\s+up)\s+"
+    r"(?:youtube|reddit|github|amazon|gmail|google(?:\s+maps|\s+images)?|tradingview|yahoo\s+finance|"
+    r"linkedin|netflix|spotify|stackoverflow|hacker\s+news|twitter|x\.com|wikipedia|"
+    r"[a-z0-9\-]+\.(?:com|org|net|io|ai|gov|edu|co|tv|dev))\b"
+    r"|\bgo\s+to\s+the\s+web\s+and\s+(?:search|look\s+up|find|show)\b"
+    r"|\b(?:watch|play)\b.{1,50}\bon\s+youtube\b"
+    r"|\b(?:buy|shop\s+for)\b.{1,50}\bon\s+amazon\b"
+    r"|\bdirections\s+to\b"
+    r"|\bshow\s+me\s+(?:like\s+)?(?:(?:that|this|the|a|an|those|these)\s+)?"
     r"(?:[A-Za-z0-9.\-]+\s+){0,2}(?:web\s+results?|results?|links?|urls?|websites?|sites?|pages?|webpages?|sources?|articles?|news|story|stories|headlines?|reports?)\b"
     r"|\b(?:go\s+to|navigate\s+to|visit|open)\s+"
     r"(?:that|this|the|a|an|my|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)\s+"
@@ -604,6 +668,7 @@ _DEICTIC_ONLY_RE = re.compile(
 _LINK_FILLER_TOKENS = frozenset({
     "the", "a", "an", "to", "for", "of", "on", "in", "my", "this", "that", "it",
     "them", "those", "these", "okay", "ok", "yeah", "yes", "yep", "sure", "alright", "well",
+    "no", "just", "wait", "actually", "uh", "um", "wow", "like", "hey", "bro",
     "data", "info", "information", "exact", "where", "got", "from",
     "link", "links", "url", "urls", "article", "page", "site", "website", "source",
     "news", "web", "story", "stories", "headline", "headlines", "report", "post",
@@ -624,7 +689,11 @@ def wants_browser_open(clean_msg: str) -> bool:
     """Returns True when the user explicitly asks to open or show content in the browser."""
     msg = clean_msg or ""
     if _NEGATED_BROWSER_RE.search(msg):
-        return False
+        clauses = [c.strip() for c in re.split(r"[,;.]|\bbut\b|\binstead\b", msg) if c.strip()]
+        return any(
+            not _NEGATED_BROWSER_RE.search(c) and _BROWSER_OPEN_RE.search(c)
+            for c in clauses
+        )
     return bool(_BROWSER_OPEN_RE.search(msg))
 
 
@@ -638,37 +707,45 @@ def clean_link_search_query(clean_msg: str) -> str:
     q = (clean_msg or "").strip()
     if not q:
         return ""
+    for _ in range(3):
+        prev = q
+        q = re.sub(
+            r"^(?:(?:no|just|wait|actually|uh|um|wow|like|hey|hold\s+on|bro|okay|ok|yeah|yes|yep|sure|alright|well|and|now|"
+            r"can\s+you|could\s+you|would\s+you|please|then|(?:hey\s+)?(?:noiro|orion)|"
+            r"don'?t\s+(?:just\s+)?(?:tell|explain|summarize|read)(?:\s+me)?(?:\s+\w+){0,2})[,\s.!?]+)+",
+            "",
+            q,
+            flags=re.IGNORECASE,
+        )
+        q = re.sub(
+            r"^(?:/search|search(?:\s+up|\s+the\s+web)?(?:\s+for)?|web\s+search(?:\s+for)?|"
+            r"scrape(?:\s+the\s+web)?\s+for|look\s+up|google|"
+            r"(?:go|take\s+me|navigate)\s+(?:to\s+)?where\s+you\s+(?:got|found|read|pulled)\s+"
+            r"(?:(?:this|that|the)\s+)?(?:(?:info|information|data|details|answer|stuff)\s+)?(?:(?:about|on|for)\s+)?|"
+            r"link\s+me(?:\s+to|\s+(?:a|an|the|some|this|that)\s*(?:(?:direct|web)\s+)?(?:link|url|website|site|page|webpage|article|source)s?\s*(?:to|for|about|on)?)?|"
+            r"(?:point|direct|navigate|guide|take)\s+me\s+to|"
+            r"(?:share|post|put)\s+(?:a|an|the|some|this|that)?\s*(?:(?:direct|web)\s+)?(?:link|url)s?\s*(?:to|for|about|on)?|"
+            r"(?:give|send|get|find|grab|fetch|provide|drop)\s+me\s+(?:a|an|the|some|this|that)?\s*"
+            r"(?:(?:direct|web)\s+)?(?:link|url|website|site|page|webpage|article|source)s?\s*(?:to|for|about|on)?|"
+            r"(?:where(?:'s|\s+is)|what(?:'s|\s+is))\s+(?:a|the)\s+(?:(?:direct|web)\s+)?(?:link|url|website|site|page)\s*(?:for|to|about)?|"
+            r"show\s+(?:it|them|that|this|those|these)\s+to\s+me\b[.,!?\s]*|"
+            r"show\s+me\s+(?:it|them|those|these)\b[.,!?\s]*|"
+            r"show\s+me\s+(?:like\s+)?(?:the|a|an|this|that)\s+(?:(?:direct|web)\s+)?(?:link|url)s?\s*(?:for|to)?|"
+            r"(?:show|find|get|give)\s+me\s+(?:like\s+)?(?:some\s+|a\s+few\s+)?|"
+            r"pull\s+(?:it|them|that|this|those|these|that\s+one|the\s+one)\s+up\b[.,!?\s]*|"
+            r"bring\s+(?:it|them|that|this|those|these)\s+up\b[.,!?\s]*|"
+            r"go\s+to\s+the\s+web\s+(?:and\s+)?(?:show(?:\s+me)?|search(?:\s+for)?|look\s+up|find)?\s*|"
+            r"navigate\s+to\s+|visit\s+|go\s+to\s+|open\s+|pull\s+up\s+|bring\s+up\s+)",
+            "",
+            q,
+            flags=re.IGNORECASE,
+        )
+        if q == prev:
+            break
     q = re.sub(
-        r"^(?:(?:okay|ok|yeah|yes|yep|sure|alright|well|and|now|can\s+you|could\s+you|would\s+you|please|then|(?:hey\s+)?(?:noiro|orion))[,\s]+)+",
-        "",
-        q,
-        flags=re.IGNORECASE,
-    )
-    q = re.sub(
-        r"^(?:/search|search(?:\s+the\s+web)?(?:\s+for)?|web\s+search(?:\s+for)?|"
-        r"scrape(?:\s+the\s+web)?\s+for|look\s+up|google|"
-        r"(?:go|take\s+me|navigate)\s+(?:to\s+)?where\s+you\s+(?:got|found|read|pulled)\s+"
-        r"(?:(?:this|that|the)\s+)?(?:(?:info|information|data|details|answer|stuff)\s+)?(?:(?:about|on|for)\s+)?|"
-        r"link\s+me(?:\s+to|\s+(?:a|an|the|some|this|that)\s*(?:(?:direct|web)\s+)?(?:link|url|website|site|page|webpage|article|source)s?\s*(?:to|for|about|on)?)?|"
-        r"(?:point|direct|navigate|guide|take)\s+me\s+to|"
-        r"(?:share|post|put)\s+(?:a|an|the|some|this|that)?\s*(?:(?:direct|web)\s+)?(?:link|url)s?\s*(?:to|for|about|on)?|"
-        r"(?:give|send|get|find|grab|fetch|provide|drop)\s+me\s+(?:a|an|the|some|this|that)?\s*"
-        r"(?:(?:direct|web)\s+)?(?:link|url|website|site|page|webpage|article|source)s?\s*(?:to|for|about|on)?|"
-        r"(?:where(?:'s|\s+is)|what(?:'s|\s+is))\s+(?:a|the)\s+(?:(?:direct|web)\s+)?(?:link|url|website|site|page)\s*(?:for|to|about)?|"
-        r"show\s+(?:it|them|that|this|those|these)\s+to\s+me\b|"
-        r"show\s+me\s+(?:it|them|those|these)\b|"
-        r"show\s+me\s+(?:the|a|this|that)\s+(?:(?:direct|web)\s+)?(?:link|url)s?\s*(?:for|to)?|"
-        r"pull\s+(?:it|them|that|this|those|these|that\s+one|the\s+one)\s+up\b|"
-        r"bring\s+(?:it|them|that|this|those|these)\s+up\b|"
-        r"navigate\s+to\s+|visit\s+|go\s+to\s+|open\s+|pull\s+up\s+|bring\s+up\s+)",
-        "",
-        q,
-        flags=re.IGNORECASE,
-    )
-    q = re.sub(
-        r"^(?:a|an|the|that|this|these|those)\s+"
+        r"^(?:(?:a|an|the|that|this|these|those)\s+)?"
         r"(?:web\s+results?|results?|websites?|sites?|pages?|webpages?|links?|urls?|articles?|sources?|news)\s+"
-        r"(?:for|about|on|of)\s+",
+        r"(?:for|about|on|of|to)\s+",
         "",
         q.strip(),
         flags=re.IGNORECASE,
@@ -676,7 +753,8 @@ def clean_link_search_query(clean_msg: str) -> str:
     q = re.sub(
         r"\s*(?:\band\s+show(?:\s+me)?(?:\s+(?:it|them))?(?:\s+(?:in|on)\s+(?:my|the)\s+(?:browser|web))?|"
         r"\b(?:in|on)\s+(?:my|the)\s+(?:browser|web)|"
-        r"\bwhere\s+you\s+(?:got|found|read|pulled)(?:\s+(?:this|that|the)\s*(?:info|information|data|details))?(?:\s+from)?)[?.!,\s]*$",
+        r"\bwhere\s+you\s+(?:got|found|read|pulled)(?:\s+(?:this|that|the)\s*(?:info|information|data|details))?(?:\s+from)?|"
+        r"[,\s]+\bplease)[?.!,\s]*$",
         "",
         q,
         flags=re.IGNORECASE,
@@ -1053,7 +1131,13 @@ def _extract_recent_subject(history: list[dict[str, str]]) -> str | None:
             return comp or sym
         m_search = re.search(r"\[Tool Context \(search:([^\)\]]+)\)\]", content)
         if m_search:
-            return m_search.group(1).strip()[:60]
+            cand = m_search.group(1).strip()[:60]
+            if any(
+                tok not in _LINK_FILLER_TOKENS
+                for tok in re.findall(r"[a-z0-9]+", cand.lower())
+            ):
+                return cand
+            continue
     return None
 
 
@@ -1103,7 +1187,13 @@ def _extract_recent_conversation_topic(history: list[dict[str, str]]) -> str | N
             return _TICKER_COMPANY_NAMES.get(sym, "") or sym
         m_search = re.search(r"\[Tool Context \(search:([^\)\]]+)\)\]", content)
         if m_search:
-            return m_search.group(1).strip()[:60]
+            cand = m_search.group(1).strip()[:60]
+            if any(
+                tok not in _LINK_FILLER_TOKENS
+                for tok in re.findall(r"[a-z0-9]+", cand.lower())
+            ):
+                return cand
+            continue
 
         first_line = content.splitlines()[0].strip()
         if (
@@ -1122,49 +1212,134 @@ def _extract_recent_conversation_topic(history: list[dict[str, str]]) -> str | N
 
 _IMAGE_QUERY_RE = re.compile(r"\b(?:images?|photos?|pictures?|pics?|wallpapers?)\b", re.IGNORECASE)
 _ON_GOOGLE_RE = re.compile(r"\b(?:on|in)\s+google\b", re.IGNORECASE)
+_ON_YOUTUBE_RE = re.compile(r"\b(?:on|in)\s+youtube\b", re.IGNORECASE)
+_ON_AMAZON_RE = re.compile(r"\b(?:on|in)\s+amazon\b", re.IGNORECASE)
+_MAPS_QUERY_RE = re.compile(r"\b(?:google\s+maps|directions\s+to)\b", re.IGNORECASE)
+_STOCK_APP_OPEN_RE = re.compile(
+    r"\b(?:analyze\s+stocks?|stock\s+analyzer|stock\s+dashboard|stock\s+web\s*app|open\s+stocks?)\b",
+    re.IGNORECASE,
+)
+_KNOWN_SITE_URLS: dict[str, tuple[str, str]] = {
+    "youtube": ("YouTube", "https://www.youtube.com/"),
+    "reddit": ("Reddit", "https://www.reddit.com/"),
+    "github": ("GitHub", "https://github.com/"),
+    "amazon": ("Amazon", "https://www.amazon.com/"),
+    "gmail": ("Gmail", "https://mail.google.com/"),
+    "tradingview": ("TradingView", "https://www.tradingview.com/"),
+    "yahoo finance": ("Yahoo Finance", "https://finance.yahoo.com/"),
+    "linkedin": ("LinkedIn", "https://www.linkedin.com/"),
+    "netflix": ("Netflix", "https://www.netflix.com/"),
+    "spotify": ("Spotify", "https://open.spotify.com/"),
+    "stackoverflow": ("Stack Overflow", "https://stackoverflow.com/"),
+    "stack overflow": ("Stack Overflow", "https://stackoverflow.com/"),
+    "hacker news": ("Hacker News", "https://news.ycombinator.com/"),
+    "twitter": ("X / Twitter", "https://x.com/"),
+    "x.com": ("X / Twitter", "https://x.com/"),
+    "wikipedia": ("Wikipedia", "https://en.wikipedia.org/"),
+    "google": ("Google", "https://www.google.com/"),
+}
 
 
-def _build_direct_browser_search_url(clean_msg: str) -> dict[str, str] | None:
-    """Builds a Google Images / Google Search results URL for explicit image or on-Google browser asks."""
+def _clean_intent_subject(subject: str, strip_re: re.Pattern[str] | None = None) -> str:
+    s = subject
+    if strip_re is not None:
+        s = strip_re.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip(" ?.!,")
+    s = re.sub(r"^(?:(?:of|for|some|to|watch|play|buy|shop\s+for)\s+)+", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?:\s+(?:of|for|some))+$", "", s, flags=re.IGNORECASE).strip()
+    return s
+
+
+def _build_direct_browser_search_url(clean_msg: str, *, force_open: bool = False) -> dict[str, str] | None:
+    """Builds a direct destination/search URL for images, video, shopping, maps, known sites, or Google."""
     msg = (clean_msg or "").strip()
     if (
         not msg
-        or not wants_browser_open(msg)
+        or (not force_open and not wants_browser_open(msg))
         or _FLIGHT_GUARD_RE.search(msg)
         or _URL_RE.search(msg)
         or extract_noiro_stock_symbol(msg)
     ):
         return None
-    is_image = bool(_IMAGE_QUERY_RE.search(msg))
-    if not is_image and not _ON_GOOGLE_RE.search(msg):
-        return None
 
-    subject = clean_link_search_query(msg)
-    subject = _ON_GOOGLE_RE.sub(" ", subject)
-    subject = re.sub(r"\bgoogle\b", " ", subject, flags=re.IGNORECASE)
-    if is_image:
-        subject = _IMAGE_QUERY_RE.sub(" ", subject)
-    subject = re.sub(r"\s+", " ", subject).strip(" ?.!,")
-    subject = re.sub(r"^(?:(?:of|for|some)\s+)+", "", subject, flags=re.IGNORECASE)
-    subject = re.sub(r"(?:\s+(?:of|for|some))+$", "", subject, flags=re.IGNORECASE).strip()
-    if not subject or _DEICTIC_ONLY_RE.fullmatch(subject):
-        return None
-    if not any(tok not in _LINK_FILLER_TOKENS for tok in re.findall(r"[a-z0-9]+", subject.lower())):
-        return None
+    base_subject = clean_link_search_query(msg)
+    low_sub = base_subject.lower().strip()
 
-    if is_image:
+    # 1. Image intent -> Google Images
+    if _IMAGE_QUERY_RE.search(msg):
+        subject = _ON_GOOGLE_RE.sub(" ", base_subject)
+        subject = re.sub(r"\bgoogle\b", " ", subject, flags=re.IGNORECASE)
+        subject = _clean_intent_subject(subject, _IMAGE_QUERY_RE)
+        if subject and not _DEICTIC_ONLY_RE.fullmatch(subject) and any(
+            tok not in _LINK_FILLER_TOKENS for tok in re.findall(r"[a-z0-9]+", subject.lower())
+        ):
+            return {
+                "title": f"{subject.title()} — Google Images",
+                "url": f"https://www.google.com/search?tbm=isch&q={quote_plus(subject)}",
+                "domain": "google.com",
+                "snippet": f"Google Images search results for {subject}.",
+            }
+
+    # 2. Video / YouTube intent
+    if _ON_YOUTUBE_RE.search(msg) or re.match(r"^(?:watch|play)\b.*\byoutube\b", msg, re.IGNORECASE):
+        subject = _clean_intent_subject(base_subject, _ON_YOUTUBE_RE)
+        if subject and subject.lower() != "youtube" and not _DEICTIC_ONLY_RE.fullmatch(subject):
+            return {
+                "title": f"{subject} — YouTube",
+                "url": f"https://www.youtube.com/results?search_query={quote_plus(subject)}",
+                "domain": "youtube.com",
+                "snippet": f"YouTube search results for {subject}.",
+            }
+
+    # 3. Shopping / Amazon intent
+    if _ON_AMAZON_RE.search(msg) or re.match(r"^(?:buy|shop\s+for)\s+", msg, re.IGNORECASE):
+        subject = _clean_intent_subject(base_subject, _ON_AMAZON_RE)
+        if subject and subject.lower() != "amazon" and not _DEICTIC_ONLY_RE.fullmatch(subject):
+            return {
+                "title": f"{subject} — Amazon",
+                "url": f"https://www.amazon.com/s?k={quote_plus(subject)}",
+                "domain": "amazon.com",
+                "snippet": f"Amazon search results for {subject}.",
+            }
+
+    # 4. Maps / Directions intent
+    if _MAPS_QUERY_RE.search(msg):
+        subject = _clean_intent_subject(base_subject, _MAPS_QUERY_RE)
+        if subject and not _DEICTIC_ONLY_RE.fullmatch(subject):
+            return {
+                "title": f"{subject} — Google Maps",
+                "url": f"https://www.google.com/maps/search/?api=1&query={quote_plus(subject)}",
+                "domain": "google.com",
+                "snippet": f"Google Maps directions/search for {subject}.",
+            }
+
+    # 5. Direct known site homepage (e.g. "go to youtube", "open reddit")
+    if low_sub in _KNOWN_SITE_URLS:
+        site_title, site_url = _KNOWN_SITE_URLS[low_sub]
         return {
-            "title": f"{subject.title()} — Google Images",
-            "url": f"https://www.google.com/search?tbm=isch&q={quote_plus(subject)}",
-            "domain": "google.com",
-            "snippet": f"Google Images search results for {subject}.",
+            "title": site_title,
+            "url": site_url,
+            "domain": _extract_domain(site_url) or low_sub,
+            "snippet": f"Direct link to {site_title}.",
         }
-    return {
-        "title": f"{subject} — Google Search",
-        "url": f"https://www.google.com/search?q={quote_plus(subject)}",
-        "domain": "google.com",
-        "snippet": f"Google search results for {subject}.",
-    }
+
+    # 6. Explicit "on/in Google" web search
+    if _ON_GOOGLE_RE.search(msg):
+        subject = _clean_intent_subject(_ON_GOOGLE_RE.sub(" ", base_subject))
+        subject = re.sub(r"\bgoogle\b", " ", subject, flags=re.IGNORECASE).strip()
+        if (
+            subject
+            and not _DEICTIC_ONLY_RE.fullmatch(subject)
+            and any(tok not in _LINK_FILLER_TOKENS for tok in re.findall(r"[a-z0-9]+", subject.lower()))
+        ):
+            return {
+                "title": f"{subject} — Google Search",
+                "url": f"https://www.google.com/search?q={quote_plus(subject)}",
+                "domain": "google.com",
+                "snippet": f"Google search results for {subject}.",
+            }
+
+    return None
 
 
 def _recover_direct_search_from_history(history: list[dict[str, str]]) -> dict[str, str] | None:
@@ -1234,9 +1409,14 @@ def _is_ambiguous_followup_query(query: str, raw_msg: str) -> bool:
             return False
         if idx > 0 and tok[0].isupper() and len(tok) >= 3 and tok.upper() not in _STOCK_STOPWORDS:
             return False
+    short_stopwords = frozenset({
+        "the", "and", "for", "how", "can", "you", "are", "was", "not", "but",
+        "any", "all", "get", "put", "out", "one", "two", "its", "our", "has",
+        "had", "did", "too", "web", "who", "why", "way",
+    })
     concrete_tokens = [
-        tok for tok in re.findall(r"[a-z0-9]{4,}", low_q)
-        if tok not in _AMBIGUOUS_FOLLOWUP_FILLER
+        tok for tok in re.findall(r"[a-z0-9]{3,}", low_q)
+        if tok not in _AMBIGUOUS_FOLLOWUP_FILLER and tok not in short_stopwords
     ]
     if len(concrete_tokens) >= 2:
         return False
@@ -1380,6 +1560,7 @@ def _format_search_payload(
     opened_url: str | None = None,
     direct_link_requested: bool = False,
     desktop_mode: bool = False,
+    browser_open_requested: bool = False,
 ) -> str:
     today_str = datetime.now().strftime("%B %d, %Y")
     if desktop_mode:
@@ -1401,10 +1582,17 @@ def _format_search_payload(
     if opened_url:
         if desktop_mode:
             dom = _extract_domain(opened_url) or "the page"
-            instruction = (
-                f"Opened verified page ({dom}) in the user's browser.\n"
-                f"{instruction} Confirm concisely that it is pulled up without printing or reading any raw URL."
-            )
+            if browser_open_requested:
+                instruction = (
+                    f"Opened verified page ({dom}) in the user's browser.\n"
+                    "Desktop voice mode: you already opened the page in the user's browser. "
+                    "Confirm concisely in 1 short sentence without reading long instructions or any raw URL."
+                )
+            else:
+                instruction = (
+                    f"Opened verified page ({dom}) in the user's browser.\n"
+                    f"{instruction} Confirm concisely that it is pulled up without printing or reading any raw URL."
+                )
         else:
             instruction = (
                 f"Verified URL opened in the user's browser: {opened_url}\n"
@@ -1625,7 +1813,7 @@ def resolve_noiro_tool_context(
                     )
             return payload, f"link:{target_url}"
 
-    # Step A2: Stock analyzer
+    # Step A2: Stock analyzer (ticker or ticker-free web app open)
     stock_sym = extract_noiro_stock_symbol(clean_msg)
     if stock_sym:
         if on_status:
@@ -1633,6 +1821,18 @@ def resolve_noiro_tool_context(
         raw_analysis = stock_fn(stock_sym, launch_browser=launch_browser)
         _append_links(_build_stock_links(stock_sym))
         return _format_stock_payload(clean_msg, stock_sym, raw_analysis), f"stock:{stock_sym}"
+
+    if allow_open_browser and _STOCK_APP_OPEN_RE.search(clean_msg):
+        try:
+            from actions.stock_actions import open_dashboard as _open_stock_dashboard
+            _open_stock_dashboard()
+        except Exception:
+            pass
+        return (
+            f"User request: {clean_msg}\n\n"
+            "Opened the Stock Analyzer web app (http://localhost:8000) in the user's browser.\n\n"
+            "Desktop voice mode: confirm concisely in 1 short sentence without outputting raw URLs."
+        ), "stock_app:open"
 
     # Step A3: Live web search (grounded with recent subject on ambiguous follow-ups)
     subject = _extract_recent_subject(history)
@@ -1662,13 +1862,15 @@ def resolve_noiro_tool_context(
         is_followup = bool(subject and grounded_q != search_q)
         if on_status:
             on_status(f"Noiro searching live web for {grounded_q}...")
+        browser_open_wanted = wants_browser_open(clean_msg)
+        effective_scrape_top = False if (desktop_mode and browser_open_wanted) else scrape_top_search
         found_links: list[dict[str, str]] = []
         snippets = run_web_search(
             grounded_q,
             ddg_search_fn=ddg_search_fn,
             format_ddg_fn=format_ddg_fn,
             scrape_fn=scrape_fn,
-            scrape_top=scrape_top_search,
+            scrape_top=effective_scrape_top,
             links_out=found_links,
         )
         if is_followup and snippets == "No web results returned." and subject:
@@ -1679,12 +1881,22 @@ def resolve_noiro_tool_context(
                 ddg_search_fn=ddg_search_fn,
                 format_ddg_fn=format_ddg_fn,
                 scrape_fn=scrape_fn,
-                scrape_top=scrape_top_search,
+                scrape_top=effective_scrape_top,
                 links_out=found_links,
             )
             grounded_q = fallback_q
-        _append_links(found_links)
         opened_url = _maybe_open_url(found_links[0]["url"]) if found_links else None
+        if opened_url is None and browser_open_wanted and allow_open_browser:
+            fallback_url = f"https://www.google.com/search?q={quote_plus(grounded_q)}"
+            opened_url = _maybe_open_url(fallback_url)
+            if opened_url:
+                found_links.append({
+                    "title": f"{grounded_q} — Google Search",
+                    "url": fallback_url,
+                    "domain": "google.com",
+                    "snippet": "",
+                })
+        _append_links(found_links)
         return (
             _format_search_payload(
                 grounded_q,
@@ -1693,6 +1905,7 @@ def resolve_noiro_tool_context(
                 opened_url=opened_url,
                 direct_link_requested=wants_direct_link(clean_msg),
                 desktop_mode=desktop_mode,
+                browser_open_requested=browser_open_wanted,
             ),
             f"search:{grounded_q}",
         )

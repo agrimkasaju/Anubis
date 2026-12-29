@@ -77,8 +77,22 @@ def _ddg_search(query: str, max_results: int = 6) -> list[dict]:
                 })
         return found
 
+    def _has_http_url(items: list[dict]) -> bool:
+        return any(
+            str(it.get("url") or "").strip().lower().startswith(("http://", "https://"))
+            for it in items
+        )
+
+    def _filter_http_if_any(items: list[dict]) -> list[dict]:
+        http_only = [
+            it for it in items
+            if str(it.get("url") or "").strip().lower().startswith(("http://", "https://"))
+        ]
+        return http_only if http_only else items
+
     results: list[dict] = []
-    for backend in (None, "html", "lite"):
+    fallback_non_http: list[dict] = []
+    for backend in (None, "html", "lite", "yahoo", "bing"):
         try:
             results = _execute_search(query, backend=backend)
         except Exception as e:
@@ -86,7 +100,13 @@ def _ddg_search(query: str, max_results: int = 6) -> list[dict]:
             print(f"[WebSearch] DDG search ({label}) for {query!r} failed: {e}")
             results = []
         if results:
-            return results
+            if _has_http_url(results):
+                return _filter_http_if_any(results)
+            if not fallback_non_http:
+                fallback_non_http = results
+
+    if fallback_non_http:
+        return fallback_non_http
 
     simplified = re.sub(r'["\':?!@#$%^&*()]', ' ', query).strip()
     simplified = " ".join(simplified.split()[:8])
@@ -149,6 +169,8 @@ def web_search(
 ) -> str:
     global _LAST_WEB_RESULTS
     from core.noiro_tools import (
+        _build_direct_browser_search_url,
+        _filter_and_rank_search_results,
         clean_link_search_query,
         extract_links_from_search_results,
         match_recent_link,
@@ -207,6 +229,20 @@ def web_search(
                 return f"I couldn't open the browser automatically ({reason}), sir."
 
     search_q = cleaned_open_q if (want_open and cleaned_open_q) else query
+
+    if want_open:
+        direct = _build_direct_browser_search_url(query, force_open=True)
+        if direct is None and search_q and search_q != query:
+            direct = _build_direct_browser_search_url(search_q, force_open=True)
+        if direct is not None:
+            ok, err_reason = open_public_url_in_browser(direct["url"])
+            _LAST_WEB_RESULTS = [direct]
+            if player:
+                player.write_log(f"[Search] Opened {direct['title']}")
+            if ok:
+                return f"Opened {direct['title']} in your browser, sir."
+            return f"I couldn't open the browser automatically ({err_reason}), sir."
+
     if player:
         player.write_log(f"[Search] {search_q or ', '.join(items)}")
 
@@ -216,7 +252,7 @@ def web_search(
     search_snippets = ""
     extracted_links: list[dict[str, str]] = []
     try:
-        results = _ddg_search(search_q, max_results=5)
+        results = _filter_and_rank_search_results(search_q, _ddg_search(search_q, max_results=5))
         search_snippets = _format_ddg(search_q, results)
         extracted_links = extract_links_from_search_results(results, max_links=5)
         if extracted_links:

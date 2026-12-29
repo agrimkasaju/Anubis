@@ -47,15 +47,14 @@ def open_dashboard() -> bool:
     _last_opened_timestamp = now
 
     ensure_dashboard_running()
-    try:
-        if shutil.which("xdg-open"):
-            subprocess.Popen(["xdg-open", DASHBOARD_OPEN_URL], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            webbrowser.open(DASHBOARD_OPEN_URL)
-        return True
-    except Exception as e:
-        print(f"[AIJobSearch] ❌ Failed to open browser: {e}")
-        return False
+    from core.noiro_tools import open_url_in_native_browser
+
+    ok, reason = open_url_in_native_browser(
+        DASHBOARD_OPEN_URL, allow_local=True, dedupe_sec=4.0
+    )
+    if not ok:
+        print(f"[AIJobSearch] ❌ Failed to open browser: {reason}")
+    return ok
 
 
 def ai_job_search_action(parameters: dict = None, player=None, speak=None) -> str:

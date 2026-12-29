@@ -378,8 +378,9 @@ TOOL_DECLARATIONS = [
     {
         "name": "browser_control",
         "description": (
-            "Controls the web browser. Use for: opening websites, searching the web, "
-            "clicking elements, filling forms, scrolling, any web-based task."
+            "Automates in-page DOM interactions (clicking buttons, filling forms, scrolling, reading elements). "
+            "Do NOT use this just to open a website, show images, search the web, or open the Stock Analyzer — "
+            "use web_search(open_browser=True) or get_stock_analysis instead."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -695,8 +696,9 @@ TOOL_DECLARATIONS = [
         "name": "shutdown_orion",
         "description": (
             "Shuts down the assistant completely. "
-            "Call this when the user expresses intent to end the conversation, "
-            "close the assistant, say goodbye, or stop Orion. "
+            "Call this ONLY when the user explicitly asks to exit, quit, close, or shut down the assistant "
+            "(e.g. 'shut down Orion', 'exit', 'quit', 'goodbye'). "
+            "NEVER call this when the user says 'stop', 'pause', 'hold on', or interrupts your speech. "
             "The user can say this in ANY language."
         ),
         "parameters": {
@@ -792,13 +794,17 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "get_stock_analysis",
-        "description": "Fetches real-time price, financial metrics, analyst recommendations, and top news for a stock ticker using yfinance.",
+        "description": (
+            "Fetches real-time price, financial metrics, analyst recommendations, and top news for a stock ticker "
+            "using yfinance and opens the Stock Analyzer web app (http://localhost:8000). "
+            "Call with symbol='' (empty) when the user says 'let's go analyze stocks' or 'open stock analyzer' without a ticker."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "symbol": {"type": "STRING", "description": "Stock ticker symbol, e.g. AAPL"}
+                "symbol": {"type": "STRING", "description": "Stock ticker symbol (e.g. AAPL), or empty string to open the Stock Analyzer web app"}
             },
-            "required": ["symbol"]
+            "required": []
         }
     },
     {
@@ -955,8 +961,14 @@ class JarvisLive:
         if hasattr(self.ui, "on_persona_toggle"):
             self.ui.on_persona_toggle = self.toggle_persona
         if hasattr(self.ui, "on_interrupt"):
-            self.ui.on_interrupt = self.interrupt_noiro
+            self.ui.on_interrupt = self.interrupt_active
+        self._orion_playback_abort = threading.Event()
+        self._orion_playback_rms: float = 0.0
+        self._last_orion_interrupt_ts: float = 0.0
+        self._last_orion_user_transcript: str = ""
         noiro_voice.set_audio_level_callback(self._emit_audio_level)
+        from core.loop_guard import ToolLoopGuard
+        self._tool_loop_guard = ToolLoopGuard()
         if hasattr(self.ui, "_win"):
             win = self.ui._win
             self._capture_desired = bool(win.isVisible() and not win.isMinimized() and not self.ui.muted)
@@ -1662,32 +1674,82 @@ class JarvisLive:
         """Write 24 kHz int16 mono PCM in ~25 ms sub-chunks while emitting 3-band speech levels."""
         sub_bytes = 1200  # 600 samples * 2 bytes = 25 ms at 24 kHz
         n = len(pcm_bytes)
-        if n <= sub_bytes:
-            if n >= 2:
-                arr = np.frombuffer(pcm_bytes[: n - (n % 2)], dtype=np.int16)
-                self._emit_audio_level(*analyze_audio_frame(arr, RECEIVE_SAMPLE_RATE))
-            stream.write(pcm_bytes)
-            return
-        for pos in range(0, n, sub_bytes):
-            sub = pcm_bytes[pos : pos + sub_bytes]
-            usable = len(sub) - (len(sub) % 2)
-            if usable >= 2:
-                arr = np.frombuffer(sub[:usable], dtype=np.int16)
-                self._emit_audio_level(*analyze_audio_frame(arr, RECEIVE_SAMPLE_RATE))
-            stream.write(sub)
+        try:
+            if n <= sub_bytes:
+                if self._orion_playback_abort.is_set():
+                    return
+                if n >= 2:
+                    arr = np.frombuffer(pcm_bytes[: n - (n % 2)], dtype=np.int16)
+                    lv, lo, mi, hi = analyze_audio_frame(arr, RECEIVE_SAMPLE_RATE)
+                    self._orion_playback_rms = float(lv)
+                    self._emit_audio_level(lv, lo, mi, hi)
+                try:
+                    stream.write(pcm_bytes)
+                except Exception:
+                    if self._orion_playback_abort.is_set():
+                        return
+                    raise
+                return
+            for pos in range(0, n, sub_bytes):
+                if self._orion_playback_abort.is_set():
+                    break
+                sub = pcm_bytes[pos : pos + sub_bytes]
+                usable = len(sub) - (len(sub) % 2)
+                if usable >= 2:
+                    arr = np.frombuffer(sub[:usable], dtype=np.int16)
+                    lv, lo, mi, hi = analyze_audio_frame(arr, RECEIVE_SAMPLE_RATE)
+                    self._orion_playback_rms = float(lv)
+                    self._emit_audio_level(lv, lo, mi, hi)
+                try:
+                    stream.write(sub)
+                except Exception:
+                    if self._orion_playback_abort.is_set():
+                        break
+                    raise
+        finally:
+            self._orion_playback_rms = 0.0
 
-    def stop_speaking(self):
-        """Immediately drains incoming audio and silences speech."""
-        noiro_voice.stop()
+    def interrupt_orion(self) -> None:
+        """Immediately halts Orion audio playback and un-gates the mic for user barge-in."""
+        self._last_orion_interrupt_ts = time.monotonic()
+        self._orion_playback_abort.set()
         if self.audio_in_queue:
             while not self.audio_in_queue.empty():
                 try:
                     self.audio_in_queue.get_nowait()
                 except Exception:
                     break
+        stream = getattr(self, "_out_stream", None)
+        if stream is not None:
+            try:
+                if hasattr(stream, "abort"):
+                    stream.abort()
+                else:
+                    stream.stop()
+            except Exception:
+                pass
+        self._orion_playback_rms = 0.0
+        self._mic_unmute_after = 0.0
         self._emit_audio_level(0.0, 0.0, 0.0, 0.0)
         self.set_speaking(False)
         self.set_thinking(False)
+        try:
+            from actions.computer_settings import cancel_pending_dangerous_action
+            cancel_pending_dangerous_action()
+        except Exception:
+            pass
+
+    def interrupt_active(self) -> None:
+        """Interrupts whichever persona (Noiro or Orion) is currently speaking."""
+        if self._active_persona == "noiro":
+            self.interrupt_noiro()
+        else:
+            self.interrupt_orion()
+
+    def stop_speaking(self):
+        """Immediately drains incoming audio and silences speech."""
+        noiro_voice.stop()
+        self.interrupt_orion()
 
     def speak_error(self, tool_name: str, error: str):
         short = str(error)[:120]
@@ -1810,6 +1872,11 @@ class JarvisLive:
         }
         if use_affective:
             cfg_kwargs["enable_affective_dialog"] = True
+        if hasattr(types, "RealtimeInputConfig") and hasattr(types, "ActivityHandling"):
+            cfg_kwargs["realtime_input_config"] = types.RealtimeInputConfig(
+                activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+                automatic_activity_detection=types.AutomaticActivityDetection(disabled=False),
+            )
 
         return types.LiveConnectConfig(**cfg_kwargs)
 
@@ -1871,6 +1938,15 @@ class JarvisLive:
 
         print(f"[ORION] 🔧 {name}  {args}")
         self.ui.set_state("THINKING")
+        if name in ("open_app", "browser_control", "web_search", "ai_job_search", "get_stock_analysis"):
+            guard = getattr(self, "_tool_loop_guard", None)
+            if guard is not None:
+                loop_msg = guard.check(name, args)
+                if loop_msg is not None:
+                    print(f"[ORION] 🛑 {loop_msg}")
+                    return types.FunctionResponse(
+                        id=fc.id, name=name, response={"result": loop_msg}
+                    )
         if name == "get_memory":
             res = get_memory(
                 category=args.get("category", ""),
@@ -2203,6 +2279,28 @@ class JarvisLive:
                 target = str(args.get("persona") or "orion").strip().lower()
                 result = await loop.run_in_executor(None, lambda: self.set_persona(target))
             elif name == "shutdown_orion":
+                last_txt = (getattr(self, "_last_orion_user_transcript", "") or "").strip()
+                recent_interrupt = (time.monotonic() - getattr(self, "_last_orion_interrupt_ts", 0.0)) < 4.0
+                explicit_exit = bool(
+                    re.search(
+                        r"\b(?:shut\s*down|exit|quit|close\s+(?:orion|yourself|the\s+assistant)|terminate|good\s*bye|bye)\b",
+                        last_txt,
+                        re.IGNORECASE,
+                    )
+                )
+                if is_noiro_stop_command(last_txt) or (recent_interrupt and not explicit_exit):
+                    print(f"[ORION] 🛡️ Blocked shutdown_orion on speech interrupt ({last_txt!r})")
+                    self.interrupt_orion()
+                    return types.FunctionResponse(
+                        id=fc.id,
+                        name=name,
+                        response={
+                            "result": (
+                                "Speech interrupted only; staying online. "
+                                "Do NOT call shutdown_orion for 'stop' — only for explicit exit/shutdown requests."
+                            )
+                        },
+                    )
                 if getattr(self, '_is_shutting_down', False):
                     return types.FunctionResponse(id=fc.id, name=name, response={"result": "already shutting down"})
                 self._is_shutting_down = True
@@ -2289,11 +2387,12 @@ class JarvisLive:
             is_noiro = self._active_persona == "noiro"
             want_noiro_barge = is_noiro and is_speaking and self._noiro_voice_barge_in
             noiro_listen_ok = is_noiro and (want_noiro_barge or (not is_speaking and not unmute_cooldown))
+            orion_barge_ok = (not is_noiro) and is_speaking and bool(self.out_queue)
             need_process = (
                 not self.ui.muted
                 and ui_visible
                 and self._capture_desired
-                and (noiro_listen_ok or (not is_noiro and not busy and self.out_queue))
+                and (noiro_listen_ok or orion_barge_ok or (not is_noiro and not busy and self.out_queue))
             )
 
             if need_process:
@@ -2301,8 +2400,7 @@ class JarvisLive:
                 if hp_zi is None:
                     hp_zi = dsp.lfilter_zi(hp_b, hp_a) * float(np.mean(chunk_f))
                 filtered, hp_zi = dsp.lfilter(hp_b, hp_a, chunk_f, zi=hp_zi)
-                # Boost weak signal by 2.5x while soft-limiting loud peaks to preserve crisp stop/consonants
-                boosted = _boost_and_soft_limit_mic(filtered)
+                boosted = _boost_and_soft_limit_mic(filtered, gain=1.25)
                 if is_noiro:
                     if is_speaking:
                         if self._noiro_vad.process_playback_frame(
@@ -2319,6 +2417,19 @@ class JarvisLive:
                                 args=(utterance,),
                                 daemon=True,
                             ).start()
+                elif is_speaking:
+                    if self._noiro_vad.process_playback_frame(
+                        boosted,
+                        playback_rms=self._orion_playback_rms,
+                        aec_active=self._aec_active,
+                    ):
+                        barge_chunks = self._noiro_vad.pop_active_chunks()
+                        self.interrupt_orion()
+                        for b_chunk in barge_chunks:
+                            loop.call_soon_threadsafe(
+                                _enqueue,
+                                {"data": b_chunk.tobytes(), "mime_type": f"audio/pcm;rate={SEND_SAMPLE_RATE}"},
+                            )
                 else:
                     data = boosted.tobytes()
                     loop.call_soon_threadsafe(
@@ -2452,10 +2563,14 @@ class JarvisLive:
                     self._last_active_time = time.time()
 
                     if response.data:
+                        was_speaking = self._is_speaking
+                        self._orion_playback_abort.clear()
                         self._spoke_before_tool_call = True
                         self._turn_complete = False
                         self.set_speaking(True)
                         self.set_thinking(False)
+                        if not was_speaking:
+                            self._noiro_vad.begin_playback_barge_in()
                         self.audio_in_queue.put_nowait(response.data)
 
                     if response.server_content:
@@ -2463,19 +2578,7 @@ class JarvisLive:
 
                         if getattr(sc, 'interrupted', False):
                             print("[ORION] ⚡ Speech interrupted by server VAD")
-                            while not self.audio_in_queue.empty():
-                                try:
-                                    self.audio_in_queue.get_nowait()
-                                except Exception:
-                                    break
-                            self._mic_unmute_after = 0.0
-                            self.set_speaking(False)
-                            self.set_thinking(False)
-                            try:
-                                from actions.computer_settings import cancel_pending_dangerous_action
-                                cancel_pending_dangerous_action()
-                            except Exception:
-                                pass
+                            self.interrupt_orion()
 
                         model_turn = getattr(sc, 'model_turn', None)
                         if model_turn and getattr(model_turn, 'parts', None) and not response.data:
@@ -2494,6 +2597,7 @@ class JarvisLive:
                             txt = sc.input_transcription.text.strip()
                             if txt:
                                 in_buf.append(txt)
+                                self._last_orion_user_transcript = " ".join(in_buf).strip()
 
                         if sc.turn_complete:
                             self._turn_complete = True
@@ -2601,18 +2705,29 @@ class JarvisLive:
                             dtype="int16",
                             blocksize=CHUNK_SIZE,
                         )
-                if not self._out_stream.active:
-                    self._out_stream.start()
-
+                if self._orion_playback_abort.is_set():
+                    continue
                 self.set_speaking(True)
                 self._is_playing_chunk = True
                 try:
+                    if not self._out_stream.active:
+                        self._out_stream.start()
                     await asyncio.to_thread(self._write_pcm_with_metering, self._out_stream, chunk)
+                except Exception as write_exc:
+                    if self._orion_playback_abort.is_set():
+                        continue
+                    print(f"[ORION] ⚠️ Output stream write error ({write_exc}); resetting stream")
+                    try:
+                        self._out_stream.close()
+                    except Exception:
+                        pass
+                    self._out_stream = None
+                    continue
                 finally:
                     self._is_playing_chunk = False
 
-                if self.audio_in_queue.empty() and self._turn_complete:
-                    self._mic_unmute_after = time.monotonic() + 0.45
+                if self.audio_in_queue.empty() and self._turn_complete and not self._orion_playback_abort.is_set():
+                    self._mic_unmute_after = time.monotonic() + (0.0 if self._aec_active else 0.35)
                     self._emit_audio_level(0.0, 0.0, 0.0, 0.0)
                     self.set_speaking(False)
                     self.set_thinking(False)

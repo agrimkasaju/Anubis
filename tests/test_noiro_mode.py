@@ -1076,7 +1076,7 @@ def test_noiro_aec_provisioning_and_default_preservation(monkeypatch: pytest.Mon
             if state["stale_mod"]:
                 return SimpleNamespace(
                     returncode=0,
-                    stdout=f"99\tmodule-echo-cancel\tsink_name={noiro_aec.AEC_SINK_NAME} aec_args=noise_suppression=1\n",
+                    stdout=f"99\tmodule-echo-cancel\tsink_name={noiro_aec.AEC_SINK_NAME} aec_args=noise_suppression=0\n",
                     stderr="",
                 )
             if state["loaded"]:
@@ -1138,7 +1138,7 @@ def test_noiro_aec_provisioning_and_default_preservation(monkeypatch: pytest.Mon
     assert ["set-default-sink", "orig_sink"] in state["calls"]
     assert ["set-default-source", "orig_source"] in state["calls"]
 
-    # Stale module args (e.g. noise_suppression=1) must be unloaded and reloaded with current AEC_ARGS
+    # Stale module args (e.g. noise_suppression=0) must be unloaded and reloaded with current AEC_ARGS
     state["stale_mod"] = True
     state["loaded"] = False
     state["calls"].clear()
@@ -1159,7 +1159,7 @@ def test_noiro_vad_default_hangover_preserves_mid_sentence_pause(monkeypatch: py
 
     monkeypatch.delenv("NOIRO_VAD_HANGOVER_MS", raising=False)
     vad = NoiroVoiceVAD(pre_roll_frames=2, min_utterance_samples=4096, use_silero=False)
-    assert vad.hangover_frames == 23
+    assert vad.hangover_frames == 14
 
     t = np.arange(1024, dtype=np.float32) / 16000.0
     speech = (1500.0 * np.sin(2.0 * np.pi * 300.0 * t)).astype(np.int16)
@@ -1167,23 +1167,23 @@ def test_noiro_vad_default_hangover_preserves_mid_sentence_pause(monkeypatch: py
 
     for _ in range(4):
         assert vad.process_frame(speech) is None
-    # Mid-sentence ~768ms pause (12 frames) must keep accumulating
-    for _ in range(12):
+    # Mid-sentence ~640ms pause (10 frames) must keep accumulating
+    for _ in range(10):
         assert vad.process_frame(quiet) is None
     assert vad._in_speech is True
 
-    # Resume talking, then complete full 23-frame silence hangover
+    # Resume talking, then complete full 14-frame silence hangover
     for _ in range(3):
         assert vad.process_frame(speech) is None
 
     emitted = None
-    for _ in range(24):
+    for _ in range(15):
         res = vad.process_frame(quiet)
         if res is not None:
             emitted = res
             break
     assert emitted is not None
-    assert len(emitted) >= 20 * 1024
+    assert len(emitted) >= 18 * 1024
 
 
 def test_noiro_stt_filters_low_confidence_or_non_speech_even_when_boosted(monkeypatch: pytest.MonkeyPatch) -> None:

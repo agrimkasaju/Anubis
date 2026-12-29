@@ -119,6 +119,10 @@ _NOIRO_STOP_EXACT = frozenset({
     "nevermind",
     "never mind",
     "enough",
+    "mute",
+    "mute yourself",
+    "be quiet",
+    "silence",
 })
 
 
@@ -127,12 +131,13 @@ _NOIRO_STOP_NEG_RE = re.compile(
 )
 _NOIRO_STOP_CMD_RE = re.compile(
     r"^(?:hey\s+|ok(?:ay)?\s+|no\s+|noiro\s+|wait\s+|please\s+|just\s+|and\s+|let'?s\s+(?:go\s+and\s+)?)*?"
-    r"(?:stop(?:\s+(?:it|talking|speaking|now|please))?|shut\s+up|be\s+quiet|quiet|hold\s+(?:on|up)|"
+    r"(?:stop(?:\s+(?:it|talking|speaking|now|please))?|shut\s+up|be\s+quiet|quiet|mute(?:\s+yourself)?|hold\s+(?:on|up)|"
     r"wait(?:\s+a\s+(?:sec|second|minute))?|one\s+(?:sec|second)|pause|"
     r"cancel|never\s*mind|enough|silence)(?:\s+(?:noiro|please|now))?$"
 )
 _NOIRO_STOP_TAIL_RE = re.compile(
-    r"\b(?:and\s+stop|stop\s+talking|stop\s+speaking|stop\s+it|shut\s+up|be\s+quiet|hold\s+(?:on|up)|"
+    r"\b(?:and\s+stop|okay\s+stop|ok\s+stop|please\s+stop|just\s+stop|stop\s+talking|stop\s+speaking|stop\s+it|"
+    r"shut\s+up|be\s+quiet|mute\s+yourself|hold\s+(?:on|up)|"
     r"wait\s+a\s+(?:sec|second|minute)|one\s+(?:sec|second))$"
 )
 
@@ -151,12 +156,16 @@ def is_noiro_stop_command(text: str, *, from_barge_in: bool = False) -> bool:
         return False
     if norm in _NOIRO_STOP_EXACT:
         return True
-    words = norm.split()
-    if not (1 <= len(words) <= 5):
-        return False
     if _NOIRO_STOP_NEG_RE.search(norm):
         return False
-    if _NOIRO_STOP_CMD_RE.match(norm) or _NOIRO_STOP_TAIL_RE.search(norm):
+    words = norm.split()
+    if len(words) <= 12 and (
+        re.fullmatch(r"(?:no\s+){2,}no", norm) or _NOIRO_STOP_TAIL_RE.search(norm)
+    ):
+        return True
+    if not (1 <= len(words) <= 5):
+        return False
+    if _NOIRO_STOP_CMD_RE.match(norm):
         return True
     if (
         from_barge_in

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 AEC_SINK_NAME = "anubis_aec_sink"
 AEC_SOURCE_NAME = "anubis_aec_source"
-AEC_ARGS = "analog_gain_control=0 digital_gain_control=0 noise_suppression=0 high_pass_filter=1"
+AEC_ARGS = "analog_gain_control=0 digital_gain_control=0 noise_suppression=1 high_pass_filter=1"
 
 
 @dataclass(frozen=True)

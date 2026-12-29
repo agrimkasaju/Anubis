@@ -7,21 +7,14 @@ import webbrowser
 import requests
 
 def open_dashboard():
-    """Reliably opens the stock dashboard on Linux (Pop!_OS) desktop."""
-    url = STOCK_SERVER_URL
-    try:
-        # Check if running in Linux with xdg-open available
-        if shutil.which("xdg-open"):
-            subprocess.Popen(
-                ["xdg-open", url],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                preexec_fn=os.setpgrp  # Detach process so it doesn't block Orion
-            )
-        else:
-            webbrowser.open(url)
-    except Exception as e:
-        print(f"[StockAction] ⚠️ Failed to auto-launch browser: {e}")
+    """Reliably opens the stock dashboard in native Vivaldi (or OS browser)."""
+    from core.noiro_tools import open_url_in_native_browser
+
+    ok, reason = open_url_in_native_browser(
+        STOCK_SERVER_URL, allow_local=True, dedupe_sec=5.0
+    )
+    if not ok:
+        print(f"[StockAction] ⚠️ Failed to auto-launch browser: {reason}")
 
 import time
 
@@ -119,11 +112,17 @@ def fetch_stock_analysis_data(symbol: str, launch_browser: bool = False) -> tupl
         return None, f"An unexpected error occurred: {str(e)}"
 
 
-def get_stock_analysis(symbol: str, launch_browser: bool = True) -> str:
+def get_stock_analysis(symbol: str = "", launch_browser: bool = True) -> str:
     """
     Calls the Docker microservice, optionally launches the web dashboard,
     and returns the spoken analysis back to Orion.
+    When called with an empty symbol and launch_browser=True, opens the Stock Analyzer web app.
     """
+    if not (symbol or "").strip() and launch_browser:
+        ensure_llm_connected()
+        open_dashboard()
+        return "Opened the Stock Analyzer web app in your browser, sir. Let me know which ticker you'd like to analyze."
+
     data, err = fetch_stock_analysis_data(symbol, launch_browser=launch_browser)
     if err is not None or data is None:
         return err or "An unexpected error occurred: empty stock analyzer response."

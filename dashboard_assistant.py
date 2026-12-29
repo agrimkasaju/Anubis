@@ -1428,7 +1428,9 @@ def _handle_weather_or_web(message: str, session_id: str | None = None) -> dict[
             }
 
     clean_q = (clean_link_search_query(message) if direct_req else message).strip() or message.strip()
-    results = _ddg_search(clean_q, max_results=5)
+    from core.noiro_tools import _filter_and_rank_search_results
+
+    results = _filter_and_rank_search_results(clean_q, _ddg_search(clean_q, max_results=5))
     search_snippets = _format_ddg(clean_q, results)
     links = extract_links_from_search_results(results, max_links=5)
     if session_id and links:

@@ -228,6 +228,10 @@ class _BrowserThread:
             "--disable-setuid-sandbox",
             "--disable-blink-features=AutomationControlled",
         ]
+        if platform.system() == "Linux":
+            isolated_profile = Path.home() / ".cache" / "anubis_playwright_vivaldi"
+            isolated_profile.mkdir(parents=True, exist_ok=True)
+            chromium_args.append(f"--user-data-dir={isolated_profile}")
 
         launch_kwargs = {"headless": False}
         if self._engine_name == "chromium":
@@ -291,10 +295,12 @@ class _BrowserThread:
             return f"Navigation error: {e}"
 
     async def _search(self, query: str, engine: str = "duckduckgo") -> str:
+        from urllib.parse import quote_plus
+        q = quote_plus(query or "")
         engines = {
-            "google":     f"https://www.google.com/search?q={query.replace(' ', '+')}",
-            "bing":       f"https://www.bing.com/search?q={query.replace(' ', '+')}",
-            "duckduckgo": f"https://duckduckgo.com/?q={query.replace(' ', '+')}",
+            "google":     f"https://www.google.com/search?q={q}",
+            "bing":       f"https://www.bing.com/search?q={q}",
+            "duckduckgo": f"https://duckduckgo.com/?q={q}",
         }
         # Fallback to duckduckgo if an unknown engine is passed
         url = engines.get(engine.lower(), engines["duckduckgo"])
