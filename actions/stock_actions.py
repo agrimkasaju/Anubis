@@ -95,7 +95,7 @@ def fetch_stock_analysis_data(symbol: str, launch_browser: bool = False) -> tupl
 
     # 3. Query the Docker microservice
     try:
-        response = requests.get(f"{STOCK_SERVER_URL}/analyze/{ticker}", timeout=120)
+        response = requests.get(f"{STOCK_SERVER_URL}/analyze/{ticker}", timeout=150)
         if response.status_code == 200:
             return response.json(), None
         if "currentTradingPeriod" in response.text or "not found" in response.text.lower():

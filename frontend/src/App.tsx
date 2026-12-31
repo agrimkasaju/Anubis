@@ -4,7 +4,7 @@ import { JobBridgeCard } from './components/JobBridgeCard';
 import { JobPipelineCard } from './components/JobPipelineCard';
 import { JobHistoryCard } from './components/JobHistoryCard';
 import { OrionAssistantPanel } from './components/OrionAssistantPanel';
-import { StockIntelligenceCard } from './components/StockIntelligenceCard';
+import { StockIntelligenceCard, StockSyncEvent } from './components/StockIntelligenceCard';
 import { SystemStatusCard } from './components/SystemStatusCard';
 import { AuthModal } from './components/AuthModal';
 import { initAuthToken, getStoredToken } from './utils/auth';
@@ -18,6 +18,7 @@ export const App: React.FC = () => {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isBridgeLoading, setIsBridgeLoading] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [stockSyncEvent, setStockSyncEvent] = useState<StockSyncEvent>({ seq: 0 });
   const [systemMeta, setSystemMeta] = useState<SystemMeta>({
     tailscaleAddr: '',
     remoteLlmHost: '',
@@ -83,18 +84,27 @@ export const App: React.FC = () => {
     return () => clearInterval(interval);
   }, [refreshFeeds, token, pendingBridge?.status, pendingBridge?.stage, pipelineStatus?.running]);
 
+  const handleManualRefresh = useCallback(() => {
+    void refreshFeeds();
+    setStockSyncEvent((prev) => ({ seq: prev.seq + 1 }));
+  }, [refreshFeeds]);
+
+  const handleStockUpdated = useCallback((symbol?: string) => {
+    setStockSyncEvent((prev) => ({ seq: prev.seq + 1, symbol }));
+  }, []);
+
   const handleAuthSuccess = () => {
     const updatedToken = getStoredToken();
     setToken(updatedToken);
     setSystemMeta((prev) => ({ ...prev, isAuthed: Boolean(updatedToken) }));
-    refreshFeeds();
+    handleManualRefresh();
   };
 
   return (
     <div className="min-h-screen flex flex-col bg-[#06090F] selection:bg-cyan-500 selection:text-black">
       {/* Top HUD Header */}
       <NexusHeader
-        onRefresh={refreshFeeds}
+        onRefresh={handleManualRefresh}
         isRefreshing={isRefreshing}
         isAuthed={Boolean(token)}
         onOpenAuth={() => setAuthModalOpen(true)}
@@ -122,9 +132,12 @@ export const App: React.FC = () => {
 
         {/* Right Column (5 cols on desktop): Orion Assistant (top), Stock Intelligence & Telemetry */}
         <div className="lg:col-span-5 flex flex-col space-y-5 lg:space-y-6">
-          <OrionAssistantPanel isAuthed={Boolean(token)} />
+          <OrionAssistantPanel
+            isAuthed={Boolean(token)}
+            onStockUpdated={handleStockUpdated}
+          />
 
-          <StockIntelligenceCard />
+          <StockIntelligenceCard stockSyncEvent={stockSyncEvent} />
 
           <SystemStatusCard meta={systemMeta} />
         </div>

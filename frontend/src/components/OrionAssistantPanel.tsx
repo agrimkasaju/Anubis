@@ -124,9 +124,54 @@ function getSessionId(): string {
 
 interface OrionAssistantPanelProps {
   isAuthed?: boolean;
+  onStockUpdated?: (symbol?: string) => void;
 }
 
-export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuthed = true }) => {
+function extractStockSymbolFromResponse(
+  res: AssistantChatResponse,
+  lastUserMessage: string
+): { isStock: boolean; symbol?: string } {
+  const trimmedUser = lastUserMessage.trim();
+  const cmdMatch = /^\/stock\s+\$?([A-Za-z0-9.\-]{1,12})/i.exec(trimmedUser);
+  const isStockCard =
+    res.card?.type === 'web_links' &&
+    (Boolean(res.card.query && /\bstock\b/i.test(res.card.query)) ||
+      res.card.links.some(
+        (l) => /tradingview\.com\/symbols\//i.test(l.url) || /finance\.yahoo\.com\/quote\//i.test(l.url)
+      ));
+
+  if (!isStockCard && !(cmdMatch && res.assistant_state === 'success')) {
+    return { isStock: false };
+  }
+
+  let symbol: string | undefined;
+  if (res.card?.type === 'web_links') {
+    if (res.card.query) {
+      const qMatch = /^([A-Za-z0-9.\-]{1,12})\s+stock$/i.exec(res.card.query.trim());
+      if (qMatch) symbol = qMatch[1].toUpperCase();
+    }
+    if (!symbol) {
+      for (const link of res.card.links) {
+        const urlMatch = /(?:tradingview\.com\/symbols|finance\.yahoo\.com\/quote)\/([A-Za-z0-9.\-]{1,12})/i.exec(
+          link.url
+        );
+        if (urlMatch) {
+          symbol = urlMatch[1].toUpperCase();
+          break;
+        }
+      }
+    }
+  }
+  if (!symbol && cmdMatch) {
+    symbol = cmdMatch[1].toUpperCase();
+  }
+  return { isStock: true, symbol };
+}
+
+export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({
+  isAuthed = true,
+  onStockUpdated,
+}) => {
   const [sessionId] = useState<string>(getSessionId);
   const [persona, setPersona] = useState<AssistantPersona>('orion');
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
@@ -144,6 +189,7 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
+  const lastUserMessageRef = useRef('');
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const activeAudioUrlRef = useRef<string | null>(null);
 
@@ -226,6 +272,14 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
     };
     setMessages((prev) => [...prev, msg]);
     refreshCapabilities();
+    const lastUserMessage = lastUserMessageRef.current;
+    lastUserMessageRef.current = '';
+    if (nextOrb !== 'error') {
+      const stockInfo = extractStockSymbolFromResponse(res, lastUserMessage);
+      if (stockInfo.isStock) {
+        onStockUpdated?.(stockInfo.symbol);
+      }
+    }
     if (respPersona === 'noiro' && nextOrb !== 'error' && noiroVoiceEnabled && res.message) {
       void playNoiroAudio(res.message, res.mood);
     }
@@ -280,6 +334,7 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
     if (isBusy) return;
 
     const userText = (opts.userLabel || opts.message || '').trim();
+    lastUserMessageRef.current = (opts.message || opts.userLabel || '').trim();
     if (userText) {
       setMessages((prev) => [
         ...prev,
@@ -353,6 +408,7 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
 
   const handleReset = async () => {
     stopPolling();
+    lastUserMessageRef.current = '';
     setIsBusy(false);
     setLiveProgress(null);
     setMessages([]);
@@ -368,6 +424,7 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
 
   const handlePollTrackers = async (trackerId?: string) => {
     if (isBusy) return;
+    lastUserMessageRef.current = '';
     setIsBusy(true);
     setOrbState('searching');
     try {
@@ -392,6 +449,7 @@ export const OrionAssistantPanel: React.FC<OrionAssistantPanelProps> = ({ isAuth
 
   const handleCancelTracker = async (trackerId: string) => {
     if (isBusy) return;
+    lastUserMessageRef.current = '';
     setIsBusy(true);
     try {
       const res = await cancelFlightTrackerApi({ tracker_id: trackerId });

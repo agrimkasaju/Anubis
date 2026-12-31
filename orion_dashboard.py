@@ -24,6 +24,7 @@ import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from fpdf import FPDF
 
 # --- DIRECTORY & ENVIRONMENT CONFIG ---
@@ -1316,6 +1317,117 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 """
 
 
+def _format_stock_record(item: dict[str, Any]) -> dict[str, Any]:
+    """Formats a raw stock-analyzer payload into the synchronized dashboard schema."""
+    symbol = str(item.get("ticker") or item.get("symbol") or "").strip().upper()
+    ensemble = item.get("ensemble") if isinstance(item.get("ensemble"), dict) else None
+    exit_strategy = (
+        item.get("exit_strategy")
+        if isinstance(item.get("exit_strategy"), dict)
+        else (
+            ensemble.get("exit_strategy")
+            if ensemble and isinstance(ensemble.get("exit_strategy"), dict)
+            else None
+        )
+    )
+    analysis_str = item.get("analysis") or item.get("raw_analysis") or ""
+    stance = item.get("stance") or (ensemble or {}).get("stance")
+    if not stance:
+        m_stance = re.search(
+            r"(?:Final Operational Stance|FINAL OPERATIONAL VERDICT|Operational Stance|Stance)\s*[:\*]+\s*\*?([A-Za-z -]+)",
+            analysis_str,
+            re.IGNORECASE,
+        )
+        if m_stance:
+            stance = m_stance.group(1).strip().upper()
+        elif "BULLISH" in analysis_str.upper():
+            stance = "BULLISH"
+        elif "BEARISH" in analysis_str.upper():
+            stance = "BEARISH"
+        else:
+            stance = "NEUTRAL"
+
+    def _pick(key: str, fallback: dict[str, Any] | None) -> Any:
+        val = item.get(key)
+        if val is None and fallback is not None:
+            return fallback.get(key)
+        return val
+
+    composite_score = _pick("composite_score", ensemble)
+
+    low = item.get("two_week_low")
+    high = item.get("two_week_high")
+    if low is not None and high is not None:
+        rng = f"${low:.2f} - ${high:.2f}"
+    else:
+        rng = item.get("range") or ""
+
+    price = item.get("current_price")
+    if price is None:
+        price = item.get("price")
+
+    ts_epoch = item.get("timestamp_epoch")
+    numeric_epoch: int | None = None
+    if isinstance(ts_epoch, (int, float)) and not isinstance(ts_epoch, bool):
+        numeric_epoch = int(ts_epoch)
+    elif isinstance(ts_epoch, str) and ts_epoch.strip():
+        try:
+            numeric_epoch = int(float(ts_epoch.strip()))
+        except ValueError:
+            numeric_epoch = None
+
+    chart_url = (
+        f"/api/stock/chart?ticker={symbol}&v={numeric_epoch}"
+        if numeric_epoch is not None
+        else f"/api/stock/chart?ticker={symbol}"
+    )
+
+    is_dip_regime = _pick("is_dip_regime", ensemble)
+    price_regime = item.get("price_regime") or (ensemble or {}).get("price_regime")
+    portfolio_action = item.get("portfolio_action") or (exit_strategy or {}).get("portfolio_action")
+
+    trailing_stop_level = _pick("trailing_stop_level", exit_strategy)
+    hard_invalidation_level = _pick("hard_invalidation_level", exit_strategy)
+    profit_target_t1 = _pick("profit_target_t1", exit_strategy)
+    profit_target_t2 = _pick("profit_target_t2", exit_strategy)
+
+    news_call = (item.get("news_summary") or item.get("news_call") or "").strip()
+
+    return {
+        "symbol": symbol,
+        "price": price,
+        "stance": stance,
+        "composite_score": composite_score,
+        "range": rng,
+        "news_call": news_call,
+        "raw_analysis": analysis_str,
+        "chart_url": chart_url,
+        "market_session": item.get("market_session") or "Regular",
+        "regular_price": item.get("regular_price"),
+        "overnight_futures": item.get("overnight_futures") or "",
+        "sma_50": item.get("sma_50"),
+        "sma_200": item.get("sma_200"),
+        "rsi_14": item.get("rsi_14"),
+        "drawdown_2w_pct": item.get("drawdown_2w_pct"),
+        "exhaustion_label": item.get("exhaustion_label"),
+        "is_dip_regime": is_dip_regime,
+        "price_regime": price_regime,
+        "portfolio_action": portfolio_action,
+        "exit_strategy": exit_strategy,
+        "trailing_stop_level": trailing_stop_level,
+        "hard_invalidation_level": hard_invalidation_level,
+        "profit_target_t1": profit_target_t1,
+        "profit_target_t2": profit_target_t2,
+        "fundamentals": item.get("fundamentals"),
+        "qwen_synthesis": item.get("qwen_synthesis"),
+        "ensemble": ensemble,
+        "vision_scores": item.get("vision_scores"),
+        "thinking_process": item.get("thinking_process") or "",
+        "timestamp_str": item.get("timestamp_str") or "",
+        "timestamp_epoch": ts_epoch,
+    }
+
+
 def generate_stock_pdf(symbol: str) -> bytes | None:
     symbol = symbol.strip().upper()
     stock_server = os.getenv("STOCK_SERVER_HOST") or "http://localhost:8000"
@@ -1342,7 +1454,7 @@ def generate_stock_pdf(symbol: str) -> bytes | None:
     if not data:
         try:
             req = urllib.request.Request(f"{stock_server}/analyze/{symbol}")
-            with urllib.request.urlopen(req, timeout=60) as res:
+            with urllib.request.urlopen(req, timeout=150) as res:
                 data = json.loads(res.read().decode("utf-8"))
         except Exception:
             return None
@@ -1949,11 +2061,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, HEAD")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
 
-    def _send_json(self, data: dict, status: int = 200):
+    def _send_json(self, data: Any, status: int = 200, no_cache: bool = False):
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if no_cache:
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
         self._send_cors_headers()
         self.end_headers()
         self.wfile.write(body)
@@ -2076,7 +2192,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/stock/chart":
             ticker = qs.get("ticker", [""])[0].strip().upper()
             if not ticker or not re.match(r"^[A-Z0-9.-]{1,10}$", ticker):
-                self._send_json({"error": "Invalid ticker"}, status=400)
+                self._send_json({"error": "Invalid ticker"}, status=400, no_cache=True)
                 return
             try:
                 stock_server = os.getenv("STOCK_SERVER_HOST") or "http://localhost:8000"
@@ -2087,13 +2203,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     self.send_response(200)
                     self.send_header("Content-Type", "image/png")
                     self.send_header("Content-Length", str(len(img_bytes)))
-                    self.send_header("Cache-Control", "public, max-age=60")
+                    self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                    self.send_header("Pragma", "no-cache")
+                    self.send_header("Expires", "0")
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self.end_headers()
                     self.wfile.write(img_bytes)
                     return
             except Exception as e:
-                self._send_json({"error": f"Chart not found: {e}"}, status=404)
+                self._send_json({"error": f"Chart not found: {e}"}, status=404, no_cache=True)
                 return
 
         # Security check for all API endpoints
@@ -2403,6 +2521,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(pdf_bytes)))
                 self.send_header("Content-Disposition", f'attachment; filename="{symbol}_Quantitative_Analysis.pdf"')
                 self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("Expires", "0")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 self.wfile.write(pdf_bytes)
@@ -2416,47 +2536,19 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             try:
                 stock_server = os.getenv("STOCK_SERVER_HOST") or "http://localhost:8000"
                 req = urllib.request.Request(f"{stock_server}/api/history")
-                with urllib.request.urlopen(req, timeout=3) as res:
+                with urllib.request.urlopen(req, timeout=5) as res:
                     raw_hist = json.loads(res.read().decode("utf-8"))
                 hist = []
-                for item in raw_hist[:6]:
-                    t = item.get("ticker")
-                    if not t:
+                for item in raw_hist[:10]:
+                    if not isinstance(item, dict):
                         continue
-                    an = item.get("analysis") or ""
-                    st = item.get("stance") or (item.get("ensemble") or {}).get("stance")
-                    if not st:
-                        is_bull = "BULLISH" in an
-                        is_bear = "BEARISH" in an
-                        st = "BULLISH" if is_bull else "BEARISH" if is_bear else "NEUTRAL"
-                    low = item.get("two_week_low")
-                    high = item.get("two_week_high")
-                    rng = f"${low:.2f} - ${high:.2f}" if low is not None and high is not None else ""
-                    hist.append({
-                        "symbol": t,
-                        "price": item.get("current_price"),
-                        "stance": st,
-                        "composite_score": item.get("composite_score") or (item.get("ensemble") or {}).get("composite_score"),
-                        "range": rng,
-                        "news_call": item.get("news_summary") or "",
-                        "raw_analysis": an,
-                        "chart_url": f"/api/stock/chart?ticker={t}",
-                        "market_session": item.get("market_session", "Regular"),
-                        "regular_price": item.get("regular_price"),
-                        "overnight_futures": item.get("overnight_futures") or "",
-                        "sma_50": item.get("sma_50"),
-                        "sma_200": item.get("sma_200"),
-                        "rsi_14": item.get("rsi_14"),
-                        "drawdown_2w_pct": item.get("drawdown_2w_pct"),
-                        "exhaustion_label": item.get("exhaustion_label"),
-                        "fundamentals": item.get("fundamentals"),
-                        "qwen_synthesis": item.get("qwen_synthesis"),
-                        "ensemble": item.get("ensemble"),
-                        "thinking_process": item.get("thinking_process") or ""
-                    })
-                self._send_json(hist)
+                    record = _format_stock_record(item)
+                    if not record["symbol"]:
+                        continue
+                    hist.append(record)
+                self._send_json(hist, no_cache=True)
             except Exception:
-                self._send_json([])
+                self._send_json([], no_cache=True)
             return
 
         # API: Query Stock Analysis
@@ -2464,7 +2556,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             symbol = qs.get("symbol", [""])[0].strip().upper()
             symbol = {"APPL": "AAPL", "FB": "META"}.get(symbol, symbol)
             if not symbol or not re.match(r"^[A-Z0-9.-]{1,10}$", symbol):
-                self._send_json({"error": "Invalid ticker symbol"}, status=400)
+                self._send_json({"error": "Invalid ticker symbol"}, status=400, no_cache=True)
                 return
 
             try:
@@ -2472,53 +2564,37 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 stock_server = os.getenv("STOCK_SERVER_HOST") or "http://localhost:8000"
                 req = urllib.request.Request(f"{stock_server}/analyze/{symbol}")
                 try:
-                    with urllib.request.urlopen(req, timeout=60) as res:
+                    with urllib.request.urlopen(req, timeout=150) as res:
                         data = json.loads(res.read().decode("utf-8"))
                 except urllib.error.HTTPError as he:
+                    if he.code >= 500:
+                        detail = f"Stock analyzer error ({he.code})"
+                        try:
+                            err_body = he.read().decode("utf-8", errors="ignore")
+                            err_json = json.loads(err_body)
+                            if isinstance(err_json, dict) and err_json.get("detail"):
+                                detail = str(err_json["detail"])
+                        except Exception:
+                            pass
+                        self._send_json({"error": detail}, status=he.code, no_cache=True)
+                        return
                     self._send_json({
                         "symbol": symbol,
                         "price": None,
                         "stance": "INVALID",
+                        "range": "",
+                        "news_call": "",
+                        "chart_url": None,
                         "raw_analysis": f"Ticker '{symbol}' was not found or has no active trading data on Yahoo Finance."
-                    })
+                    }, no_cache=True)
                     return
 
-                analysis_str = data.get("analysis", "")
-                price = data.get("current_price")
-                low = data.get("two_week_low")
-                high = data.get("two_week_high")
-                rng = f"${low:.2f} - ${high:.2f}" if low is not None and high is not None else ""
-                local_summary = (data.get("news_summary") or "").strip()
-
-                m_stance = re.search(r"(?:Final Operational Stance|FINAL OPERATIONAL VERDICT|Stance):\s*\*?([A-Za-z -]+)", analysis_str, re.IGNORECASE)
-                stance = data.get("stance") or (data.get("ensemble") or {}).get("stance")
-                if not stance:
-                    stance = m_stance.group(1).strip().upper() if m_stance else ("BULLISH" if "BULLISH" in analysis_str else "BEARISH" if "BEARISH" in analysis_str else "NEUTRAL")
-
-                self._send_json({
-                    "symbol": symbol,
-                    "stance": stance,
-                    "composite_score": data.get("composite_score") or (data.get("ensemble") or {}).get("composite_score"),
-                    "price": price,
-                    "range": rng,
-                    "news_call": local_summary or "Neutral / None",
-                    "raw_analysis": analysis_str,
-                    "chart_url": f"/api/stock/chart?ticker={symbol}",
-                    "market_session": data.get("market_session", "Regular"),
-                    "regular_price": data.get("regular_price"),
-                    "overnight_futures": data.get("overnight_futures") or "",
-                    "sma_50": data.get("sma_50"),
-                    "sma_200": data.get("sma_200"),
-                    "rsi_14": data.get("rsi_14"),
-                    "drawdown_2w_pct": data.get("drawdown_2w_pct"),
-                    "exhaustion_label": data.get("exhaustion_label"),
-                    "fundamentals": data.get("fundamentals"),
-                    "qwen_synthesis": data.get("qwen_synthesis"),
-                    "ensemble": data.get("ensemble"),
-                    "thinking_process": data.get("thinking_process") or ""
-                })
+                payload = dict(data) if isinstance(data, dict) else {}
+                if not payload.get("ticker") and not payload.get("symbol"):
+                    payload["ticker"] = symbol
+                self._send_json(_format_stock_record(payload), no_cache=True)
             except Exception as e:
-                self._send_json({"error": str(e)}, status=500)
+                self._send_json({"error": str(e)}, status=500, no_cache=True)
             return
 
         # API: Guided Assistant Capabilities & Task Status & Flight Trackers (GET)

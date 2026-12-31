@@ -176,7 +176,10 @@ export async function fetchStockAnalysis(symbol: string): Promise<StockData> {
   const token = getStoredToken();
   const query = new URLSearchParams({ symbol });
   if (token) query.set('token', token);
-  const res = await fetch(`/api/stock?${query.toString()}`, { headers: getAuthHeaders() });
+  const res = await fetch(`/api/stock?${query.toString()}`, {
+    headers: getAuthHeaders(),
+    cache: 'no-store',
+  });
   if (!res.ok) throw new Error(`Failed to analyze stock: ${res.statusText}`);
   return res.json();
 }
@@ -184,7 +187,10 @@ export async function fetchStockAnalysis(symbol: string): Promise<StockData> {
 export async function fetchStockHistory(): Promise<StockData[]> {
   const token = getStoredToken();
   const url = token ? `/api/stock/history?token=${encodeURIComponent(token)}` : '/api/stock/history';
-  const res = await fetch(url, { headers: getAuthHeaders() });
+  const res = await fetch(url, {
+    headers: getAuthHeaders(),
+    cache: 'no-store',
+  });
   if (!res.ok) return [];
   return res.json();
 }
@@ -209,6 +215,7 @@ export async function downloadPdfFile(url: string, filename: string): Promise<vo
   }
   const res = await fetch(targetUrl, {
     headers: { ...getAuthHeaders(), 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' },
+    cache: 'no-store',
   });
   if (!res.ok) throw new Error(`Failed to download PDF (${res.status})`);
   const blob = await res.blob();

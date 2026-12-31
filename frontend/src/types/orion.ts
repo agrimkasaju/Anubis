@@ -69,9 +69,18 @@ export interface StockData {
   rsi_14?: number | null;
   drawdown_2w_pct?: number | null;
   exhaustion_label?: string;
+  is_dip_regime?: boolean | null;
+  price_regime?: string | null;
+  portfolio_action?: string | null;
+  exit_strategy?: any;
+  trailing_stop_level?: number | null;
+  hard_invalidation_level?: number | null;
+  profit_target_t1?: number | null;
+  profit_target_t2?: number | null;
   fundamentals?: any;
   qwen_synthesis?: any;
   ensemble?: any;
+  vision_scores?: any;
   price: number | null;
   range: string;
   news_call: string;
@@ -83,6 +92,8 @@ export interface StockData {
   sma_50?: number | null;
   sma_200?: number | null;
   thinking_process?: string;
+  timestamp_str?: string;
+  timestamp_epoch?: number | null;
 }
 
 export interface SearchResult {

@@ -890,3 +890,229 @@ def test_unified_get_coupon_and_check_student_discounts_actions(monkeypatch: pyt
     assert "no verified student discount" in res_stu_wj["spoken"].lower()
     assert "verified discount available" not in res_stu_wj["spoken"].lower()
     assert any("simplycodes.com/store/westjet" in link["url"] for link in res_stu_wj["card"]["links"])
+
+
+def _invoke_real_get(path: str, authed: bool = True) -> tuple[int, dict[str, str], bytes]:
+    handler = orion_dashboard.DashboardRequestHandler.__new__(orion_dashboard.DashboardRequestHandler)
+    handler.path = path
+    handler.headers = {}
+    handler.rfile = io.BytesIO(b"")
+    handler.wfile = io.BytesIO()
+    handler._check_auth = lambda: authed
+
+    captured_status = {"code": 0}
+    captured_headers: dict[str, str] = {}
+
+    handler.send_response = lambda code, message=None: captured_status.__setitem__("code", code)
+    handler.send_header = lambda k, v: captured_headers.__setitem__(k.lower(), v)
+    handler.end_headers = lambda: None
+
+    handler.do_GET()
+    return captured_status["code"], captured_headers, handler.wfile.getvalue()
+
+
+def test_format_stock_record_synchronized_schema_and_chart_cache_buster() -> None:
+    payload = _sample_stock_payload("NVDA")
+    payload.update({
+        "market_session": "After-hours",
+        "regular_price": 141.50,
+        "overnight_futures": "+0.4%",
+        "sma_50": 135.2,
+        "sma_200": 128.4,
+        "vision_scores": {"pattern": "bull_flag"},
+        "thinking_process": "reasoning steps",
+        "timestamp_str": "2026-12-31 12:00:00 EST",
+        "timestamp_epoch": 1767200400.7,
+    })
+
+    rec = orion_dashboard._format_stock_record(payload)
+    expected_keys = {
+        "symbol", "price", "stance", "composite_score", "range", "news_call",
+        "raw_analysis", "chart_url", "market_session", "regular_price",
+        "overnight_futures", "sma_50", "sma_200", "rsi_14", "drawdown_2w_pct",
+        "exhaustion_label", "is_dip_regime", "price_regime", "portfolio_action",
+        "exit_strategy", "trailing_stop_level", "hard_invalidation_level",
+        "profit_target_t1", "profit_target_t2", "fundamentals", "qwen_synthesis",
+        "ensemble", "vision_scores", "thinking_process", "timestamp_str",
+        "timestamp_epoch",
+    }
+    assert set(rec.keys()) == expected_keys
+    assert rec["symbol"] == "NVDA"
+    assert rec["price"] == 142.07
+    assert rec["chart_url"] == "/api/stock/chart?ticker=NVDA&v=1767200400"
+    assert rec["is_dip_regime"] is True
+    assert rec["price_regime"] == "NEUTRAL_CONSOLIDATION"
+    assert rec["portfolio_action"] == "HOLD_TRAIL"
+    assert rec["trailing_stop_level"] == 137.13
+    assert rec["hard_invalidation_level"] == 118.25
+    assert rec["profit_target_t1"] == 152.45
+    assert rec["profit_target_t2"] == 162.82
+    assert rec["vision_scores"] == {"pattern": "bull_flag"}
+    assert rec["timestamp_str"] == "2026-12-31 12:00:00 EST"
+    assert rec["timestamp_epoch"] == 1767200400.7
+
+    # Without numeric timestamp_epoch, chart_url omits &v=
+    no_ts_payload = _sample_stock_payload("AAPL")
+    rec_no_ts = orion_dashboard._format_stock_record(no_ts_payload)
+    assert rec_no_ts["chart_url"] == "/api/stock/chart?ticker=AAPL"
+    assert rec_no_ts["timestamp_epoch"] is None
+
+    # Nested ensemble fallbacks and zero composite_score preservation
+    nested_payload = {
+        "ticker": "MSFT",
+        "current_price": 410.0,
+        "composite_score": 0.0,
+        "ensemble": {
+            "stance": "NEUTRAL",
+            "is_dip_regime": False,
+            "price_regime": "UPTREND",
+            "exit_strategy": {
+                "portfolio_action": "WAIT",
+                "trailing_stop_level": 400.0,
+                "hard_invalidation_level": 390.0,
+                "profit_target_t1": 425.0,
+                "profit_target_t2": 440.0,
+            },
+        },
+    }
+    rec_nested = orion_dashboard._format_stock_record(nested_payload)
+    assert rec_nested["composite_score"] == 0.0
+    assert rec_nested["is_dip_regime"] is False
+    assert rec_nested["price_regime"] == "UPTREND"
+    assert rec_nested["portfolio_action"] == "WAIT"
+    assert rec_nested["trailing_stop_level"] == 400.0
+
+
+def test_stock_history_analyze_and_chart_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    from actions import stock_actions as sa
+
+    class FakeUrlRes:
+        def __init__(self, body: bytes, status: int = 200) -> None:
+            self._body = body
+            self.status = status
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    # 1. /api/stock/history returns up to 10 synchronized items + no-cache headers
+    raw_history = []
+    for idx in range(12):
+        item = _sample_stock_payload(f"SYM{idx}")
+        item["timestamp_str"] = f"2026-12-31 12:{idx:02d}:00"
+        item["timestamp_epoch"] = 1767200000 + idx
+        raw_history.append(item)
+
+    captured_calls: list[tuple[str, int | float | None]] = []
+
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        captured_calls.append((url, timeout))
+        if url.endswith("/api/history"):
+            return FakeUrlRes(json.dumps(raw_history).encode("utf-8"))
+        if "/analyze/" in url:
+            payload = _sample_stock_payload("NVDA")
+            payload["timestamp_str"] = "2026-12-31 12:30:00"
+            payload["timestamp_epoch"] = 1767201800
+            return FakeUrlRes(json.dumps(payload).encode("utf-8"))
+        if url.endswith("/charts/NVDA_chart.png"):
+            return FakeUrlRes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(orion_dashboard.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(orion_dashboard, "ensure_llm_connected", lambda: True)
+
+    h_status, h_headers, h_body = _invoke_real_get("/api/stock/history", authed=True)
+    assert h_status == 200
+    assert h_headers["cache-control"] == "no-cache, no-store, must-revalidate"
+    hist_items = json.loads(h_body.decode("utf-8"))
+    assert len(hist_items) == 10
+    assert hist_items[0]["symbol"] == "SYM0"
+    assert hist_items[0]["chart_url"] == "/api/stock/chart?ticker=SYM0&v=1767200000"
+    assert hist_items[9]["symbol"] == "SYM9"
+
+    # 2. /api/stock uses 150s timeout, emits identical schema, and sets no-cache headers
+    s_status, s_headers, s_body = _invoke_real_get("/api/stock?symbol=NVDA", authed=True)
+    assert s_status == 200
+    assert s_headers["cache-control"] == "no-cache, no-store, must-revalidate"
+    analyze_call = next(c for c in captured_calls if "/analyze/NVDA" in c[0])
+    assert analyze_call[1] == 150
+    stock_item = json.loads(s_body.decode("utf-8"))
+    assert set(stock_item.keys()) == set(hist_items[0].keys())
+    assert stock_item["chart_url"] == "/api/stock/chart?ticker=NVDA&v=1767201800"
+    assert stock_item["timestamp_str"] == "2026-12-31 12:30:00"
+    assert stock_item["is_dip_regime"] is True
+
+    # 3. /api/stock/chart sets strict anti-cache headers on proxied PNG
+    c_status, c_headers, c_body = _invoke_real_get("/api/stock/chart?ticker=NVDA&v=1767201800", authed=False)
+    assert c_status == 200
+    assert c_headers["content-type"] == "image/png"
+    assert c_headers["cache-control"] == "no-cache, no-store, must-revalidate"
+    assert c_headers["pragma"] == "no-cache"
+    assert c_headers["expires"] == "0"
+    assert c_body.startswith(b"\x89PNG")
+
+    # 4. stock_actions.fetch_stock_analysis_data uses 150s timeout
+    monkeypatch.setattr(sa, "ensure_llm_connected", lambda: True)
+    recorded_sa_timeouts: list[int | float | None] = []
+
+    class FakeRequestsResp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return _sample_stock_payload("NVDA")
+
+    def fake_requests_get(url: str, timeout=None):
+        recorded_sa_timeouts.append(timeout)
+        return FakeRequestsResp()
+
+    monkeypatch.setattr(sa.requests, "get", fake_requests_get)
+    sa_data, sa_err = sa.fetch_stock_analysis_data("NVDA", launch_browser=False)
+    assert sa_err is None and sa_data is not None
+    assert recorded_sa_timeouts == [150]
+
+
+def test_stock_error_paths_and_chart_no_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.error
+
+    monkeypatch.setattr(orion_dashboard, "ensure_llm_connected", lambda: True)
+
+    def raise_404(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b'{"detail":"Not found"}'))
+
+    monkeypatch.setattr(orion_dashboard.urllib.request, "urlopen", raise_404)
+    st_404, hdr_404, body_404 = _invoke_real_get("/api/stock?symbol=ZZZZ", authed=True)
+    assert st_404 == 200
+    assert hdr_404["cache-control"] == "no-cache, no-store, must-revalidate"
+    err_404 = json.loads(body_404.decode("utf-8"))
+    assert err_404["stance"] == "INVALID"
+    assert err_404["chart_url"] is None
+
+    def raise_504(req, timeout=None):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            504,
+            "Gateway Timeout",
+            {},
+            io.BytesIO(b'{"detail":"Timed out waiting for in-flight analysis"}'),
+        )
+
+    monkeypatch.setattr(orion_dashboard.urllib.request, "urlopen", raise_504)
+    st_504, hdr_504, body_504 = _invoke_real_get("/api/stock?symbol=NVDA", authed=True)
+    assert st_504 == 504
+    assert hdr_504["cache-control"] == "no-cache, no-store, must-revalidate"
+    assert json.loads(body_504.decode("utf-8"))["error"] == "Timed out waiting for in-flight analysis"
+
+    c_bad_st, c_bad_hdr, _ = _invoke_real_get("/api/stock/chart?ticker=INVALID!!", authed=False)
+    assert c_bad_st == 400
+    assert c_bad_hdr["cache-control"] == "no-cache, no-store, must-revalidate"
+
+    c_404_st, c_404_hdr, _ = _invoke_real_get("/api/stock/chart?ticker=ZZZZ", authed=False)
+    assert c_404_st == 404
+    assert c_404_hdr["cache-control"] == "no-cache, no-store, must-revalidate"

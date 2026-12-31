@@ -1,10 +1,25 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { TrendingUp, ArrowUpRight, Share2, Eye, ChevronDown, ChevronUp, Loader2, Sparkles, X, Maximize2, ImageOff } from 'lucide-react';
 import { StockData } from '../types/orion';
 import { fetchStockAnalysis, fetchStockHistory, downloadStockPdf } from '../api/client';
 import { getStoredToken } from '../utils/auth';
 
-export const StockIntelligenceCard: React.FC = () => {
+export interface StockSyncEvent {
+  seq: number;
+  symbol?: string;
+}
+
+interface StockIntelligenceCardProps {
+  refreshTrigger?: number;
+  preferredSymbol?: string | null;
+  stockSyncEvent?: StockSyncEvent;
+}
+
+export const StockIntelligenceCard: React.FC<StockIntelligenceCardProps> = ({
+  refreshTrigger,
+  preferredSymbol,
+  stockSyncEvent,
+}) => {
   const [tickerInput, setTickerInput] = useState('');
   const [stockData, setStockData] = useState<StockData | null>(null);
   const [recentHistory, setRecentHistory] = useState<StockData[]>([]);
@@ -16,6 +31,13 @@ export const StockIntelligenceCard: React.FC = () => {
   const [chartError, setChartError] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const inFlightRef = useRef(false);
+  const pendingTargetRef = useRef<string | null | undefined>(undefined);
+  const mountedRef = useRef(true);
+  const loadingRef = useRef(false);
+  const stockDataRef = useRef<StockData | null>(null);
+  stockDataRef.current = stockData;
+
   const getChartImageUrl = (url: string | null) => {
     if (!url) return '';
     const token = getStoredToken();
@@ -25,34 +47,120 @@ export const StockIntelligenceCard: React.FC = () => {
   };
 
   useEffect(() => {
-    fetchStockHistory()
-      .then((items) => {
-        if (items && items.length > 0) {
-          setRecentHistory(items);
-          setStockData(items[0]);
-          setChartError(false);
+    setChartError(false);
+  }, [stockData?.symbol, stockData?.chart_url, stockData?.timestamp_epoch]);
+
+  const syncHistory = useCallback(async (targetSymbol?: string) => {
+    if (inFlightRef.current) {
+      if (targetSymbol !== undefined) {
+        pendingTargetRef.current = targetSymbol;
+      } else if (pendingTargetRef.current === undefined) {
+        pendingTargetRef.current = null;
+      }
+      return;
+    }
+
+    inFlightRef.current = true;
+    try {
+      const items = await fetchStockHistory();
+      if (!mountedRef.current || !items || items.length === 0) return;
+
+      setRecentHistory(items);
+
+      if (loadingRef.current && !targetSymbol) return;
+
+      const normalizedTarget = targetSymbol?.trim().toUpperCase();
+      if (normalizedTarget) {
+        const targetMatch = items.find((i) => i.symbol.toUpperCase() === normalizedTarget);
+        if (targetMatch) {
+          setStockData(targetMatch);
+          setTickerInput(targetMatch.symbol);
+          return;
         }
-      })
-      .catch(() => {});
+      }
+
+      const current = stockDataRef.current;
+      if (!current) {
+        setStockData(items[0]);
+        return;
+      }
+
+      const match = items.find((i) => i.symbol === current.symbol);
+      if (match) {
+        const matchTs = match.timestamp_epoch ?? 0;
+        const currentTs = current.timestamp_epoch ?? 0;
+        const isNewer = matchTs > currentTs;
+        const isSameTsUpdated =
+          matchTs === currentTs &&
+          (match.price !== current.price ||
+            match.stance !== current.stance ||
+            match.composite_score !== current.composite_score);
+        if (isNewer || isSameTsUpdated) {
+          setStockData(match);
+        }
+      }
+    } catch {
+      // Non-fatal background sync error
+    } finally {
+      inFlightRef.current = false;
+      const queued = pendingTargetRef.current;
+      if (queued !== undefined && mountedRef.current) {
+        pendingTargetRef.current = undefined;
+        void syncHistory(queued || undefined);
+      }
+    }
   }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    void syncHistory();
+    const interval = window.setInterval(() => {
+      void syncHistory();
+    }, 20000);
+    return () => {
+      mountedRef.current = false;
+      window.clearInterval(interval);
+    };
+  }, [syncHistory]);
+
+  useEffect(() => {
+    if (refreshTrigger && refreshTrigger > 0) {
+      void syncHistory(preferredSymbol || undefined);
+    }
+  }, [refreshTrigger, preferredSymbol, syncHistory]);
+
+  useEffect(() => {
+    if (stockSyncEvent && stockSyncEvent.seq > 0) {
+      void syncHistory(stockSyncEvent.symbol);
+    }
+  }, [stockSyncEvent, syncHistory]);
 
   const handleAnalyze = async (symbolToAnalyze?: string) => {
     const symbol = (symbolToAnalyze || tickerInput).trim().toUpperCase();
     if (!symbol || loading) return;
 
+    loadingRef.current = true;
     setLoading(true);
     setErrorMsg(null);
     setChartError(false);
     try {
       const data = await fetchStockAnalysis(symbol);
+      if (!mountedRef.current) return;
       setStockData(data);
       // Refresh history pills
       const updatedHist = await fetchStockHistory();
-      setRecentHistory(updatedHist);
+      if (!mountedRef.current) return;
+      if (updatedHist && updatedHist.length > 0) {
+        setRecentHistory(updatedHist);
+      }
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : 'Analysis failed');
     } finally {
-      setLoading(false);
+      loadingRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -62,9 +170,13 @@ export const StockIntelligenceCard: React.FC = () => {
     try {
       await downloadStockPdf(stockData.symbol);
     } catch {
-      setErrorMsg('Failed to download PDF report');
+      if (mountedRef.current) {
+        setErrorMsg('Failed to download PDF report');
+      }
     } finally {
-      setDownloadingPdf(false);
+      if (mountedRef.current) {
+        setDownloadingPdf(false);
+      }
     }
   };
 
@@ -100,13 +212,14 @@ export const StockIntelligenceCard: React.FC = () => {
         {/* Quick History Pills */}
         {recentHistory.length > 0 && (
           <div className="flex items-center space-x-1.5 overflow-x-auto custom-scroll pb-1">
-            {recentHistory.slice(0, 6).map((item) => (
+            {recentHistory.slice(0, 10).map((item) => (
               <button
                 key={item.symbol}
                 type="button"
                 onClick={() => {
                   setTickerInput(item.symbol);
                   setStockData(item);
+                  setErrorMsg(null);
                 }}
                 className={`px-2 py-1 rounded-lg text-[11px] font-mono transition whitespace-nowrap border ${
                   stockData?.symbol === item.symbol
@@ -199,7 +312,7 @@ export const StockIntelligenceCard: React.FC = () => {
                 </div>
               </div>
 
-              <div className="flex items-baseline justify-between text-xs font-mono">
+              <div className="flex items-baseline justify-between gap-2 text-xs font-mono">
                 <div className="flex items-baseline space-x-2">
                   <span className="text-xl md:text-2xl font-bold text-white">
                     {stockData.price !== null && stockData.price !== undefined
@@ -208,6 +321,11 @@ export const StockIntelligenceCard: React.FC = () => {
                   </span>
                   {stockData.range && <span className="text-[11px] text-slate-400">{stockData.range}</span>}
                 </div>
+                {stockData.timestamp_str && (
+                  <span className="text-[10px] text-slate-400 whitespace-nowrap" title="Last analyzed">
+                    {stockData.timestamp_str}
+                  </span>
+                )}
               </div>
 
               {stockData.overnight_futures && (
