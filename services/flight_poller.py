@@ -26,7 +26,12 @@ from actions.flight_providers import (
     get_flight_quota_status,
     write_json_atomic,
 )
-from actions.flight_tracker import get_active_trackers, poll_all_active_trackers
+from actions.flight_discounts import format_discounts_spoken
+from actions.flight_tracker import (
+    _format_price_ranges_summary,
+    get_active_trackers,
+    poll_all_active_trackers,
+)
 
 POLL_STATE_FILE = project_root / "data" / "flight_poll_state.json"
 POLL_STATE_LOCK_FILE = project_root / "data" / ".flight_poll_state.lock"
@@ -99,6 +104,29 @@ def _should_run_slot(
             )
 
     return True, None
+
+
+def format_poll_alert_summary(alert: dict) -> str:
+    """Formats a poll alert with optional 3-range breakdown and verified discounts."""
+    if not isinstance(alert, dict):
+        return ""
+    base = str(alert.get("spoken_alert") or "").strip()
+    extras: list[str] = []
+    price_ranges = alert.get("price_ranges")
+    if isinstance(price_ranges, list) and price_ranges:
+        curr = str(alert.get("currency") or "CAD")
+        pref = alert.get("preferred_window")
+        ranges_txt = _format_price_ranges_summary(price_ranges, currency=curr, preferred_window=pref)
+        if ranges_txt:
+            extras.append(f"Price ranges: {ranges_txt}.")
+    discounts = alert.get("discounts")
+    if isinstance(discounts, list) and discounts:
+        disc_txt = format_discounts_spoken(discounts, max_items=1)
+        if disc_txt:
+            extras.append(disc_txt)
+    if not extras:
+        return base
+    return " ".join(part for part in (base, *extras) if part)
 
 
 class FlightPollerDaemon:
@@ -201,7 +229,7 @@ class FlightPollerDaemon:
                             if alerts and self.speech_callback:
                                 for alert in alerts:
                                     try:
-                                        self.speech_callback(alert.get("spoken_alert", ""))
+                                        self.speech_callback(format_poll_alert_summary(alert))
                                     except Exception as se:
                                         print(f"[FlightPoller] ⚠️ Speech alert failed: {se}")
 
