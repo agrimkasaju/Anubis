@@ -136,7 +136,7 @@ def get_or_create_token() -> str:
     _config["dashboard_token"] = token
     try:
         API_KEYS_FILE.write_text(json.dumps(_config, indent=4), encoding="utf-8")
-        print(f"[Dashboard] 🔑 Generated new dashboard token: {token}")
+        print("[Dashboard] 🔑 Generated new dashboard token and saved to config/api_keys.json")
     except Exception as e:
         print(f"[Dashboard] ⚠️ Failed to persist token: {e}")
 
@@ -1720,11 +1720,12 @@ def generate_stock_pdf(symbol: str) -> bytes | None:
     pdf.set_y(fund_y + fund_card_h + 3)
 
     # 14-Day Candlestick Chart Inset
+    stock_output_dir = Path(os.getenv("STOCK_ANALYZER_DIR", str(Path.home() / "Downloads" / "stock-analyzer"))) / "output"
     chart_file = None
     for candidate in [
         f"/tmp/{symbol}_chart.png",
-        f"~/Downloads/stock-analyzer/output/{symbol}_chart.png",
-        f"~/Downloads/stock-analyzer/output/{symbol}_chart_compressed.png",
+        str(stock_output_dir / f"{symbol}_chart.png"),
+        str(stock_output_dir / f"{symbol}_chart_compressed.png"),
     ]:
         if os.path.exists(candidate):
             chart_file = candidate
@@ -1908,8 +1909,9 @@ def launch_job_pipeline(
     description: str = "",
 ) -> tuple[bool, int | None, str]:
     """Helper to start the headless job search pipeline in background with proper environment."""
-    python_bin = "~/Downloads/ai_job_search/.venv/bin/python"
-    script_path = "~/Downloads/ai_job_search/ai_job_search/framework/headless.py"
+    ai_job_search_dir = Path(os.getenv("AI_JOB_SEARCH_DIR", str(Path.home() / "Downloads" / "ai_job_search")))
+    python_bin = str(ai_job_search_dir / ".venv" / "bin" / "python")
+    script_path = str(ai_job_search_dir / "ai_job_search" / "framework" / "headless.py")
 
     cmd = [python_bin, script_path, "--mode", mode]
     if mode == "manual" and url:
@@ -1939,8 +1941,8 @@ def launch_job_pipeline(
             cmd.extend(["--roles", roles])
 
     env = os.environ.copy()
-    job_env_file = Path("~/Downloads/ai_job_search/.env")
-    job_keys_file = Path("~/Downloads/ai_job_search/ai_job_search/config/api_keys.json")
+    job_env_file = ai_job_search_dir / ".env"
+    job_keys_file = ai_job_search_dir / "ai_job_search" / "config" / "api_keys.json"
     if job_env_file.exists():
         try:
             for line in job_env_file.read_text(encoding="utf-8").splitlines():
@@ -1961,10 +1963,10 @@ def launch_job_pipeline(
             pass
 
     try:
-        log_file = open("~/Downloads/ai_job_search/ai_job_search/headless.log", "a")
+        log_file = open(ai_job_search_dir / "ai_job_search" / "headless.log", "a")
         proc = subprocess.Popen(
             cmd,
-            cwd="~/Downloads/ai_job_search/ai_job_search",
+            cwd=str(ai_job_search_dir / "ai_job_search"),
             env=env,
             stdout=log_file,
             stderr=log_file,
@@ -2013,9 +2015,10 @@ def _format_model_label(model_name: str, thinking_level: str = "") -> str:
 def _read_configured_cv_model_label() -> str:
     cv_model = os.environ.get("CV_MODEL", "")
     thinking = os.environ.get("GEMINI_THINKING_LEVEL", "")
+    ai_job_search_dir = Path(os.getenv("AI_JOB_SEARCH_DIR", str(Path.home() / "Downloads" / "ai_job_search")))
     for env_path in (
-        Path("~/Downloads/ai_job_search/.env"),
-        Path("~/Downloads/ai_job_search/ai_job_search/.env"),
+        ai_job_search_dir / ".env",
+        ai_job_search_dir / "ai_job_search" / ".env",
     ):
         if env_path.exists():
             try:
@@ -3157,9 +3160,9 @@ def run_server(host=None, port=None):
     print("\n" + "=" * 60)
     print("🚀 ORION COMPANION DASHBOARD ONLINE")
     print("=" * 60)
-    print(f"🖥️  Local URL:            http://127.0.0.1:{port}/?token={AUTH_TOKEN}")
+    print(f"🖥️  Local URL:            http://127.0.0.1:{port}/")
     if TAILSCALE_IP:
-        print(f"📱  Phone / Tailscale:    http://{TAILSCALE_IP}:{port}/?token={AUTH_TOKEN}")
+        print(f"📱  Phone / Tailscale:    http://{TAILSCALE_IP}:{port}/")
     else:
         print("📱  Phone / Tailscale:    (Tailscale IP not configured or detected)")
     print("=" * 60)

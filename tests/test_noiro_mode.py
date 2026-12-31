@@ -106,7 +106,7 @@ def test_noiro_client_health_and_chat_and_offline(monkeypatch: pytest.MonkeyPatc
 
 def test_dashboard_persona_switching_isolation_and_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     da.reset_session("s_noiro_iso")
-    monkeypatch.setattr(da.noiro_client, "check_health", lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"})
+    monkeypatch.setattr(da.noiro_client, "check_health", lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"})
     monkeypatch.setattr(
         da.noiro_client,
         "chat_multi_turn",
@@ -183,7 +183,7 @@ def test_dashboard_noiro_readonly_search_and_stock(monkeypatch: pytest.MonkeyPat
 
 
 def test_orion_dashboard_noiro_health_auth(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(orion_dashboard.noiro_client, "check_health", lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m", "error": None})
+    monkeypatch.setattr(orion_dashboard.noiro_client, "check_health", lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m", "error": None})
 
     def invoke(path: str, authed: bool):
         handler = orion_dashboard.DashboardRequestHandler.__new__(orion_dashboard.DashboardRequestHandler)
@@ -240,7 +240,7 @@ def test_desktop_visage_ui_and_main_noiro_routing(qapp: QApplication, monkeypatc
     jl = anubis_main.JarvisLive(fake_ui)
     jl._send_text_reliable = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Gemini Live must not be called in Noiro mode"))
 
-    monkeypatch.setattr(anubis_main.noiro_client, "check_health", lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"})
+    monkeypatch.setattr(anubis_main.noiro_client, "check_health", lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"})
     monkeypatch.setattr(anubis_main.noiro_client, "chat_multi_turn", lambda msgs, **kw: ("polite_cold", "Desktop Noiro ready."))
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -286,7 +286,7 @@ def test_dashboard_obliterated_phrase_activates_noiro(monkeypatch: pytest.Monkey
     monkeypatch.setattr(
         da.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m", "error": None},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m", "error": None},
     )
     res = da.handle_chat("s_oblit", message="Turn on obliterated mode.", today=FIXED_TODAY)
     assert res["persona"] == "noiro"
@@ -313,7 +313,7 @@ def test_jarvis_live_mic_lock_and_text_switch(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -360,7 +360,7 @@ async def test_receive_audio_failsafe_activates_noiro_and_drops_subsequent_gemin
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -541,7 +541,7 @@ def test_jarvis_live_noiro_voice_pipeline_and_gemini_isolation(monkeypatch: pyte
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: True)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: True)
@@ -853,7 +853,7 @@ def test_jarvis_live_interrupt_noiro_and_ui_escape_interrupt(qapp: QApplication,
         write_log=lambda txt: None,
     )
     jl = anubis_main.JarvisLive(fake_ui)
-    monkeypatch.setattr(anubis_main.noiro_client, "check_health", lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"})
+    monkeypatch.setattr(anubis_main.noiro_client, "check_health", lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"})
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
     jl.set_persona("noiro")
@@ -908,7 +908,7 @@ def test_noiro_stop_command_and_generation_semaphore_serialization(monkeypatch: 
         write_log=lambda txt: logged.append(txt),
     )
     jl = anubis_main.JarvisLive(fake_ui)
-    monkeypatch.setattr(anubis_main.noiro_client, "check_health", lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"})
+    monkeypatch.setattr(anubis_main.noiro_client, "check_health", lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"})
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "is_available", lambda: False)
@@ -1016,7 +1016,7 @@ def test_jarvis_live_suppresses_self_echo_voice_utterance(monkeypatch: pytest.Mo
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -1233,7 +1233,7 @@ def test_jarvis_live_drops_in_flight_utterance_when_hidden_before_transcribe_ret
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -1327,7 +1327,7 @@ def test_jarvis_live_thinking_reiteration_merges_pending_user_prefix(monkeypatch
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -1507,7 +1507,7 @@ def test_desktop_noiro_natural_nvidia_stock_and_scrape_routing(monkeypatch: pyte
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -1608,7 +1608,7 @@ def test_noiro_tools_error_guard_and_followup_history_retention(monkeypatch: pyt
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -1699,7 +1699,7 @@ def test_jarvis_live_noise_during_active_tool_does_not_abort_stock_pull(monkeypa
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -2251,7 +2251,7 @@ def test_noiro_set_persona_requests_aec_rebind_when_inactive(
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -2298,7 +2298,7 @@ def test_desktop_tool_chatter_ignored_and_hallucinated_example_scrape_blocked(
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -2366,7 +2366,7 @@ def test_desktop_noiro_and_orion_suppress_raw_urls_and_open_browser_on_demand(
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -2471,7 +2471,7 @@ def test_post_tool_synthesis_ignores_background_chatter_and_allows_explicit_stop
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -2619,7 +2619,7 @@ def test_noiro_go_to_web_result_negation_guard_prefix_reset_and_barge_log(
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -2763,7 +2763,7 @@ def test_noiro_news_query_cleanup_forum_demotion_and_reply_ranked_followup(
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -2900,7 +2900,7 @@ def test_noiro_no_unsolicited_browser_open_and_followup_website_after_normal_inq
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -3117,7 +3117,7 @@ def test_noiro_google_images_direct_url_and_wrong_url_rejection_breaks_loop(
     monkeypatch.setattr(
         anubis_main.noiro_client,
         "check_health",
-        lambda timeout=1.5: {"online": True, "url": "http://<TAILSCALE_IP>:8080/v1", "model": "m"},
+        lambda timeout=1.5: {"online": True, "url": "http://127.0.0.1:8080/v1", "model": "m"},
     )
     monkeypatch.setattr(anubis_main.noiro_stt, "warmup", lambda: False)
     monkeypatch.setattr(anubis_main.noiro_voice, "warmup", lambda: False)
@@ -3364,3 +3364,72 @@ def test_desktop_orion_text_command_stock_routing(monkeypatch: pytest.MonkeyPatc
     logged.clear()
     jl._handle_orion_desktop_stock("/stock invalid!")
     assert any("Invalid ticker" in line for line in logged)
+
+
+def test_load_noiro_config_precedence_and_normalization(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for var in ("NOIRO_LLM_URL", "LOCAL_LLM_URL", "NOIRO_LLM_MODEL", "LOCAL_LLM_MODEL", "NOIRO_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    cfg_path = tmp_path / "api_keys.json"
+    monkeypatch.setattr(nc, "API_KEY_PATH", cfg_path)
+
+    # Defaults when neither env vars nor api_keys.json exist
+    assert nc.load_noiro_config() == {
+        "url": "http://127.0.0.1:8080/v1",
+        "model": "local-model",
+        "api_key": "none",
+    }
+
+    # remote_llm_host normalization (bare host:port, trailing slash, existing scheme / /v1)
+    cfg_path.write_text(json.dumps({"remote_llm_host": "host:8080/"}), encoding="utf-8")
+    assert nc.load_noiro_config()["url"] == "http://host:8080/v1"
+
+    cfg_path.write_text(json.dumps({"remote_llm_host": "https://host:8080/v1/"}), encoding="utf-8")
+    assert nc.load_noiro_config()["url"] == "https://host:8080/v1"
+
+    # local_llm_* < noiro_llm_* < LOCAL_LLM_* < NOIRO_LLM_*
+    cfg_path.write_text(
+        json.dumps({
+            "remote_llm_host": "host:8080",
+            "local_llm_url": "http://local-cfg:8080/v1/",
+            "local_llm_model": "cfg-local-model",
+            "local_llm_api_key": "cfg-key",
+        }),
+        encoding="utf-8",
+    )
+    assert nc.load_noiro_config() == {
+        "url": "http://local-cfg:8080/v1",
+        "model": "cfg-local-model",
+        "api_key": "cfg-key",
+    }
+
+    cfg_path.write_text(
+        json.dumps({
+            "remote_llm_host": "host:8080",
+            "local_llm_url": "http://local-cfg:8080/v1",
+            "noiro_llm_url": "http://noiro-cfg:8080/v1/",
+            "local_llm_model": "cfg-local-model",
+            "noiro_llm_model": "cfg-noiro-model",
+        }),
+        encoding="utf-8",
+    )
+    cfg = nc.load_noiro_config()
+    assert cfg["url"] == "http://noiro-cfg:8080/v1"
+    assert cfg["model"] == "cfg-noiro-model"
+
+    monkeypatch.setenv("LOCAL_LLM_URL", "http://env-local:8080/v1/")
+    monkeypatch.setenv("LOCAL_LLM_MODEL", "env-local-model")
+    cfg = nc.load_noiro_config()
+    assert cfg["url"] == "http://env-local:8080/v1"
+    assert cfg["model"] == "env-local-model"
+
+    monkeypatch.setenv("NOIRO_LLM_URL", "http://env-noiro:8080/v1/")
+    monkeypatch.setenv("NOIRO_LLM_MODEL", "env-noiro-model")
+    monkeypatch.setenv("NOIRO_API_KEY", "env-key")
+    assert nc.load_noiro_config() == {
+        "url": "http://env-noiro:8080/v1",
+        "model": "env-noiro-model",
+        "api_key": "env-key",
+    }

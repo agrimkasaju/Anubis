@@ -13,10 +13,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 
-HISTORY_FILE = Path("~/Downloads/ai_job_search/ai_job_search/job_history.json")
+AI_JOB_SEARCH_APP_DIR = Path(os.getenv("AI_JOB_SEARCH_DIR", str(Path.home() / "Downloads" / "ai_job_search"))) / "ai_job_search"
+HISTORY_FILE = AI_JOB_SEARCH_APP_DIR / "job_history.json"
 LOCK_FILE = HISTORY_FILE.with_suffix(".lock")
-APPLIED_FILE = Path("~/Downloads/ai_job_search/ai_job_search/applied_jobs.json")
-OUTPUT_DIR = Path("~/Downloads/ai_job_search/ai_job_search/output")
+APPLIED_FILE = AI_JOB_SEARCH_APP_DIR / "applied_jobs.json"
+OUTPUT_DIR = AI_JOB_SEARCH_APP_DIR / "output"
 
 
 @contextmanager

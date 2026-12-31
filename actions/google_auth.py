@@ -50,8 +50,9 @@ def get_service_account_credentials() -> Optional[service_account.Credentials]:
 
 def get_target_calendar_id() -> str:
     """Returns the target Google Calendar ID (user email for service accounts or 'primary')."""
-    if os.environ.get("GOOGLE_CALENDAR_ID"):
-        return os.environ["GOOGLE_CALENDAR_ID"].strip()
+    cal_id = os.environ.get("GOOGLE_CALENDAR_ID", "").strip()
+    if cal_id:
+        return cal_id
 
     account_file = os.path.expanduser("~/.config/waybar-ycal/account.txt")
     if os.path.exists(account_file):
@@ -63,7 +64,7 @@ def get_target_calendar_id() -> str:
         except Exception:
             pass
 
-    return "<USER_EMAIL>"
+    return os.getenv("GOOGLE_USER_EMAIL", "").strip() or "primary"
 
 
 def get_credentials_path() -> Optional[str]:

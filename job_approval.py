@@ -26,7 +26,7 @@ from job_history import (
     update_simplify_upload_status,
 )
 
-AI_JOB_SEARCH_APP_DIR = Path("~/Downloads/ai_job_search/ai_job_search")
+AI_JOB_SEARCH_APP_DIR = Path(os.getenv("AI_JOB_SEARCH_DIR", str(Path.home() / "Downloads" / "ai_job_search"))) / "ai_job_search"
 AI_JOB_SEARCH_OUTPUT_DIR = AI_JOB_SEARCH_APP_DIR / "output"
 _UPLOADER_PATH = AI_JOB_SEARCH_APP_DIR / "framework" / "simplify_uploader.py"
 

@@ -1,4 +1,4 @@
-"""Local unfiltered LLM client for Noiro (Orion's alter-ego) backed by <LOCAL_HOST> llama-server."""
+"""Local unfiltered LLM client for Noiro (Orion's alter-ego) backed by local llama-server."""
 
 from __future__ import annotations
 
@@ -24,8 +24,8 @@ BASE_DIR = _get_base_dir()
 API_KEY_PATH = BASE_DIR / "config" / "api_keys.json"
 NOIRO_PROMPT_PATH = BASE_DIR / "core" / "noiro_prompt.txt"
 
-DEFAULT_NOIRO_URL = "http://<TAILSCALE_IP>:8080/v1"
-DEFAULT_NOIRO_MODEL = "models/qwen_options_abliterated-Q4_K_M-imat.gguf"
+DEFAULT_NOIRO_URL = "http://127.0.0.1:8080/v1"
+DEFAULT_NOIRO_MODEL = "local-model"
 DEFAULT_NOIRO_API_KEY = "none"
 
 VALID_NOIRO_MOODS = (
@@ -273,7 +273,7 @@ def detect_persona_switch(text: str) -> str | None:
 
 
 class NoiroOfflineError(RuntimeError):
-    """Raised when the local <LOCAL_HOST> llama-server is unreachable or fails."""
+    """Raised when the local llama-server is unreachable or fails."""
 
 
 def _read_api_keys_file() -> dict[str, Any]:
@@ -286,24 +286,50 @@ def _read_api_keys_file() -> dict[str, Any]:
         return {}
 
 
+def _first_non_empty(*values: Any) -> str:
+    """Returns the first stripped non-empty string value."""
+    for val in values:
+        if val is None:
+            continue
+        text = str(val).strip()
+        if text:
+            return text
+    return ""
+
+
+def _normalize_remote_llm_host(raw: Any) -> str:
+    """Normalizes a remote_llm_host entry into an OpenAI-compatible /v1 base URL."""
+    host = str(raw or "").strip().rstrip("/")
+    if not host:
+        return ""
+    if "://" not in host:
+        host = f"http://{host}"
+    if not host.endswith("/v1"):
+        host = f"{host}/v1"
+    return host
+
+
 def load_noiro_config() -> dict[str, str]:
     """Resolves Noiro endpoint config: env vars -> config/api_keys.json -> defaults."""
     cfg = _read_api_keys_file()
-    url = str(
-        os.getenv("NOIRO_LLM_URL")
-        or cfg.get("local_llm_url")
-        or DEFAULT_NOIRO_URL
-    ).strip().rstrip("/")
-    model = str(
-        os.getenv("NOIRO_LLM_MODEL")
-        or cfg.get("local_llm_model")
-        or DEFAULT_NOIRO_MODEL
-    ).strip()
-    api_key = str(
-        os.getenv("NOIRO_API_KEY")
-        or cfg.get("local_llm_api_key")
-        or DEFAULT_NOIRO_API_KEY
-    ).strip() or DEFAULT_NOIRO_API_KEY
+    url = _first_non_empty(
+        os.getenv("NOIRO_LLM_URL"),
+        os.getenv("LOCAL_LLM_URL"),
+        cfg.get("noiro_llm_url"),
+        cfg.get("local_llm_url"),
+    ).rstrip("/")
+    if not url:
+        url = _normalize_remote_llm_host(cfg.get("remote_llm_host")) or DEFAULT_NOIRO_URL
+    model = _first_non_empty(
+        os.getenv("NOIRO_LLM_MODEL"),
+        os.getenv("LOCAL_LLM_MODEL"),
+        cfg.get("noiro_llm_model"),
+        cfg.get("local_llm_model"),
+    ) or DEFAULT_NOIRO_MODEL
+    api_key = _first_non_empty(
+        os.getenv("NOIRO_API_KEY"),
+        cfg.get("local_llm_api_key"),
+    ) or DEFAULT_NOIRO_API_KEY
     return {"url": url, "model": model, "api_key": api_key}
 
 
