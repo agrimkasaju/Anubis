@@ -111,18 +111,19 @@ def format_poll_alert_summary(alert: dict) -> str:
     if not isinstance(alert, dict):
         return ""
     base = str(alert.get("spoken_alert") or "").strip()
+    base_lower = base.lower()
     extras: list[str] = []
     price_ranges = alert.get("price_ranges")
     if isinstance(price_ranges, list) and price_ranges:
         curr = str(alert.get("currency") or "CAD")
         pref = alert.get("preferred_window")
         ranges_txt = _format_price_ranges_summary(price_ranges, currency=curr, preferred_window=pref)
-        if ranges_txt:
+        if ranges_txt and ranges_txt.lower() not in base_lower and "price ranges:" not in base_lower:
             extras.append(f"Price ranges: {ranges_txt}.")
     discounts = alert.get("discounts")
     if isinstance(discounts, list) and discounts:
         disc_txt = format_discounts_spoken(discounts, max_items=1)
-        if disc_txt:
+        if disc_txt and disc_txt.lower() not in base_lower:
             extras.append(disc_txt)
     if not extras:
         return base

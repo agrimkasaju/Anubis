@@ -10,6 +10,7 @@ baggage allowance filters, running quiet headless checks during evening hours
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import math
 import os
@@ -19,7 +20,7 @@ import sys
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 try:
     import fcntl
@@ -31,6 +32,7 @@ project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
+from actions.flight_discounts import format_discounts_spoken, match_flight_discounts
 from actions.flight_finder import (
     _LAST_PROVIDER_LOCAL,
     _build_google_flights_url,
@@ -44,10 +46,240 @@ from actions.flight_finder import (
     search_flights,
 )
 from actions.flight_providers import FlightQuotaExceededError, write_json_atomic
+from config import get_travel_prefs
 from memory.config_manager import get_serpapi_key
 
 TRACKERS_FILE = project_root / "data" / "flight_trackers.json"
 TRACKERS_LOCK_FILE = project_root / "data" / ".flight_trackers.lock"
+
+_PLACEHOLDER_AIRLINES: frozenset[str] = frozenset({
+    "",
+    "available airline",
+    "available airlines",
+    "unknown",
+    "unknown airline",
+    "google flights",
+    "n/a",
+    "na",
+    "none",
+})
+
+
+def _normalize_preferred_window_safe(raw: Optional[str]) -> Optional[str]:
+    """Normalizes preferred window bucket names using flight_providers/flight_finder if present, else locally."""
+    if raw is None:
+        return None
+    for mod_name in ("actions.flight_providers", "actions.flight_finder"):
+        try:
+            mod = __import__(mod_name, fromlist=["_normalize_preferred_window"])
+            fn = getattr(mod, "_normalize_preferred_window", None)
+            if callable(fn):
+                return fn(raw)
+        except Exception:
+            pass
+    cleaned = str(raw).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in ("beginning", "early", "start", "first"):
+        return "beginning"
+    if cleaned in ("mid", "middle"):
+        return "mid"
+    if cleaned in ("end", "late", "last"):
+        return "end"
+    return None
+
+
+def _extract_preferred_window_safe(*texts: Optional[str]) -> Optional[str]:
+    """Extracts 'beginning'|'mid'|'end' from free-text window phrases."""
+    for text in texts:
+        if not text or not isinstance(text, str):
+            continue
+        for mod_name in ("actions.flight_providers", "actions.flight_finder"):
+            try:
+                mod = __import__(mod_name, fromlist=["_extract_preferred_window"])
+                fn = getattr(mod, "_extract_preferred_window", None)
+                if callable(fn):
+                    res = fn(text)
+                    if res:
+                        return res
+            except Exception:
+                pass
+        low = text.lower()
+        if re.search(r"\b(?:beginning|early|start\s+of|first\s+week)\b", low):
+            return "beginning"
+        if re.search(r"\b(?:mid(?:dle)?(?:\s+of)?(?:\s+|-|$)|mid[- ]?month)\b", low):
+            return "mid"
+        if re.search(r"\b(?:end\s+of|near\s+(?:the\s+)?end|late\s+(?:in|this|next)|last\s+week)\b", low):
+            return "end"
+    return None
+
+
+def _compute_price_ranges_safe(
+    daily_fares: dict[str, int],
+    window_start: str,
+    window_end: str,
+    trip_days: Optional[int] = None,
+    preferred_window: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Computes 3-bucket price ranges via flight_providers if available, else local 3-way slicing."""
+    eff_pref = _normalize_preferred_window_safe(preferred_window)
+    try:
+        from actions import flight_providers as _fp
+        fn = getattr(_fp, "build_price_ranges_from_daily_fares", None)
+        if callable(fn):
+            return fn(
+                daily_fares or {},
+                window_start,
+                window_end,
+                trip_days=trip_days,
+                preferred_window=eff_pref,
+            )
+    except Exception:
+        pass
+
+    try:
+        ws = datetime.strptime(window_start, "%Y-%m-%d")
+        we = datetime.strptime(window_end, "%Y-%m-%d")
+    except Exception:
+        return []
+    if we < ws:
+        return []
+
+    total_days = (we - ws).days + 1
+    if total_days >= 3:
+        split1 = total_days // 3
+        split2 = (2 * total_days) // 3
+        ranges_bounds = [
+            ("beginning", "Beginning", ws, ws + timedelta(days=split1 - 1)),
+            ("mid", "Mid", ws + timedelta(days=split1), ws + timedelta(days=split2 - 1)),
+            ("end", "End", ws + timedelta(days=split2), we),
+        ]
+    elif total_days == 2:
+        ranges_bounds = [
+            ("beginning", "Beginning", ws, ws),
+            ("mid", "Mid", ws, we),
+            ("end", "End", we, we),
+        ]
+    else:
+        ranges_bounds = [
+            ("beginning", "Beginning", ws, we),
+            ("mid", "Mid", ws, we),
+            ("end", "End", ws, we),
+        ]
+
+    fares = daily_fares if isinstance(daily_fares, dict) else {}
+    buckets: list[dict[str, Any]] = []
+    for key, label, b_start, b_end in ranges_bounds:
+        s_iso = b_start.strftime("%Y-%m-%d")
+        e_iso = b_end.strftime("%Y-%m-%d")
+        in_bucket = sorted(
+            (iso, int(p))
+            for iso, p in fares.items()
+            if isinstance(iso, str)
+            and s_iso <= iso <= e_iso
+            and isinstance(p, (int, float))
+            and not isinstance(p, bool)
+            and int(p) > 0
+        )
+        if in_bucket:
+            prices = [p for _, p in in_bucket]
+            best_iso, _ = min(in_bucket, key=lambda kv: (kv[1], kv[0]))
+            best_ret: Optional[str] = None
+            if trip_days:
+                best_ret = (datetime.strptime(best_iso, "%Y-%m-%d") + timedelta(days=int(trip_days))).strftime("%Y-%m-%d")
+            min_p: Optional[int] = min(prices)
+            max_p: Optional[int] = max(prices)
+        else:
+            best_iso = None
+            best_ret = None
+            min_p = None
+            max_p = None
+
+        buckets.append({
+            "bucket": key,
+            "label": label,
+            "start_date": s_iso,
+            "end_date": e_iso,
+            "min_price": min_p,
+            "max_price": max_p,
+            "best_date": best_iso,
+            "best_return_date": best_ret,
+            "selected": bool(eff_pref and key == eff_pref),
+        })
+    return buckets
+
+
+def _format_price_ranges_summary(
+    price_ranges: list[dict],
+    currency: str = "CAD",
+    preferred_window: Optional[str] = None,
+) -> str:
+    """Formats a concise 3-bucket summary, e.g. 'Beginning ($1940–$2010), Mid* ($1890–$1985), End (N/A) CAD'."""
+    if not isinstance(price_ranges, list) or not price_ranges:
+        return ""
+    eff_pref = _normalize_preferred_window_safe(preferred_window)
+    curr = (currency or "CAD").strip().upper()
+    parts: list[str] = []
+    has_price = False
+
+    for b in price_ranges:
+        if not isinstance(b, dict):
+            continue
+        key = str(b.get("bucket") or "").strip().lower()
+        label = str(b.get("label") or key.capitalize() or "Range").strip()
+        is_sel = bool(b.get("selected")) or (bool(eff_pref) and key == eff_pref)
+        star = "*" if is_sel else ""
+        min_p = b.get("min_price")
+        max_p = b.get("max_price")
+        if isinstance(min_p, (int, float)) and not isinstance(min_p, bool) and int(min_p) > 0:
+            has_price = True
+            min_i = int(round(min_p))
+            if isinstance(max_p, (int, float)) and not isinstance(max_p, bool) and int(max_p) > 0:
+                max_i = int(round(max_p))
+                price_txt = f"(${min_i})" if min_i == max_i else f"(${min_i}–${max_i})"
+            else:
+                price_txt = f"(${min_i})"
+        else:
+            price_txt = "(N/A)"
+        parts.append(f"{label}{star} {price_txt}")
+
+    if not parts:
+        return ""
+    summary = ", ".join(parts)
+    return f"{summary} {curr}" if (has_price and curr) else summary
+
+
+def _scan_flexible_range_compat(**kwargs: Any) -> dict:
+    """Calls scan_flexible_range, forwarding preferred_window only when supported by the target signature."""
+    try:
+        sig = inspect.signature(scan_flexible_range)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if not has_varkw and "preferred_window" not in sig.parameters:
+            kwargs.pop("preferred_window", None)
+    except (TypeError, ValueError):
+        pass
+    return scan_flexible_range(**kwargs)
+
+
+def _match_tracker_discounts(*carrier_sources: Any) -> list[dict[str, Any]]:
+    """Collects non-placeholder carrier names and matches airline discounts/coupons."""
+    carriers: list[str] = []
+    seen: set[str] = set()
+    for src in carrier_sources:
+        items = src if isinstance(src, (list, tuple)) else [src]
+        for raw in items:
+            if not isinstance(raw, str):
+                continue
+            cleaned = raw.strip()
+            low = cleaned.lower()
+            if not cleaned or low in _PLACEHOLDER_AIRLINES:
+                continue
+            if low not in seen:
+                seen.add(low)
+                carriers.append(cleaned)
+    if not carriers:
+        return []
+    return match_flight_discounts(carriers, profile=get_travel_prefs())
 
 
 @contextlib.contextmanager
@@ -397,6 +629,7 @@ def add_flight_tracker(
     trip_days: Optional[int | str] = None,
     currency: str = "CAD",
     on_progress: Optional[Callable[[str], None]] = None,
+    preferred_window: Optional[str] = None,
 ) -> dict:
     """Creates and persists a new exact-date or flexible-range flight price tracker."""
     if not origin or not destination:
@@ -408,6 +641,10 @@ def add_flight_tracker(
         return {"status": "error", "message": "Origin and destination cannot be the same airport."}
     curr = (currency or "CAD").strip().upper()
 
+    eff_pref = _normalize_preferred_window_safe(preferred_window)
+    if eff_pref is None:
+        eff_pref = _extract_preferred_window_safe(search_month, end_month, date, date_end)
+
     is_flexible = bool(
         str(mode or "").strip().lower() == "flexible"
         or search_month
@@ -417,6 +654,8 @@ def add_flight_tracker(
 
     baggage_note: Optional[str] = None
     provider_name: Optional[str] = None
+    price_ranges: list[dict[str, Any]] = []
+    discounts: list[dict[str, Any]] = []
 
     try:
         if is_flexible:
@@ -442,7 +681,7 @@ def add_flight_tracker(
             if on_progress:
                 on_progress(f"[FlightTracker] Scanning baseline fares for {norm_origin} → {norm_dest} ({win_start} to {win_end})...")
 
-            scan_res = scan_flexible_range(
+            scan_res = _scan_flexible_range_compat(
                 origin=norm_origin,
                 destination=norm_dest,
                 window_start=win_start,
@@ -456,8 +695,9 @@ def add_flight_tracker(
                 airline=airline,
                 currency=curr,
                 on_progress=on_progress,
-                verify_best=True,
+                verify_best=False,
                 is_poll=False,
+                preferred_window=eff_pref,
             )
             provider_name = scan_res.get("provider") or ("serpapi" if get_serpapi_key() else "playwright")
             baggage_note = scan_res.get("baggage_note")
@@ -470,15 +710,90 @@ def add_flight_tracker(
 
             dur_entry = scan_res["durations"][0]
             vb = dur_entry["verified_best"]
-            dep_date = vb["date"]
-            ret_date = vb.get("return_date")
-            outbound = vb.get("outbound", [])
-            returning = vb.get("returning", [])
-            page_url = vb.get("page_url", "")
-            baseline_price = vb["price_int"]
-            best_airline = vb["airline"]
+            raw_ranges = dur_entry.get("price_ranges") or scan_res.get("price_ranges")
+            if isinstance(raw_ranges, list) and raw_ranges:
+                price_ranges = (
+                    [{**b, "selected": str(b.get("bucket") or "").lower() == eff_pref} for b in raw_ranges]
+                    if eff_pref
+                    else list(raw_ranges)
+                )
+            else:
+                price_ranges = _compute_price_ranges_safe(
+                    dur_entry.get("daily_fares") or {},
+                    win_start,
+                    win_end,
+                    trip_days=chosen_trip_days,
+                    preferred_window=eff_pref,
+                )
+
+            selected_bucket = next(
+                (
+                    b for b in price_ranges
+                    if isinstance(b, dict)
+                    and (b.get("selected") or (eff_pref and str(b.get("bucket") or "").lower() == eff_pref))
+                    and b.get("best_date")
+                    and b.get("min_price") is not None
+                ),
+                None,
+            )
+            if eff_pref and selected_bucket is not None:
+                dep_date = selected_bucket["best_date"]
+                ret_date = selected_bucket.get("best_return_date")
+                if ret_date is None and eff_trip_type == "round_trip" and chosen_trip_days:
+                    ret_date = (
+                        datetime.strptime(dep_date, "%Y-%m-%d") + timedelta(days=int(chosen_trip_days))
+                    ).strftime("%Y-%m-%d")
+                baseline_price = int(selected_bucket["min_price"])
+                if vb.get("date") == dep_date:
+                    outbound = vb.get("outbound", [])
+                    returning = vb.get("returning", [])
+                    page_url = vb.get("page_url") or _build_google_flights_url(
+                        norm_origin,
+                        norm_dest,
+                        dep_date,
+                        return_date=None if eff_trip_type == "one_way" else ret_date,
+                        passengers=passengers,
+                        cabin=cabin,
+                        trip_type=eff_trip_type,
+                        currency=curr,
+                    )
+                    best_airline = vb.get("airline") or airline or "Available airline"
+                else:
+                    outbound = []
+                    returning = []
+                    page_url = _build_google_flights_url(
+                        norm_origin,
+                        norm_dest,
+                        dep_date,
+                        return_date=None if eff_trip_type == "one_way" else ret_date,
+                        passengers=passengers,
+                        cabin=cabin,
+                        trip_type=eff_trip_type,
+                        currency=curr,
+                    )
+                    best_airline = airline or "Available airline"
+            else:
+                dep_date = vb["date"]
+                ret_date = vb.get("return_date")
+                outbound = vb.get("outbound", [])
+                returning = vb.get("returning", [])
+                page_url = vb.get("page_url") or _build_google_flights_url(
+                    norm_origin,
+                    norm_dest,
+                    dep_date,
+                    return_date=None if eff_trip_type == "one_way" else ret_date,
+                    passengers=passengers,
+                    cabin=cabin,
+                    trip_type=eff_trip_type,
+                    currency=curr,
+                )
+                vb_price = vb.get("price_int")
+                baseline_price = int(vb_price) if isinstance(vb_price, (int, float)) and vb_price < 999999 else dur_entry["price_min"]
+                best_airline = vb.get("airline") or airline or "Available airline"
+
             price_band_low = dur_entry["price_min"]
             price_band_high = dur_entry["price_low_ceiling"]
+            discounts = _match_tracker_discounts(best_airline, [o.get("airline", "") for o in (outbound or [])], airline)
             itinerary_desc = (
                 f"Best in window {win_start}..{win_end}: {dep_date}"
                 + (f" to {ret_date}" if ret_date else " (one-way)")
@@ -555,6 +870,7 @@ def add_flight_tracker(
             )
             if best_nonstop and best_nonstop != best_candidate:
                 itinerary_desc += f"; Nonstop: {best_nonstop.get('airline')} at {best_nonstop.get('price')}"
+            discounts = _match_tracker_discounts(best_airline, [o.get("airline", "") for o in (outbound or [])], airline)
     except FlightQuotaExceededError as qe:
         return {"status": "error", "message": str(qe)}
 
@@ -578,6 +894,9 @@ def add_flight_tracker(
         "window_start": win_start,
         "window_end": win_end,
         "trip_days": chosen_trip_days,
+        "preferred_window": eff_pref if tracker_mode == "flexible" else None,
+        "price_ranges": price_ranges if tracker_mode == "flexible" else [],
+        "discounts": discounts,
         "best_date": dep_date,
         "best_return_date": ret_date,
         "price_band_low": price_band_low,
@@ -633,12 +952,17 @@ def add_flight_tracker(
     if tracker_mode == "flexible":
         dur_desc = "one-way" if eff_trip_type == "one_way" else f"{chosen_trip_days}-day round-trip"
         best_span = f"{dep_date} to {ret_date}" if ret_date else dep_date
+        pref_desc = f" (preferred window: {eff_pref})" if eff_pref else ""
+        ranges_summary = _format_price_ranges_summary(price_ranges, currency=curr, preferred_window=eff_pref)
+        ranges_part = f" Price ranges: {ranges_summary}." if ranges_summary else ""
+        disc_spoken = format_discounts_spoken(discounts, max_items=1) if discounts else ""
+        disc_part = f" {disc_spoken}" if disc_spoken else ""
         msg = (
             f"{route_prefix}Tracking flexible {dur_desc} flights from {norm_origin} to {norm_dest} "
-            f"between {win_start} and {win_end}{bag_str}. Current lowest price band is "
-            f"${price_band_low}–${price_band_high} {curr}, with the best verified fare at "
-            f"${baseline_price} {curr} ({best_span} on {best_airline}). "
-            f"I'll poll at 5:00 PM and 8:30 PM until {expires_at[:10]} and alert you if prices drop.{note_suffix}"
+            f"between {win_start} and {win_end}{pref_desc}{bag_str}. Current lowest price band is "
+            f"${price_band_low}–${price_band_high} {curr}, with the best fare at "
+            f"${baseline_price} {curr} ({best_span} on {best_airline}).{ranges_part} "
+            f"I'll poll at 5:00 PM and 8:30 PM until {expires_at[:10]} and alert you if prices drop.{disc_part}{note_suffix}"
         )
     else:
         trip_desc = f"{dep_date} to {ret_date}" if ret_date else f"{dep_date} (one-way)"
@@ -709,6 +1033,9 @@ def poll_tracker(tracker: dict, is_poll: bool = True) -> Optional[dict]:
     page_url = ""
     verified_failed = False
 
+    price_ranges: list[dict[str, Any]] = list(tracker.get("price_ranges") or [])
+    pref_window = _normalize_preferred_window_safe(tracker.get("preferred_window"))
+
     if tracker_mode == "flexible":
         win_start_dt = max(today_dt, datetime.strptime(tracker["window_start"], "%Y-%m-%d"))
         win_end_dt = datetime.strptime(tracker["window_end"], "%Y-%m-%d")
@@ -720,11 +1047,14 @@ def poll_tracker(tracker: dict, is_poll: bool = True) -> Optional[dict]:
         if clamped_end is not None:
             win_end_dt = clamped_end
 
-        scan_res = scan_flexible_range(
+        eff_win_start = win_start_dt.strftime("%Y-%m-%d")
+        eff_win_end = win_end_dt.strftime("%Y-%m-%d")
+
+        scan_res = _scan_flexible_range_compat(
             origin=norm_origin,
             destination=norm_dest,
-            window_start=win_start_dt.strftime("%Y-%m-%d"),
-            window_end=win_end_dt.strftime("%Y-%m-%d"),
+            window_start=eff_win_start,
+            window_end=eff_win_end,
             durations=[tracker.get("trip_days")],
             trip_type=eff_trip_type,
             passengers=tracker.get("passengers", 1),
@@ -735,6 +1065,7 @@ def poll_tracker(tracker: dict, is_poll: bool = True) -> Optional[dict]:
             currency=curr,
             verify_best=False,
             is_poll=is_poll,
+            preferred_window=pref_window,
         )
         if scan_res.get("provider"):
             provider_name = scan_res["provider"]
@@ -749,47 +1080,46 @@ def poll_tracker(tracker: dict, is_poll: bool = True) -> Optional[dict]:
         vb = d_entry["verified_best"]
         price_band_low = d_entry["price_min"]
         price_band_high = d_entry["price_low_ceiling"]
+
+        raw_ranges = d_entry.get("price_ranges") or scan_res.get("price_ranges")
+        if isinstance(raw_ranges, list) and raw_ranges:
+            price_ranges = (
+                [{**b, "selected": str(b.get("bucket") or "").lower() == pref_window} for b in raw_ranges]
+                if pref_window
+                else list(raw_ranges)
+            )
+        else:
+            price_ranges = _compute_price_ranges_safe(
+                d_entry.get("daily_fares") or {},
+                eff_win_start,
+                eff_win_end,
+                trip_days=tracker.get("trip_days"),
+                preferred_window=pref_window,
+            )
+
         best_date = vb["date"]
         best_ret_date = vb.get("return_date")
-        grid_min = d_entry["price_min"]
-
-        if grid_min < prev_lowest:
-            v_out, v_ret, v_url, v_bag_note = search_flights(
-                origin=norm_origin,
-                destination=norm_dest,
-                date=best_date,
-                return_date=best_ret_date,
-                passengers=tracker.get("passengers", 1),
-                cabin=tracker.get("cabin", "economy"),
-                carry_on=tracker.get("carry_on", 0),
-                checked_bags=tracker.get("checked_bags", 0),
-                airline=tracker.get("airline"),
-                trip_type=eff_trip_type,
-                currency=curr,
-                fetch_return_legs=False,
-                is_poll=is_poll,
-            )
-            if v_bag_note is not None:
-                baggage_note = v_bag_note
-            outbound = v_out
-            returning = v_ret
-            page_url = v_url or vb.get("page_url", "")
-            _, verified_price, verified_airline, _ = _select_best_candidate(
-                outbound, returning, eff_trip_type, tracker.get("airline")
-            )
-            if verified_price < 999999:
-                current_price = verified_price
-                current_airline = verified_airline
-            else:
-                verified_failed = True
-                current_price = verified_price
-                current_airline = tracker.get("best_airline") or vb.get("airline") or "Unknown"
-        else:
-            current_price = grid_min
-            current_airline = tracker.get("best_airline") or vb.get("airline") or "Unknown"
-            outbound = []
-            returning = []
-            page_url = ""
+        vb_price = vb.get("price_int")
+        if vb_price is None or _price_to_int(vb_price) >= 999999:
+            vb_price = _price_to_int(vb.get("price"))
+        current_price = (
+            int(vb_price)
+            if isinstance(vb_price, (int, float)) and not isinstance(vb_price, bool) and 0 < vb_price < 999999
+            else d_entry["price_min"]
+        )
+        current_airline = vb.get("airline") or tracker.get("best_airline") or tracker.get("airline") or "Available airline"
+        outbound = vb.get("outbound") or []
+        returning = vb.get("returning") or []
+        page_url = vb.get("page_url") or _build_google_flights_url(
+            norm_origin,
+            norm_dest,
+            best_date,
+            return_date=None if eff_trip_type == "one_way" else best_ret_date,
+            passengers=tracker.get("passengers", 1),
+            cabin=tracker.get("cabin", "economy"),
+            trip_type=eff_trip_type,
+            currency=curr,
+        )
     else:
         _LAST_PROVIDER_LOCAL.provider = None
         outbound, returning, page_url, exact_bag_note = search_flights(
@@ -859,6 +1189,14 @@ def poll_tracker(tracker: dict, is_poll: bool = True) -> Optional[dict]:
     price_dropped = (not verified_failed) and (current_price < prev_lowest)
     drop_amount = prev_lowest - current_price if price_dropped else 0
 
+    matched_discounts = _match_tracker_discounts(
+        current_airline,
+        tracker.get("best_airline"),
+        tracker.get("airline"),
+        [o.get("airline", "") for o in (outbound or tracker.get("top_options") or [])],
+    )
+    eff_discounts = matched_discounts if matched_discounts else list(tracker.get("discounts") or [])
+
     data = _load_data()
     alert_info = None
 
@@ -873,6 +1211,7 @@ def poll_tracker(tracker: dict, is_poll: bool = True) -> Optional[dict]:
                 t["top_options"] = outbound[:5]
             if page_url:
                 t["best_page_url"] = page_url
+            t["discounts"] = eff_discounts
             if tracker_mode == "flexible":
                 if price_dropped or not t.get("best_date"):
                     t["date"] = best_date
@@ -881,6 +1220,7 @@ def poll_tracker(tracker: dict, is_poll: bool = True) -> Optional[dict]:
                     t["best_return_date"] = best_ret_date
                 t["price_band_low"] = price_band_low
                 t["price_band_high"] = price_band_high
+                t["price_ranges"] = price_ranges
 
             t["history"].append({
                 "timestamp": now.isoformat(),
@@ -906,15 +1246,22 @@ def poll_tracker(tracker: dict, is_poll: bool = True) -> Optional[dict]:
                 bag_str = f" (includes {' and '.join(bag_parts)})" if bag_parts else ""
                 bag_suffix = f" {eff_bag_note}" if eff_bag_note else ""
                 date_note = f" for {best_date}" + (f" to {best_ret_date}" if best_ret_date else "")
+                ranges_summary = (
+                    _format_price_ranges_summary(price_ranges, currency=curr, preferred_window=t.get("preferred_window"))
+                    if tracker_mode == "flexible" and price_ranges
+                    else ""
+                )
+                ranges_line = f"\nPrice ranges: {ranges_summary}" if ranges_summary else ""
+                ranges_spoken = f" Price ranges: {ranges_summary}." if ranges_summary else ""
 
                 alert_title = f"✈️ Flight Price Drop: ${current_price} {curr}"
                 alert_body = (
                     f"{t['origin']} → {t['destination']}{date_note} on {current_airline} dropped by ${drop_amount}!\n"
-                    f"New price: ${current_price} {curr}{bag_str}.{bag_suffix}"
+                    f"New price: ${current_price} {curr}{bag_str}.{ranges_line}{bag_suffix}"
                 )
                 spoken_alert = (
                     f"Flight price alert: Fares from {t['origin']} to {t['destination']}{date_note} "
-                    f"dropped by ${drop_amount} down to ${current_price} {curr} on {current_airline}{bag_str}.{bag_suffix}"
+                    f"dropped by ${drop_amount} down to ${current_price} {curr} on {current_airline}{bag_str}.{ranges_spoken}{bag_suffix}"
                 )
 
                 _send_desktop_notification(alert_title, alert_body)
@@ -929,6 +1276,10 @@ def poll_tracker(tracker: dict, is_poll: bool = True) -> Optional[dict]:
                     "airline": current_airline,
                     "best_date": best_date,
                     "best_return_date": best_ret_date,
+                    "currency": curr,
+                    "preferred_window": t.get("preferred_window"),
+                    "price_ranges": price_ranges if tracker_mode == "flexible" else (t.get("price_ranges") or []),
+                    "discounts": eff_discounts,
                     "spoken_alert": spoken_alert,
                 }
 
@@ -1042,6 +1393,9 @@ def serialize_tracker(t: dict) -> dict:
         "expires_at": t.get("expires_at", ""),
         "created_at": t.get("created_at", ""),
         "history_count": len(t.get("history", []) or []),
+        "preferred_window": t.get("preferred_window"),
+        "price_ranges": t.get("price_ranges") or [],
+        "discounts": t.get("discounts") or [],
     }
 
 
@@ -1109,9 +1463,17 @@ def list_flight_trackers(include_expired: bool = False) -> str:
             best_d = t.get("best_date") or t.get("date")
             best_r = t.get("best_return_date") or t.get("return_date")
             best_span = f"{best_d} to {best_r}" if best_r else best_d
+            pref_win = t.get("preferred_window")
+            pref_str = f", preferred: {pref_win}" if pref_win else ""
+            ranges_txt = _format_price_ranges_summary(
+                t.get("price_ranges") or [],
+                currency=curr,
+                preferred_window=pref_win,
+            )
+            ranges_part = f" Ranges: {ranges_txt}." if ranges_txt else ""
             lines.append(
-                f"{i}. {t['origin']} to {t['destination']} ({dur_str}, window {t.get('window_start')} to {t.get('window_end')}){bag_str}. "
-                f"Lowest seen: ${t.get('lowest_seen_price', t.get('baseline_price'))} {curr} on {t.get('best_airline')} ({best_span}). "
+                f"{i}. {t['origin']} to {t['destination']} ({dur_str}, window {t.get('window_start')} to {t.get('window_end')}{pref_str}){bag_str}. "
+                f"Lowest seen: ${t.get('lowest_seen_price', t.get('baseline_price'))} {curr} on {t.get('best_airline')} ({best_span}).{ranges_part} "
                 f"Tracking until {exp_str}."
             )
         else:

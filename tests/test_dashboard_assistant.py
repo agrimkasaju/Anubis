@@ -756,3 +756,137 @@ def test_assistant_bug_fix_regressions(tmp_path: Path, monkeypatch: pytest.Monke
     st = da.get_poll_status()
     assert st["quota_paused"] is True
     assert "limit" in (st["quota_pause_reason"] or "").lower()
+
+
+def test_preferred_window_parsing_forwarding_and_range_chips(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Typo month & sub-month phrase extraction
+    w_typo = da._parse_travel_window_text("mid Septemeber", today=FIXED_TODAY)
+    assert w_typo["mode"] == "range"
+    assert w_typo["search_month"] == "September"
+    assert w_typo["preferred_window"] == "mid"
+
+    w_beg = da._parse_travel_window_text("beginning of the month", today=FIXED_TODAY)
+    assert w_beg["mode"] == "range"
+    assert w_beg["search_month"] == "December 2026"
+    assert w_beg["preferred_window"] == "beginning"
+
+    w_end = da._parse_travel_window_text("near end of month", today=FIXED_TODAY)
+    assert w_end["mode"] == "range"
+    assert w_end["search_month"] == "December 2026"
+    assert w_end["preferred_window"] == "end"
+
+    # Route parser stops cleanly before preferred_window phrases
+    assert da._parse_route_text("flights from Ottawa to Dubai mid Septemeber for 2 weeks") == ("Ottawa", "Dubai")
+    assert da._parse_route_text("from Ottawa to Dubai near end of month for 2 weeks") == ("Ottawa", "Dubai")
+
+    # _shift_slots_month preserves preferred_window
+    shifted = da._shift_slots_month(
+        {"search_month": "September 2027", "preferred_window": "mid"},
+        delta_months=1,
+        today=FIXED_TODAY,
+    )
+    assert shifted["search_month"] == "October 2027"
+    assert shifted["preferred_window"] == "mid"
+
+    # 2. Chat forwards preferred_window to flight_finder_structured and returns bucket chips + Get Coupon
+    da.reset_session("s_pref_win")
+    monkeypatch.setattr(da.client, "chat_json", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("offline")))
+    captured_search: list[dict] = []
+    captured_track: list[dict] = []
+
+    def fake_search(params, on_progress=None, allow_open_browser=False):
+        captured_search.append(dict(params))
+        return _sample_structured_flight(
+            search_params={**params, "mode": "range", "preferred_window": params.get("preferred_window")},
+            preferred_window=params.get("preferred_window"),
+            price_ranges=[
+                {"bucket": "beginning", "label": "Beginning (Sep 1–10)", "min_price": 1940, "max_price": 2010, "selected": False},
+                {"bucket": "mid", "label": "Mid (Sep 11–20)", "min_price": 1890, "max_price": 1985, "selected": True},
+                {"bucket": "end", "label": "End (Sep 21–30)", "min_price": 1960, "max_price": 2120, "selected": False},
+            ],
+        )
+
+    monkeypatch.setattr(da, "flight_finder_structured", fake_search)
+    monkeypatch.setattr(
+        da,
+        "add_flight_tracker",
+        lambda **kw: captured_track.append(kw) or {"status": "success", "tracker": {"id": "ft_mid"}, "message": "Tracking."},
+    )
+    monkeypatch.setattr(da, "list_flight_trackers_structured", lambda include_expired=False: [])
+
+    res = da.handle_chat(
+        "s_pref_win",
+        message="find cheapest flights from Ottawa to Dubai mid Septemeber for 2 weeks",
+        today=FIXED_TODAY,
+    )
+    assert res["status"] == "running"
+    task = _wait_for_task(res["task_id"])
+    assert captured_search[0]["preferred_window"] == "mid"
+    assert captured_search[0]["search_month"] == "September"
+
+    labels = [c["label"] for c in task["result"]["followups"]]
+    assert any("Beginning" in lbl for lbl in labels)
+    assert any("End" in lbl for lbl in labels)
+    assert not any(lbl.startswith("Mid") for lbl in labels)
+    assert "Get Coupon" in labels
+    assert "Check student discounts" in labels
+
+    # 3. Tracking from context preserves preferred_window
+    r_trk = da.handle_chat("s_pref_win", message="track this route", today=FIXED_TODAY)
+    assert r_trk["assistant_state"] == "awaiting_followup"
+    r_trk2 = da.handle_chat("s_pref_win", action=r_trk["followups"][0]["action"], today=FIXED_TODAY)
+    _wait_for_task(r_trk2["task_id"])
+    assert captured_track[0]["preferred_window"] == "mid"
+
+
+def test_unified_get_coupon_and_check_student_discounts_actions(monkeypatch: pytest.MonkeyPatch) -> None:
+    da.reset_session("s_coupons")
+    monkeypatch.setattr(da, "get_travel_prefs", lambda: {"student": False, "card_programs": [], "show_web_coupon_links": True})
+
+    # 1. get_coupon from flight search result (catalog + coupon lookup links)
+    res_qatar = da.handle_chat(
+        "s_coupons",
+        action={"type": "get_coupon", "payload": {"airlines": ["Qatar Airways"]}},
+        today=FIXED_TODAY,
+    )
+    assert res_qatar["status"] == "completed"
+    assert res_qatar["assistant_state"] == "success"
+    urls = [link["url"] for link in res_qatar["card"]["links"]]
+    assert any("qatarairways.com" in u for u in urls)
+    assert any("simplycodes.com/store/qatar-airways" in u for u in urls)
+
+    # 2. get_coupon from a tracked route (tracker_id) with non-catalog carrier ("WestJet")
+    monkeypatch.setattr(
+        da,
+        "list_flight_trackers_structured",
+        lambda include_expired=False: [
+            {
+                "id": "ft_wj_1",
+                "status": "ACTIVE",
+                "origin": "YOW",
+                "destination": "YYC",
+                "best_airline": "WestJet",
+                "airline": None,
+                "discounts": [],
+            }
+        ],
+    )
+    res_trk = da.handle_chat(
+        "s_coupons",
+        action={"type": "get_coupon", "payload": {"tracker_id": "ft_wj_1"}},
+        today=FIXED_TODAY,
+    )
+    assert res_trk["status"] == "completed"
+    assert res_trk["assistant_state"] == "success"
+    assert any("simplycodes.com/store/westjet" in link["url"] for link in res_trk["card"]["links"])
+
+    # 3. check_student_discounts on non-catalog carrier does NOT mislabel coupon_lookup as a student discount
+    res_stu_wj = da.handle_chat(
+        "s_coupons",
+        action={"type": "check_student_discounts", "payload": {"airlines": ["WestJet"]}},
+        today=FIXED_TODAY,
+    )
+    assert res_stu_wj["status"] == "completed"
+    assert "no verified student discount" in res_stu_wj["spoken"].lower()
+    assert "verified discount available" not in res_stu_wj["spoken"].lower()
+    assert any("simplycodes.com/store/westjet" in link["url"] for link in res_stu_wj["card"]["links"])

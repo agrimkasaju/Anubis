@@ -29,6 +29,7 @@ def test_match_flight_discounts_multi_carrier_parsing_and_dedup() -> None:
     assert "Air Canada Student Offers & Flight Pass" in program_names
     assert all(fd.is_safe_discount_url(o["official_url"]) for o in offers)
     assert all(o["web_lookup_url"] and fd.is_safe_discount_url(o["web_lookup_url"]) for o in offers)
+    assert all(o["coupon_lookup_url"] == o["web_lookup_url"] for o in offers)
 
 
 def test_match_flight_discounts_student_and_card_program_ranking() -> None:
@@ -51,6 +52,7 @@ def test_match_flight_discounts_student_and_card_program_ranking() -> None:
     assert card_offers[0]["category"] == "card_perk"
     assert card_offers[0]["eligible_highlight"] is True
     assert all(o["web_lookup_url"] is None for o in card_offers)
+    assert all(o["coupon_lookup_url"] is None for o in card_offers)
     student_rows = [o for o in card_offers if o["category"] == "student"]
     assert student_rows and all(o["eligible_highlight"] is False for o in student_rows)
 
@@ -184,3 +186,62 @@ def test_spoken_empty_summary_and_travel_prefs_case_dedup(tmp_path: Path, monkey
     preserved = app_config.save_travel_prefs({"student": None, "card_programs": ["Aeroplan", "aeroplan", "AMEX_MR"]})
     assert preserved["student"] is True
     assert preserved["card_programs"] == ["Aeroplan", "AMEX_MR"]
+
+
+def test_non_catalog_carrier_coupon_lookup_and_adversarial_inputs() -> None:
+    westjet = fd.match_flight_discounts(
+        ["WestJet"],
+        profile={"show_web_coupon_links": True},
+    )
+    assert len(westjet) == 1
+    assert westjet[0]["carrier"] == "WestJet"
+    assert westjet[0]["category"] == "coupon_lookup"
+    assert westjet[0]["official_url"] is None
+    assert westjet[0]["coupon_lookup_url"] == "https://simplycodes.com/store/westjet"
+    assert westjet[0]["web_lookup_url"] == westjet[0]["coupon_lookup_url"]
+    assert fd.is_safe_discount_url(westjet[0]["coupon_lookup_url"])
+
+    china_southern = fd.match_flight_discounts(
+        ["China Southern", "Flair Airlines", "WestJet"],
+        profile={"show_web_coupon_links": True},
+    )
+    urls = [o["coupon_lookup_url"] for o in china_southern]
+    assert urls == [
+        "https://simplycodes.com/store/china-southern",
+        "https://simplycodes.com/store/flair-airlines",
+        "https://simplycodes.com/store/westjet",
+    ]
+    assert all(o["official_url"] is None and fd.is_safe_discount_url(o["coupon_lookup_url"]) for o in china_southern)
+
+    # show_web_coupon_links=False omits external lookup links for non-catalog carriers
+    disabled = fd.match_flight_discounts(
+        ["WestJet", "China Southern"],
+        profile={"show_web_coupon_links": False},
+    )
+    assert disabled == []
+
+    # Placeholders produce no fallback coupon lookups
+    placeholders = fd.match_flight_discounts(
+        ["Available airline", "Unknown", "Multiple airlines", "x"],
+        profile={"show_web_coupon_links": True},
+    )
+    assert placeholders == []
+
+    # Adversarial inputs must never emit non-allowlisted URLs or unsafe schemes
+    for bad_input in (
+        ["https://evil.com"],
+        ["WestJet/../evil"],
+        ["user:pass@evil.com"],
+        ["http://simplycodes.com/store/westjet"],
+    ):
+        result = fd.match_flight_discounts(bad_input, profile={"show_web_coupon_links": True})
+        assert result == []
+        for item in result:
+            if item.get("official_url") is not None:
+                assert fd.is_safe_discount_url(item["official_url"])
+            if item.get("coupon_lookup_url") is not None:
+                assert fd.is_safe_discount_url(item["coupon_lookup_url"])
+
+    # Spoken formatting handles coupon_lookup entries without promo codes cleanly
+    spoken_lookup = fd.format_discounts_spoken(westjet)
+    assert spoken_lookup == "Coupon lookup available: WestJet coupons on SimplyCodes."

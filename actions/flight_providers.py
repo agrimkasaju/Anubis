@@ -5,6 +5,7 @@ Flight search providers, atomic persistence helpers, and SerpApi quota ledger.
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import json
 import logging
@@ -455,6 +456,7 @@ class FlightProvider(Protocol):
         on_progress: Callable[[str], None] | None = None,
         verify_best: bool = True,
         is_poll: bool = False,
+        preferred_window: str | None = None,
     ) -> dict:
         ...
 
@@ -486,6 +488,109 @@ def _build_google_flights_url(
         cabin_code = _CABIN_CODE.get(cabin.lower(), "1")
         url += f"&cabin={cabin_code}"
     return url
+
+
+def _normalize_preferred_window_value(val: Any) -> str | None:
+    if val is None or isinstance(val, bool):
+        return None
+    low = str(val).strip().lower()
+    if low in ("beginning", "mid", "end"):
+        return low
+    return None
+
+
+def build_price_ranges_from_daily_fares(
+    daily_fares: dict[str, int],
+    window_start: str,
+    window_end: str,
+    trip_days: int | None = None,
+    preferred_window: str | None = None,
+) -> list[dict[str, Any]]:
+    """Slices daily_fares into 3 month-window buckets (beginning, mid, end)."""
+    eff_pref = _normalize_preferred_window_value(preferred_window)
+    win_start_dt = datetime.strptime(window_start, "%Y-%m-%d")
+    win_end_dt = datetime.strptime(window_end, "%Y-%m-%d")
+
+    if (win_start_dt.year, win_start_dt.month) == (win_end_dt.year, win_end_dt.month):
+        year, month = win_start_dt.year, win_start_dt.month
+        last_day = calendar.monthrange(year, month)[1]
+        mon_abbr = calendar.month_abbr[month]
+        bucket_specs = [
+            ("beginning", f"Beginning ({mon_abbr} 1–10)", f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-10"),
+            ("mid", f"Mid ({mon_abbr} 11–20)", f"{year:04d}-{month:02d}-11", f"{year:04d}-{month:02d}-20"),
+            ("end", f"End ({mon_abbr} 21–{last_day})", f"{year:04d}-{month:02d}-21", f"{year:04d}-{month:02d}-{last_day:02d}"),
+        ]
+    else:
+        total_days = max(1, (win_end_dt - win_start_dt).days + 1)
+        if total_days >= 3:
+            c1 = max(1, total_days // 3)
+            c2 = max(c1 + 1, (2 * total_days) // 3)
+            b_start = win_start_dt
+            b_end = min(win_end_dt, win_start_dt + timedelta(days=c1 - 1))
+            m_start = min(win_end_dt, b_end + timedelta(days=1))
+            m_end = min(win_end_dt, win_start_dt + timedelta(days=c2 - 1))
+            e_start = min(win_end_dt, m_end + timedelta(days=1))
+            e_end = win_end_dt
+
+            def _fmt_span(title: str, s: datetime, e: datetime) -> str:
+                if (s.year, s.month) == (e.year, e.month):
+                    return f"{title} ({s.strftime('%b')} {s.day}–{e.day})"
+                return f"{title} ({s.strftime('%b')} {s.day}–{e.strftime('%b')} {e.day})"
+
+            bucket_specs = [
+                ("beginning", _fmt_span("Beginning", b_start, b_end), b_start.strftime("%Y-%m-%d"), b_end.strftime("%Y-%m-%d")),
+                ("mid", _fmt_span("Mid", m_start, m_end), m_start.strftime("%Y-%m-%d"), m_end.strftime("%Y-%m-%d")),
+                ("end", _fmt_span("End", e_start, e_end), e_start.strftime("%Y-%m-%d"), e_end.strftime("%Y-%m-%d")),
+            ]
+        else:
+            year, month = win_start_dt.year, win_start_dt.month
+            last_day = calendar.monthrange(year, month)[1]
+            mon_abbr = calendar.month_abbr[month]
+            bucket_specs = [
+                ("beginning", f"Beginning ({mon_abbr} 1–10)", f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-10"),
+                ("mid", f"Mid ({mon_abbr} 11–20)", f"{year:04d}-{month:02d}-11", f"{year:04d}-{month:02d}-20"),
+                ("end", f"End ({mon_abbr} 21–{last_day})", f"{year:04d}-{month:02d}-21", f"{year:04d}-{month:02d}-{last_day:02d}"),
+            ]
+
+    fares = daily_fares or {}
+    ranges: list[dict[str, Any]] = []
+    for bucket_name, label, start_date, end_date in bucket_specs:
+        matching = [(iso, price) for iso, price in fares.items() if start_date <= iso <= end_date]
+        selected = bucket_name == eff_pref
+        if not matching:
+            ranges.append({
+                "bucket": bucket_name,
+                "label": label,
+                "start_date": start_date,
+                "end_date": end_date,
+                "min_price": None,
+                "max_price": None,
+                "best_date": None,
+                "best_return_date": None,
+                "selected": selected,
+            })
+            continue
+
+        best_date, min_price = min(matching, key=lambda kv: (kv[1], kv[0]))
+        max_price = max(price for _, price in matching)
+        best_return_date = (
+            (datetime.strptime(best_date, "%Y-%m-%d") + timedelta(days=int(trip_days))).strftime("%Y-%m-%d")
+            if trip_days
+            else None
+        )
+        ranges.append({
+            "bucket": bucket_name,
+            "label": label,
+            "start_date": start_date,
+            "end_date": end_date,
+            "min_price": min_price,
+            "max_price": max_price,
+            "best_date": best_date,
+            "best_return_date": best_return_date,
+            "selected": selected,
+        })
+
+    return ranges
 
 
 def _pick_top_dates(daily_fares: dict[str, int], trip_days: int | None, count: int = 3) -> list[dict]:
@@ -983,9 +1088,11 @@ class SerpApiFlightProvider:
         on_progress: Callable[[str], None] | None = None,
         verify_best: bool = True,
         is_poll: bool = False,
+        preferred_window: str | None = None,
     ) -> dict:
         eff_currency = (currency or DEFAULT_CURRENCY).strip().upper()
         eff_trip_type = "round_trip" if trip_type == "round_trip" else "one_way"
+        eff_preferred = _normalize_preferred_window_value(preferred_window)
         adults = max(1, int(passengers))
         travel_class = _SERPAPI_CABIN_CLASS.get((cabin or "economy").strip().lower(), 1)
         dep_id = self._format_airport_param(origin)
@@ -1083,79 +1190,54 @@ class SerpApiFlightProvider:
             price_low_ceil = sorted_prices[min(len(sorted_prices) - 1, max(0, len(sorted_prices) // 4))]
             price_median = sorted_prices[len(sorted_prices) // 2]
             price_max = sorted_prices[-1]
-            top_dates = _pick_top_dates(daily_fares, d, count=3)
-            best_entry = top_dates[0]
 
-            if verify_best:
-                if on_progress:
-                    on_progress(
-                        f"[SerpApi] Verifying lowest {dur_label} fare on {best_entry['date']}..."
-                    )
-                out_cards, ret_cards, verified_url, _ = self.search_exact(
-                    origin=origin,
-                    destination=destination,
-                    date=best_entry["date"],
-                    return_date=best_entry["return_date"],
-                    passengers=adults,
-                    cabin=cabin,
-                    carry_on=carry_on,
-                    checked_bags=checked_bags,
-                    airline=airline,
-                    trip_type="round_trip" if d else "one_way",
-                    currency=eff_currency,
-                    fetch_return_legs=False,
-                    is_poll=is_poll,
-                )
-                priced = [f for f in out_cards if _price_to_int(f.get("price")) < 999999]
-                if airline_clean and priced:
-                    pref = [f for f in priced if airline_clean.lower() in f.get("airline", "").lower()]
-                    if pref:
-                        priced = pref
-                best_card = min(priced, key=lambda x: _price_to_int(x.get("price"))) if priced else {}
-                verified_int = _price_to_int(best_card.get("price"))
-                if verified_int >= 999999:
-                    verified_int = best_entry["grid_price"]
-
-                price_min = min(price_min, verified_int)
-                price_low_ceil = max(price_low_ceil, verified_int)
-                verified_best = {
-                    "date": best_entry["date"],
-                    "return_date": best_entry["return_date"],
-                    "price": f"${verified_int}",
-                    "price_int": verified_int,
-                    "airline": best_card.get("airline") or (airline or "Available airline"),
-                    "stops": best_card.get("stops", 0),
-                    "duration": best_card.get("duration", ""),
-                    "separate_tickets": bool(best_card.get("separate_tickets", False)),
-                    "outbound": out_cards,
-                    "returning": ret_cards,
-                    "page_url": verified_url,
+            price_ranges = build_price_ranges_from_daily_fares(
+                daily_fares,
+                window_start,
+                window_end,
+                trip_days=d,
+                preferred_window=eff_preferred,
+            )
+            selected_bucket = next(
+                (b for b in price_ranges if b["bucket"] == eff_preferred and b["best_date"] is not None),
+                None,
+            )
+            if selected_bucket is not None:
+                bucket_fares = {
+                    iso: p
+                    for iso, p in daily_fares.items()
+                    if selected_bucket["start_date"] <= iso <= selected_bucket["end_date"]
                 }
+                top_dates = _pick_top_dates(bucket_fares, d, count=3)
             else:
-                price_int = best_entry["grid_price"]
-                fallback_url = _build_google_flights_url(
-                    origin=origin,
-                    destination=destination,
-                    date=best_entry["date"],
-                    return_date=best_entry["return_date"],
-                    passengers=adults,
-                    cabin=cabin,
-                    trip_type="round_trip" if d else "one_way",
-                    currency=eff_currency,
-                )
-                verified_best = {
-                    "date": best_entry["date"],
-                    "return_date": best_entry["return_date"],
-                    "price": f"${price_int}",
-                    "price_int": price_int,
-                    "airline": airline or "",
-                    "stops": 0,
-                    "duration": "",
-                    "separate_tickets": False,
-                    "outbound": [],
-                    "returning": [],
-                    "page_url": fallback_url,
-                }
+                top_dates = _pick_top_dates(daily_fares, d, count=3)
+
+            best_entry = top_dates[0]
+            price_int = best_entry["grid_price"]
+            # Single-query enforcement: never call search_exact() from scan_range().
+            page_url = _build_google_flights_url(
+                origin=origin,
+                destination=destination,
+                date=best_entry["date"],
+                return_date=best_entry["return_date"],
+                passengers=adults,
+                cabin=cabin,
+                trip_type="round_trip" if d else "one_way",
+                currency=eff_currency,
+            )
+            verified_best = {
+                "date": best_entry["date"],
+                "return_date": best_entry["return_date"],
+                "price": f"${price_int}",
+                "price_int": price_int,
+                "airline": airline or "",
+                "stops": 0,
+                "duration": "",
+                "separate_tickets": False,
+                "outbound": [],
+                "returning": [],
+                "page_url": page_url,
+            }
 
             duration_results.append({
                 "trip_days": d,
@@ -1166,7 +1248,21 @@ class SerpApiFlightProvider:
                 "price_max": price_max,
                 "top_dates": top_dates,
                 "verified_best": verified_best,
+                "price_ranges": price_ranges,
+                "preferred_window": eff_preferred,
             })
+
+        if duration_results:
+            best_dur = min(duration_results, key=lambda x: x["verified_best"]["price_int"])
+            top_price_ranges = best_dur["price_ranges"]
+        else:
+            top_price_ranges = build_price_ranges_from_daily_fares(
+                {},
+                window_start,
+                window_end,
+                trip_days=eff_durations[0] if eff_durations else None,
+                preferred_window=eff_preferred,
+            )
 
         result: dict[str, Any] = {
             "status": "success" if duration_results else "empty",
@@ -1177,6 +1273,8 @@ class SerpApiFlightProvider:
             "window_end": window_end,
             "currency": eff_currency,
             "durations": duration_results,
+            "price_ranges": top_price_ranges,
+            "preferred_window": eff_preferred,
         }
         if int(checked_bags) > 0:
             result["baggage_note"] = _BAGGAGE_NOTE

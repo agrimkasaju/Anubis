@@ -175,7 +175,7 @@ def test_e2e_tracker_poller_quota_and_idempotent_calendar_sync(
     _isolate_state(tmp_path, monkeypatch)
     monkeypatch.setenv("SERPAPI_API_KEY", "test-serpapi-key-xyz")
     monkeypatch.setenv("SERPAPI_MONTHLY_LIMIT", "10")
-    monkeypatch.setenv("SERPAPI_POLL_BUDGET_LIMIT", "3")
+    monkeypatch.setenv("SERPAPI_POLL_BUDGET_LIMIT", "2")
     monkeypatch.setattr(ff, "get_serpapi_key", lambda: "test-serpapi-key-xyz")
     monkeypatch.setattr(ft, "get_serpapi_key", lambda: "test-serpapi-key-xyz")
 
@@ -187,16 +187,15 @@ def test_e2e_tracker_poller_quota_and_idempotent_calendar_sync(
             price = 1520 if poll_phase["step"] in ("baseline", "routine") else 1340
             return httpx.Response(
                 200,
-                json={"calendar": [{"departure": "2027-09-05", "price": price}]},
+                json={
+                    "calendar": [
+                        {"departure": "2027-09-05", "price": price},
+                        {"departure": "2027-09-14", "price": price + 40},
+                        {"departure": "2027-09-24", "price": price + 80},
+                    ]
+                },
             )
-        price = 1520 if poll_phase["step"] == "baseline" else 1340
-        return httpx.Response(
-            200,
-            json={
-                "best_flights": [_sample_qatar_flight(price=price, departure_token=None)],
-                "search_metadata": {"google_flights_url": "https://www.google.com/travel/flights?tfs=flex_trk"},
-            },
-        )
+        raise AssertionError(f"Unexpected non-calendar engine call during flexible tracker test: {engine}")
 
     transport = httpx.MockTransport(handler)
     orig_cls = fp.SerpApiFlightProvider
@@ -231,7 +230,7 @@ def test_e2e_tracker_poller_quota_and_idempotent_calendar_sync(
     fake_google_auth.get_target_calendar_id = lambda: "anubis-flights@group.calendar.google.com"
     monkeypatch.setitem(sys.modules, "actions.google_auth", fake_google_auth)
 
-    # 1. Create flexible tracker (baseline scan + verify_best=True -> 2 interactive credits)
+    # 1. Create flexible tracker (single google_flights_calendar query -> 1 interactive credit)
     created = ft.add_flight_tracker(
         origin="Calgary",
         destination="Nepal",
@@ -242,9 +241,11 @@ def test_e2e_tracker_poller_quota_and_idempotent_calendar_sync(
         checked_bags=1,
     )
     assert created["status"] == "success"
+    assert fp.get_flight_quota_status()["interactive_used"] == 1
     trk = created["tracker"]
     assert trk["origin"] == "YYC"
     assert trk["destination"] == "KTM"
+    assert len(trk["price_ranges"]) == 3
     assert trk["calendar_event_id"] == "evt_123"
     assert cal_calls[0]["op"] == "insert"
     assert cal_calls[0]["calendarId"] == "anubis-flights@group.calendar.google.com"
@@ -254,26 +255,31 @@ def test_e2e_tracker_poller_quota_and_idempotent_calendar_sync(
     assert "checked bag(s)" not in desc0
     assert "Baggage Note:" in desc0
 
-    # 2. Routine poll (no drop): 1 poll credit, preserves best_airline/top_options, patches same event
+    # 2. Routine poll (no drop): 1 poll credit, updates price_ranges, patches same event
     poll_phase["step"] = "routine"
     alert_none = ft.poll_tracker(ft.get_active_trackers()[0], is_poll=True)
     assert alert_none is None
     assert fp.get_flight_quota_status()["poll_used"] == 1
     persisted_after_routine = ft.get_active_trackers()[0]
-    assert persisted_after_routine["best_airline"] == "Qatar Airways"
-    assert len(persisted_after_routine["top_options"]) >= 1
+    assert persisted_after_routine["best_airline"] == "Available airline"
+    assert len(persisted_after_routine["price_ranges"]) == 3
     assert cal_calls[-1]["op"] == "patch"
     assert cal_calls[-1]["eventId"] == "evt_123"
 
-    # 3. Price-drop poll: 2 poll credits (calendar + verify exact), updates price & patches same event
+    # 3. Price-drop poll: strictly 1 poll credit (calendar only, no secondary exact search), updates price & patches same event
     poll_phase["step"] = "drop"
     alert_drop = ft.poll_tracker(ft.get_active_trackers()[0], is_poll=True)
     assert alert_drop is not None
     assert alert_drop["new_price"] == 1340
     assert alert_drop["drop_amount"] == 180
-    assert fp.get_flight_quota_status()["poll_used"] == 3
+    assert len(alert_drop["price_ranges"]) == 3
+    assert fp.get_flight_quota_status()["poll_used"] == 2
     assert cal_calls[-1]["op"] == "patch"
     assert cal_calls[-1]["eventId"] == "evt_123"
+
+    # format_poll_alert_summary avoids duplicating the 3-range sentence already in spoken_alert
+    formatted_alert = poller.format_poll_alert_summary(alert_drop)
+    assert formatted_alert.count("Price ranges:") == 1
 
     # 4. Missing OAuth token returns graceful (False, message)
     cal_enabled["ok"] = False
@@ -281,7 +287,7 @@ def test_e2e_tracker_poller_quota_and_idempotent_calendar_sync(
     assert ok_cal is False
     assert "not connected" in cal_msg.lower()
 
-    # 5. Poll budget exhausted (3/3): next poll raises FlightQuotaExceededError & poller pauses
+    # 5. Poll budget exhausted (2/2): next poll raises FlightQuotaExceededError & poller pauses
     with pytest.raises(fp.FlightQuotaExceededError):
         ft.poll_tracker(ft.get_active_trackers()[0], is_poll=True)
     should_run, skip_reason = poller._should_run_slot("17:00", 1, poller._default_poll_state(), datetime(2027, 9, 1, 17, 5))

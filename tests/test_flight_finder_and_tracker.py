@@ -854,7 +854,7 @@ def test_finder_and_tracker_bug_fix_regressions(tmp_path, monkeypatch):
     assert kept["best_date"] == "2027-09-05"
     assert kept["lowest_seen_price"] == 1500
 
-    # Verification returning empty flights on grid dip does not trigger false alert
+    # Single-query flexible poll uses calendar scan directly without calling search_flights, even on price drop
     monkeypatch.setattr(ft, "scan_flexible_range", lambda **kw: {
         "status": "success",
         "durations": [{
@@ -863,8 +863,148 @@ def test_finder_and_tracker_bug_fix_regressions(tmp_path, monkeypatch):
             "verified_best": {"date": "2027-09-10", "return_date": "2027-09-24", "price_int": 1200, "airline": ""},
         }],
     })
-    monkeypatch.setattr(ft, "search_flights", lambda **kw: ([], [], "", None))
+    monkeypatch.setattr(
+        ft,
+        "search_flights",
+        lambda **kw: (_ for _ in ()).throw(AssertionError("search_flights must not be called in flexible poll")),
+    )
+    dip_alert = ft.poll_tracker(ft.get_active_trackers()[0])
+    assert dip_alert is not None
+    assert dip_alert["new_price"] == 1200
+    assert dip_alert["best_date"] == "2027-09-10"
+
+    # Empty flexible scan skips alert cleanly
+    monkeypatch.setattr(ft, "scan_flexible_range", lambda **kw: {"status": "empty", "durations": []})
     assert ft.poll_tracker(ft.get_active_trackers()[0]) is None
 
     # 5. cancel_flight_tracker handles None safely without AttributeError
     assert "Stopped flight tracking" in ft.cancel_flight_tracker(origin=None, destination="KTM")
+
+
+def test_tracker_3range_preferred_window_single_query_and_backward_compat(tmp_path, monkeypatch):
+    trackers_path = tmp_path / "flight_trackers.json"
+    monkeypatch.setattr(ft, "TRACKERS_FILE", trackers_path)
+    monkeypatch.setattr(ft, "TRACKERS_LOCK_FILE", tmp_path / ".flight_trackers.lock")
+    monkeypatch.setattr(ft, "sync_price_drop_to_calendar", lambda **kw: (True, ""))
+    monkeypatch.setattr(ft, "_send_desktop_notification", lambda *a: None)
+    monkeypatch.setattr(
+        ft,
+        "search_flights",
+        lambda **kw: (_ for _ in ()).throw(AssertionError("search_flights must not run for flexible tracker")),
+    )
+
+    # 1. _format_price_ranges_summary handles prices, single-price, N/A, and preferred marker
+    summary_txt = ft._format_price_ranges_summary(
+        [
+            {"bucket": "beginning", "label": "Beginning", "min_price": 1940, "max_price": 2010, "selected": False},
+            {"bucket": "mid", "label": "Mid", "min_price": 1890, "max_price": 1985, "selected": True},
+            {"bucket": "end", "label": "End", "min_price": None, "max_price": None, "selected": False},
+        ],
+        currency="CAD",
+        preferred_window="mid",
+    )
+    assert "Beginning ($1940–$2010)" in summary_txt
+    assert "Mid* ($1890–$1985)" in summary_txt
+    assert "End (N/A)" in summary_txt
+    assert summary_txt.endswith("CAD")
+
+    # 2. Legacy tracker without new fields serializes safely with defaults
+    legacy_serialized = ft.serialize_tracker({
+        "id": "ft_old",
+        "status": "ACTIVE",
+        "origin": "YOW",
+        "destination": "DXB",
+        "date": "2027-09-01",
+    })
+    assert legacy_serialized["preferred_window"] is None
+    assert legacy_serialized["price_ranges"] == []
+    assert legacy_serialized["discounts"] == []
+
+    # 3. add_flight_tracker with preferred_window uses verify_best=False, selects mid bucket, persists 3 ranges & discounts
+    seen_scan_calls = []
+
+    def fake_scan(**kw):
+        seen_scan_calls.append(dict(kw))
+        daily = {
+            "2027-09-03": 1600,
+            "2027-09-14": 1520,
+            "2027-09-25": 1710,
+        }
+        if len(seen_scan_calls) > 1:
+            daily["2027-09-14"] = 1380
+        ranges = ft._compute_price_ranges_safe(
+            daily,
+            kw["window_start"],
+            kw["window_end"],
+            trip_days=14,
+            preferred_window=kw.get("preferred_window"),
+        )
+        sel = next((b for b in ranges if b.get("selected") and b.get("best_date")), ranges[0])
+        return {
+            "status": "success",
+            "provider": "serpapi",
+            "origin": kw["origin"],
+            "destination": kw["destination"],
+            "trip_type": "round_trip",
+            "window_start": kw["window_start"],
+            "window_end": kw["window_end"],
+            "currency": "CAD",
+            "durations": [{
+                "trip_days": 14,
+                "daily_fares": daily,
+                "price_min": min(daily.values()),
+                "price_low_ceiling": 1600,
+                "price_median": 1600,
+                "price_max": 1710,
+                "price_ranges": ranges,
+                "verified_best": {
+                    "date": sel["best_date"],
+                    "return_date": sel["best_return_date"],
+                    "price": f"${sel['min_price']}",
+                    "price_int": sel["min_price"],
+                    "airline": "Qatar Airways",
+                    "outbound": [],
+                    "returning": [],
+                    "page_url": "https://www.google.ca/travel/flights?q=mid",
+                },
+            }],
+        }
+
+    monkeypatch.setattr(ft, "scan_flexible_range", fake_scan)
+    created = ft.add_flight_tracker(
+        origin="Calgary",
+        destination="Nepal",
+        mode="flexible",
+        search_month="September 2027",
+        trip_days=14,
+        preferred_window="mid",
+    )
+    assert created["status"] == "success"
+    assert seen_scan_calls[0]["verify_best"] is False
+    assert seen_scan_calls[0]["preferred_window"] == "mid"
+    trk = created["tracker"]
+    assert trk["preferred_window"] == "mid"
+    assert trk["best_date"] == "2027-09-14"
+    assert trk["baseline_price"] == 1520
+    assert len(trk["price_ranges"]) == 3
+    assert any(b["bucket"] == "mid" and b["selected"] is True for b in trk["price_ranges"])
+    assert any(d["carrier"] == "Qatar Airways" for d in trk["discounts"])
+    assert "mid" in created["message"].lower()
+    assert "$1520" in created["message"]
+
+    # list_flight_trackers includes preferred_window and 3-range summary
+    listed_txt = ft.list_flight_trackers()
+    assert "preferred: mid" in listed_txt
+    assert "Mid" in listed_txt
+
+    # 4. Flexible poll calls scan_flexible_range once with verify_best=False & preferred_window, and emits full alert_info
+    alert = ft.poll_tracker(ft.get_active_trackers()[0], is_poll=True)
+    assert len(seen_scan_calls) == 2
+    assert seen_scan_calls[1]["verify_best"] is False
+    assert seen_scan_calls[1]["preferred_window"] == "mid"
+    assert alert is not None
+    assert alert["new_price"] == 1380
+    assert alert["preferred_window"] == "mid"
+    assert alert["currency"] == "CAD"
+    assert len(alert["price_ranges"]) == 3
+    assert any(d["carrier"] == "Qatar Airways" for d in alert["discounts"])

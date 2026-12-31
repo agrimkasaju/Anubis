@@ -35,6 +35,26 @@ ALLOWED_DISCOUNT_DOMAINS: frozenset[str] = frozenset(
 )
 
 _CARRIER_SPLIT_RE = re.compile(r"\s*(?:,|/|&|\+|\band\b|;|\||·|•)\s*", re.IGNORECASE)
+_SUSPICIOUS_URL_TOKEN_RE = re.compile(r"(?:://|\.\.|@|:|\\|\?|#|\bhttps?\b)", re.IGNORECASE)
+_PLACEHOLDER_CARRIERS: frozenset[str] = frozenset(
+    {
+        "available airline",
+        "available airlines",
+        "unknown",
+        "unknown airline",
+        "multiple airlines",
+        "multiple",
+        "various",
+        "various airlines",
+        "n/a",
+        "na",
+        "none",
+        "tbd",
+        "any",
+        "any airline",
+        "other",
+    }
+)
 
 _LUFTHANSA_GROUP_STUDENT_PROGRAM: dict[str, Any] = {
     "carrier": "Lufthansa Group",
@@ -140,17 +160,38 @@ def is_safe_discount_url(url: str) -> bool:
     return host in ALLOWED_DISCOUNT_DOMAINS
 
 
-def _split_and_normalize_carriers(airlines: list[str]) -> list[str]:
-    """Split multi-carrier strings into normalized lowercase segments."""
+def _split_clean_carriers(airlines: list[str]) -> list[str]:
+    """Split multi-carrier strings into whitespace-normalized segments, dropping URL-like inputs."""
     segments: list[str] = []
     for raw in airlines or []:
         if not raw or not isinstance(raw, str):
             continue
+        # Reject suspicious/URL-like strings before '/' splitting can strip scheme or traversal prefixes.
+        if _SUSPICIOUS_URL_TOKEN_RE.search(raw):
+            continue
         for part in _CARRIER_SPLIT_RE.split(raw):
-            cleaned = " ".join(part.strip().lower().split())
+            cleaned = " ".join(part.strip().split())
             if cleaned:
                 segments.append(cleaned)
     return segments
+
+
+def _split_and_normalize_carriers(airlines: list[str]) -> list[str]:
+    """Split multi-carrier strings into normalized lowercase segments."""
+    return [seg.lower() for seg in _split_clean_carriers(airlines)]
+
+
+def _is_valid_fallback_carrier(segment: str) -> tuple[bool, str]:
+    """Validate and slugify a non-catalog carrier segment for SimplyCodes lookup."""
+    lowered = segment.lower()
+    if lowered in _PLACEHOLDER_CARRIERS:
+        return False, ""
+    if any(tok in lowered for tok in ("http", "https", "..", "/", "@", ":")):
+        return False, ""
+    slug = re.sub(r"[^a-z0-9]+", "-", lowered).strip("-")
+    if not slug or len(slug) < 2:
+        return False, ""
+    return True, slug
 
 
 def _match_catalog_keys(segment: str) -> list[str]:
@@ -191,14 +232,19 @@ def match_flight_discounts(
     }
     show_web_coupon_links = bool(prof.get("show_web_coupon_links", True))
 
-    segments = _split_and_normalize_carriers(airlines)
+    raw_segments = _split_clean_carriers(airlines)
     matched_keys: list[str] = []
     seen_keys: set[str] = set()
-    for seg in segments:
-        for key in _match_catalog_keys(seg):
-            if key not in seen_keys:
-                seen_keys.add(key)
-                matched_keys.append(key)
+    unmatched_segments: list[str] = []
+    for seg in raw_segments:
+        seg_matches = _match_catalog_keys(seg.lower())
+        if seg_matches:
+            for key in seg_matches:
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    matched_keys.append(key)
+        else:
+            unmatched_segments.append(seg)
 
     candidates: list[tuple[int, int, dict[str, Any]]] = []
     seen_programs: set[tuple[str, str]] = set()
@@ -214,14 +260,8 @@ def match_flight_discounts(
                 if not card_match:
                     continue
 
-            official_url = str(entry.get("official_url") or "")
-            if not is_safe_discount_url(official_url):
-                continue
-
-            dedup_key = (str(entry["carrier"]), str(entry["program_name"]))
-            if dedup_key in seen_programs:
-                continue
-            seen_programs.add(dedup_key)
+            raw_official_url = entry.get("official_url")
+            official_url: str | None = str(raw_official_url) if raw_official_url is not None else None
 
             web_lookup_url: str | None = None
             slug = entry.get("simplycodes_slug")
@@ -229,6 +269,18 @@ def match_flight_discounts(
                 candidate_lookup = f"https://simplycodes.com/store/{slug.strip()}"
                 if is_safe_discount_url(candidate_lookup):
                     web_lookup_url = candidate_lookup
+            coupon_lookup_url = web_lookup_url
+
+            if official_url is not None:
+                if not is_safe_discount_url(official_url):
+                    continue
+            elif not (coupon_lookup_url and is_safe_discount_url(coupon_lookup_url)):
+                continue
+
+            dedup_key = (str(entry["carrier"]).lower(), str(entry["program_name"]).lower())
+            if dedup_key in seen_programs:
+                continue
+            seen_programs.add(dedup_key)
 
             if is_student:
                 # Student offers rank first when profile.student is True.
@@ -248,9 +300,36 @@ def match_flight_discounts(
                 "eligibility": entry["eligibility"],
                 "official_url": official_url,
                 "web_lookup_url": web_lookup_url,
+                "coupon_lookup_url": coupon_lookup_url,
                 "eligible_highlight": eligible_highlight,
             }
             candidates.append((rank, order_idx, item))
+            order_idx += 1
+
+    if show_web_coupon_links:
+        seen_fallback_slugs: set[str] = set()
+        for seg in unmatched_segments:
+            valid_seg, slug = _is_valid_fallback_carrier(seg)
+            if not valid_seg or slug in seen_fallback_slugs:
+                continue
+            lookup_url = f"https://simplycodes.com/store/{slug}"
+            if not is_safe_discount_url(lookup_url):
+                continue
+            seen_fallback_slugs.add(slug)
+
+            fallback_item: dict[str, Any] = {
+                "carrier": seg,
+                "program_name": f"{seg} Coupon Lookup",
+                "category": "coupon_lookup",
+                "promo_code": None,
+                "summary": f"Check verified community promo codes for {seg} on SimplyCodes.",
+                "eligibility": "Public / seasonal promo codes (verify at checkout)",
+                "official_url": None,
+                "web_lookup_url": lookup_url,
+                "coupon_lookup_url": lookup_url,
+                "eligible_highlight": False,
+            }
+            candidates.append((3, order_idx, fallback_item))
             order_idx += 1
 
     candidates.sort(key=lambda row: (row[0], row[1]))
@@ -262,20 +341,34 @@ def format_discounts_spoken(offers: list[dict[str, Any]], max_items: int = 2) ->
     if not offers or max_items <= 0:
         return ""
 
+    selected = offers[:max_items]
     parts: list[str] = []
-    for offer in offers[:max_items]:
+    all_coupon_lookup = True
+    for offer in selected:
+        category = str(offer.get("category") or "").strip().lower()
         name = str(offer.get("program_name") or offer.get("carrier") or "Airline offer").strip()
+        carrier = str(offer.get("carrier") or name).strip()
         summary = str(offer.get("summary") or "").strip().rstrip(".")
-        promo = offer.get("promo_code")
+        promo = str(offer.get("promo_code") or "").strip()
+
+        if category != "coupon_lookup":
+            all_coupon_lookup = False
+
         if promo and summary:
             parts.append(f"{name} with promo code {promo}: {summary}")
         elif promo:
             parts.append(f"{name} with promo code {promo}")
+        elif category == "coupon_lookup":
+            parts.append(f"{carrier} coupons on SimplyCodes")
         elif summary:
             parts.append(f"{name}: {summary}")
         else:
             parts.append(name)
 
+    if all_coupon_lookup:
+        if len(parts) == 1:
+            return f"Coupon lookup available: {parts[0]}."
+        return f"Coupon lookups available: {'; '.join(parts)}."
     if len(parts) == 1:
         return f"Verified discount available: {parts[0]}."
     return f"Verified discounts available: {'; '.join(parts)}."

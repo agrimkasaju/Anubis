@@ -1,6 +1,18 @@
-import React from 'react';
-import { BellRing, ExternalLink, RefreshCw, Square, Clock, TrendingDown, AlertTriangle } from 'lucide-react';
+import React, { useState } from 'react';
+import {
+  BellRing,
+  ExternalLink,
+  RefreshCw,
+  Square,
+  Clock,
+  TrendingDown,
+  AlertTriangle,
+  Tag,
+  Copy,
+  Check,
+} from 'lucide-react';
 import { FlightPollStatus, FlightTrackerItem } from '../types/orion';
+import { getSafeDiscountLinks, getValidDiscounts } from '../utils/flightDiscounts';
 
 interface FlightTrackersCardProps {
   trackers: FlightTrackerItem[];
@@ -31,6 +43,27 @@ export const FlightTrackersCard: React.FC<FlightTrackersCardProps> = ({
   onPollNow,
   onCancelTracker,
 }) => {
+  const [expandedCouponIds, setExpandedCouponIds] = useState<Record<string, boolean>>({});
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+
+  const toggleCoupons = (trackerId: string) => {
+    setExpandedCouponIds((prev) => ({ ...prev, [trackerId]: !prev[trackerId] }));
+  };
+
+  const handleCopyPromo = async (code: string) => {
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(code);
+        setCopiedCode(code);
+        window.setTimeout(() => {
+          setCopiedCode((prev) => (prev === code ? null : prev));
+        }, 1800);
+      }
+    } catch {
+      // Clipboard API can reject on non-HTTPS LAN/Tailscale sessions.
+    }
+  };
+
   const formatTimestamp = (iso?: string | null) => {
     if (!iso) return 'Not polled yet';
     try {
@@ -94,6 +127,8 @@ export const FlightTrackersCard: React.FC<FlightTrackersCardProps> = ({
               t.mode === 'flexible'
                 ? `${t.window_start} → ${t.window_end}${t.trip_days ? ` (${t.trip_days}d)` : ' (1-way)'}`
                 : `${t.date}${t.return_date ? ` → ${t.return_date}` : ' (1-way)'}`;
+            const validDiscounts = getValidDiscounts(t.discounts);
+            const couponsOpen = Boolean(expandedCouponIds[t.id]);
 
             return (
               <div
@@ -135,6 +170,51 @@ export const FlightTrackersCard: React.FC<FlightTrackersCardProps> = ({
                   </div>
                 </div>
 
+                {t.price_ranges && t.price_ranges.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-1">
+                    {t.price_ranges.map((bucket) => {
+                      const isSelected = Boolean(
+                        bucket.selected || (t.preferred_window && bucket.bucket === t.preferred_window)
+                      );
+                      const hasFares = bucket.min_price !== null && bucket.max_price !== null;
+                      return (
+                        <div
+                          key={bucket.bucket}
+                          className={`rounded-md px-2 py-1 border space-y-0.5 ${
+                            isSelected
+                              ? 'bg-cyan-950/50 border-cyan-500/60 text-cyan-200'
+                              : 'bg-slate-950/70 border-slate-800/80 text-slate-300'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[10px] font-bold">{bucket.label}</span>
+                            {isSelected && (
+                              <span className="text-[8px] px-1 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 uppercase">
+                                Selected
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className={`text-[10px] font-bold ${
+                              hasFares ? 'text-emerald-300' : 'text-slate-500'
+                            }`}
+                          >
+                            {hasFares
+                              ? `$${bucket.min_price}–$${bucket.max_price} ${t.currency}`
+                              : 'No fares'}
+                          </div>
+                          {bucket.best_date && (
+                            <div className="text-[9px] text-slate-400 truncate">
+                              Best: {bucket.best_date}
+                              {bucket.best_return_date ? ` → ${bucket.best_return_date}` : ''}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px] text-slate-400">
                   <span className="inline-flex items-center gap-1.5 min-w-0">
                     <span className="truncate">
@@ -154,6 +234,20 @@ export const FlightTrackersCard: React.FC<FlightTrackersCardProps> = ({
                   </span>
 
                   <div className="flex items-center space-x-1.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleCoupons(t.id)}
+                      className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded border transition ${
+                        validDiscounts.length > 0
+                          ? 'bg-emerald-950/60 hover:bg-emerald-900/70 border-emerald-700/50 text-emerald-300'
+                          : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300'
+                      }`}
+                    >
+                      <Tag className="w-2.5 h-2.5" />
+                      <span>
+                        Get Coupon{validDiscounts.length > 0 ? ` (${validDiscounts.length})` : ''}
+                      </span>
+                    </button>
                     {safeUrl && (
                       <a
                         href={safeUrl}
@@ -179,6 +273,79 @@ export const FlightTrackersCard: React.FC<FlightTrackersCardProps> = ({
                     )}
                   </div>
                 </div>
+
+                {couponsOpen && (
+                  <div className="mt-1.5 pt-1.5 border-t border-slate-800/80 space-y-1.5">
+                    {validDiscounts.length === 0 ? (
+                      <div className="rounded-md bg-slate-950/70 border border-slate-800/80 p-2 text-[10px] text-slate-400">
+                        No verified coupon links cached for this carrier yet — refresh/poll or check airline site directly.
+                      </div>
+                    ) : (
+                      validDiscounts.map((d, idx) => {
+                        const { officialUrl, couponUrl } = getSafeDiscountLinks(d);
+                        return (
+                          <div
+                            key={`${t.id}-${d.carrier}-${d.program_name}-${idx}`}
+                            className="rounded-md bg-slate-950/75 border border-slate-800/80 p-2 space-y-1 text-[10px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex items-center space-x-1.5 min-w-0">
+                                <span className="font-bold text-slate-200 truncate">{d.program_name}</span>
+                                <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 uppercase">
+                                  {d.category.replace('_', ' ')}
+                                </span>
+                              </div>
+
+                              {d.promo_code && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyPromo(d.promo_code!)}
+                                  className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-700/40 text-emerald-300 text-[10px] font-bold transition"
+                                  title={`Copy promo code ${d.promo_code}`}
+                                >
+                                  <span>{d.promo_code}</span>
+                                  {copiedCode === d.promo_code ? (
+                                    <Check className="w-2.5 h-2.5" />
+                                  ) : (
+                                    <Copy className="w-2.5 h-2.5" />
+                                  )}
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="text-slate-300">{d.summary}</div>
+                            <div className="text-slate-500">{d.eligibility}</div>
+
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                              {officialUrl && (
+                                <a
+                                  href={officialUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-700/40 text-cyan-300 transition"
+                                >
+                                  <span>Official</span>
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                </a>
+                              )}
+                              {couponUrl && (
+                                <a
+                                  href={couponUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-700/40 text-emerald-300 transition"
+                                >
+                                  <span>Get Coupon (SimplyCodes)</span>
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
               </div>
             );
           })}

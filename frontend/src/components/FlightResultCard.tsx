@@ -13,47 +13,10 @@ import {
   Check,
 } from 'lucide-react';
 import { FlightSearchCardData } from '../types/orion';
+import { getSafeDiscountLinks, getValidDiscounts } from '../utils/flightDiscounts';
 
 interface FlightResultCardProps {
   data: FlightSearchCardData;
-}
-
-const ALLOWED_DISCOUNT_HOSTS = new Set<string>([
-  'www.qatarairways.com',
-  'qatarairways.com',
-  'www.emirates.com',
-  'emirates.com',
-  'www.turkishairlines.com',
-  'turkishairlines.com',
-  'www.aircanada.com',
-  'aircanada.com',
-  'www.lufthansa.com',
-  'lufthansa.com',
-  'www.swiss.com',
-  'swiss.com',
-  'www.austrian.com',
-  'austrian.com',
-  'www.etihad.com',
-  'etihad.com',
-  'www.britishairways.com',
-  'britishairways.com',
-  'simplycodes.com',
-  'www.simplycodes.com',
-]);
-
-function isSafeDiscountUrl(url?: string | null): url is string {
-  if (!url) return false;
-  try {
-    const parsed = new URL(url);
-    return (
-      parsed.protocol === 'https:' &&
-      !parsed.username &&
-      !parsed.password &&
-      ALLOWED_DISCOUNT_HOSTS.has(parsed.hostname.toLowerCase())
-    );
-  } catch {
-    return false;
-  }
 }
 
 function isSafeGoogleFlightsUrl(url?: string | null): url is string {
@@ -92,8 +55,9 @@ function buildGoogleFlightsDateUrl(
 }
 
 export const FlightResultCard: React.FC<FlightResultCardProps> = ({ data }) => {
+  const validDiscounts = getValidDiscounts(data.discounts);
   const [expanded, setExpanded] = useState(false);
-  const [discountsExpanded, setDiscountsExpanded] = useState(false);
+  const [discountsExpanded, setDiscountsExpanded] = useState(() => validDiscounts.length > 0);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
   const origin = data.route?.origin || String(data.search_params?.origin || 'Origin');
@@ -107,7 +71,6 @@ export const FlightResultCard: React.FC<FlightResultCardProps> = ({ data }) => {
   const baggageNote = data.route?.baggage_note;
   const tripType = String(data.search_params?.trip_type || 'round_trip');
   const tripDays = data.search_params?.trip_days ? Number(data.search_params.trip_days) : null;
-  const validDiscounts = (data.discounts || []).filter((d) => isSafeDiscountUrl(d.official_url));
 
   const handleCopyPromo = async (code: string) => {
     try {
@@ -197,6 +160,50 @@ export const FlightResultCard: React.FC<FlightResultCardProps> = ({ data }) => {
         )}
       </div>
 
+      {/* 3-Range Window Breakdown (Beginning / Mid / End) */}
+      {data.price_ranges && data.price_ranges.length > 0 && (
+        <div className="space-y-1.5 pt-1 border-t border-slate-800/70">
+          <div className="text-[10px] uppercase tracking-wider text-slate-500">
+            3-Range Window Prices
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+            {data.price_ranges.map((bucket) => {
+              const isSelected = Boolean(
+                bucket.selected || (data.preferred_window && bucket.bucket === data.preferred_window)
+              );
+              const hasFares = bucket.min_price !== null && bucket.max_price !== null;
+              return (
+                <div
+                  key={bucket.bucket}
+                  className={`rounded-lg px-2 py-1.5 border space-y-0.5 ${
+                    isSelected
+                      ? 'bg-cyan-950/50 border-cyan-500/60 text-cyan-200'
+                      : 'bg-slate-900/70 border-slate-800/80 text-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-bold text-[11px]">{bucket.label}</span>
+                    {isSelected && (
+                      <span className="text-[9px] px-1 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 uppercase">
+                        Selected
+                      </span>
+                    )}
+                  </div>
+                  <div className={`text-[11px] font-bold ${hasFares ? 'text-emerald-300' : 'text-slate-500'}`}>
+                    {hasFares ? `$${bucket.min_price}–$${bucket.max_price} ${currency}` : 'No fares'}
+                  </div>
+                  <div className="text-[10px] text-slate-400 truncate">
+                    {bucket.best_date
+                      ? `Best: ${bucket.best_date}${bucket.best_return_date ? ` → ${bucket.best_return_date}` : ''}`
+                      : `${bucket.start_date} → ${bucket.end_date}`}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Expandable Runner-Up Dates & Top Options */}
       {((data.top_dates && data.top_dates.length > 0) || (data.top_options && data.top_options.length > 0)) && (
         <div>
@@ -273,27 +280,37 @@ export const FlightResultCard: React.FC<FlightResultCardProps> = ({ data }) => {
         </div>
       )}
 
-      {/* Collapsible Verified Airline Discounts */}
-      {validDiscounts.length > 0 && (
-        <div className="pt-1 border-t border-slate-800/70">
-          <button
-            type="button"
-            onClick={() => setDiscountsExpanded((prev) => !prev)}
-            className="flex items-center space-x-1.5 text-[11px] text-emerald-400 hover:text-emerald-300 transition"
-          >
-            {discountsExpanded ? (
-              <ChevronUp className="w-3.5 h-3.5" />
-            ) : (
-              <ChevronDown className="w-3.5 h-3.5" />
-            )}
-            <Tag className="w-3 h-3" />
-            <span>Verified Airline Discounts ({validDiscounts.length})</span>
-          </button>
+      {/* Get Coupon & Verified Airline Discounts */}
+      <div className="pt-1 border-t border-slate-800/70">
+        <button
+          type="button"
+          onClick={() => setDiscountsExpanded((prev) => !prev)}
+          className={`inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition ${
+            validDiscounts.length > 0
+              ? 'bg-emerald-950/60 hover:bg-emerald-900/70 border-emerald-600/50 text-emerald-300'
+              : 'bg-slate-900/80 hover:bg-slate-800/80 border-slate-700/70 text-slate-300'
+          }`}
+        >
+          <Tag className="w-3 h-3" />
+          <span>
+            Get Coupon{validDiscounts.length > 0 ? ` (${validDiscounts.length})` : ''}
+          </span>
+          {discountsExpanded ? (
+            <ChevronUp className="w-3.5 h-3.5" />
+          ) : (
+            <ChevronDown className="w-3.5 h-3.5" />
+          )}
+        </button>
 
-          {discountsExpanded && (
-            <div className="mt-2 space-y-1.5">
-              {validDiscounts.map((d, idx) => {
-                const safeWebLookupUrl = isSafeDiscountUrl(d.web_lookup_url) ? d.web_lookup_url : null;
+        {discountsExpanded && (
+          <div className="mt-2 space-y-1.5">
+            {validDiscounts.length === 0 ? (
+              <div className="rounded-lg bg-slate-900/60 border border-slate-800/80 p-2 text-[11px] text-slate-400">
+                No verified coupon links cached for this carrier yet — refresh/poll or check airline site directly.
+              </div>
+            ) : (
+              validDiscounts.map((d, idx) => {
+                const { officialUrl, couponUrl } = getSafeDiscountLinks(d);
                 return (
                   <div
                     key={`${d.carrier}-${d.program_name}-${idx}`}
@@ -328,34 +345,36 @@ export const FlightResultCard: React.FC<FlightResultCardProps> = ({ data }) => {
                     <div className="text-[10px] text-slate-500">{d.eligibility}</div>
 
                     <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[10px]">
-                      <a
-                        href={d.official_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center space-x-1 text-cyan-300 hover:text-cyan-200 transition"
-                      >
-                        <span>Official page</span>
-                        <ExternalLink className="w-2.5 h-2.5" />
-                      </a>
-                      {safeWebLookupUrl && (
+                      {officialUrl && (
                         <a
-                          href={safeWebLookupUrl}
+                          href={officialUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center space-x-1 text-slate-400 hover:text-slate-200 transition"
+                          className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-700/40 text-cyan-300 transition"
                         >
-                          <span>SimplyCodes</span>
+                          <span>Official</span>
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      )}
+                      {couponUrl && (
+                        <a
+                          href={couponUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-700/40 text-emerald-300 transition"
+                        >
+                          <span>Get Coupon (SimplyCodes)</span>
                           <ExternalLink className="w-2.5 h-2.5" />
                         </a>
                       )}
                     </div>
                   </div>
                 );
-              })}
-            </div>
-          )}
-        </div>
-      )}
+              })
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Safe External Booking Link */}
       {validBookingUrl && (

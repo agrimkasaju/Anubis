@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 import pytest
 
+from actions import flight_finder as ff
 from actions import flight_providers as fp
 from services import flight_poller as poller
 
@@ -362,18 +363,31 @@ def test_serpapi_scan_range_200_day_chunking_and_verify_best(tmp_path: Path) -> 
         assert res1["durations"][0]["price_min"] == 1320
         assert l1.get_status()["used"] == 1
 
-    # <= 200d, verify_best=True -> 2 credits
+    # <= 200d, verify_best=True -> strictly 1 credit (zero engine="google_flights" calls) + price_ranges
+    seen_calls.clear()
     l2 = _make_ledger(tmp_path / "c2")
     with fp.SerpApiFlightProvider("test-serpapi-key-xyz", ledger=l2, transport=httpx.MockTransport(handler)) as p2:
         res2 = p2.scan_range(
             "YYC", "KTM", "2027-09-01", "2027-09-30", durations=[14], trip_type="round_trip", verify_best=True
         )
         assert res2["status"] == "success"
+        assert len(seen_calls) == 1
+        assert all(c.get("engine") == "google_flights_calendar" for c in seen_calls)
+        assert not any(c.get("engine") == "google_flights" for c in seen_calls)
         vb = res2["durations"][0]["verified_best"]
-        assert vb["price_int"] == 1315
-        assert vb["airline"] == "Turkish Airlines"
-        assert vb["page_url"] == "https://www.google.com/travel/flights?tfs=verified"
-        assert l2.get_status()["used"] == 2
+        assert vb["price_int"] == 1320
+        assert vb["date"] == "2027-09-05"
+        assert vb["return_date"] == "2027-09-19"
+        assert vb["page_url"].startswith("https://www.google.ca/travel/flights")
+        assert l2.get_status()["used"] == 1
+
+        ranges = res2["price_ranges"]
+        assert len(ranges) == 3
+        assert [b["bucket"] for b in ranges] == ["beginning", "mid", "end"]
+        assert ranges[0]["min_price"] == 1320 and ranges[0]["best_date"] == "2027-09-05"
+        assert ranges[1]["min_price"] == 1410 and ranges[1]["max_price"] == 1590 and ranges[1]["best_date"] == "2027-09-12"
+        assert ranges[2]["min_price"] is None and ranges[2]["best_date"] is None
+        assert res2["durations"][0]["price_ranges"] == ranges
 
     # > 200d (227 days: 2027-01-01..2027-08-15) -> 2 calendar chunks merged, verify_best=False -> 2 credits
     seen_calls.clear()
@@ -628,3 +642,218 @@ def test_provider_and_poller_edge_case_regressions(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(poller, "get_flight_quota_status", lambda: {"poll_remaining": 1, "remaining": 1})
     ok_last_slot, _ = poller._should_run_slot("20:30", 1, poller._default_poll_state(), datetime(2027, 4, 30, 20, 35))
     assert ok_last_slot is True
+
+
+def test_preferred_window_mid_septemeber_single_query_and_ranges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_ref = datetime(2026, 12, 31)
+    resolved = ff._resolve_search_window(
+        {"origin": "YYC", "destination": "KTM", "date": "mid Septemeber", "trip_days": 14},
+        today=now_ref,
+    )
+    assert resolved["kind"] == "range"
+    assert resolved["preferred_window"] == "mid"
+    assert resolved["window_start"] == "2027-09-01"
+    assert resolved["window_end"] == "2027-09-30"
+    assert resolved["durations"] == [14]
+
+    # Exact date with typo still resolves to exact mode
+    exact_typo = ff._resolve_search_window(
+        {"origin": "YYC", "destination": "KTM", "date": "Septemeber 15, 2027"},
+        today=now_ref,
+    )
+    assert exact_typo["kind"] == "exact"
+    assert exact_typo["date"] == "2027-09-15"
+
+    exact_iso = ff._resolve_search_window(
+        {"origin": "YYC", "destination": "KTM", "date": "2027-09-15", "mode": "exact"},
+        today=now_ref,
+    )
+    assert exact_iso["kind"] == "exact"
+    assert exact_iso["date"] == "2027-09-15"
+
+    seen_calls: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        seen_calls.append(params)
+        return httpx.Response(
+            200,
+            json={
+                "calendar": [
+                    {"departure": "2027-09-04", "price": 1180},
+                    {"departure": "2027-09-14", "price": 1350},
+                    {"departure": "2027-09-18", "price": 1420},
+                    {"departure": "2027-09-25", "price": 1550},
+                ]
+            },
+        )
+
+    ledger = _make_ledger(tmp_path / "mid_sep")
+    with fp.SerpApiFlightProvider("test-serpapi-key-xyz", ledger=ledger, transport=httpx.MockTransport(handler)) as prov:
+        res = prov.scan_range(
+            origin="YYC",
+            destination="KTM",
+            window_start=resolved["window_start"],
+            window_end=resolved["window_end"],
+            durations=resolved["durations"],
+            trip_type=resolved["trip_type"],
+            verify_best=True,
+            preferred_window=resolved["preferred_window"],
+        )
+
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["engine"] == "google_flights_calendar"
+    assert seen_calls[0]["date_range_start"] == "2027-09-01"
+    assert seen_calls[0]["date_range_end"] == "2027-09-30"
+    assert ledger.get_status()["used"] == 1
+
+    assert res["preferred_window"] == "mid"
+    vb = res["durations"][0]["verified_best"]
+    assert vb["date"] == "2027-09-14"
+    assert vb["return_date"] == "2027-09-28"
+    assert vb["price_int"] == 1350
+
+    buckets = {b["bucket"]: b for b in res["price_ranges"]}
+    assert buckets["beginning"]["selected"] is False
+    assert buckets["beginning"]["min_price"] == 1180
+    assert buckets["mid"]["selected"] is True
+    assert buckets["mid"]["min_price"] == 1350
+    assert buckets["mid"]["max_price"] == 1420
+    assert buckets["mid"]["best_date"] == "2027-09-14"
+    assert buckets["end"]["selected"] is False
+    assert buckets["end"]["min_price"] == 1550
+
+    spoken = ff._format_range_spoken(res)
+    assert "mid-month" in spoken.lower()
+    assert "Beginning" in spoken and "Mid" in spoken and "End" in spoken
+
+    # Verify flight_finder_structured passes preferred_window + price_ranges end-to-end
+    monkeypatch.setattr(ff, "_resolve_search_window", lambda p, today=None: resolved)
+    monkeypatch.setattr(ff, "scan_flexible_range", lambda **kw: {**res, "provider": "serpapi"})
+    monkeypatch.setattr(ff, "LAST_SEARCH_CACHE_PATH", tmp_path / "last_flight_search.json")
+    structured = ff.flight_finder_structured({"origin": "YYC", "destination": "KTM", "date": "mid Septemeber", "trip_days": 14})
+    assert structured["status"] == "ok"
+    assert structured["mode"] == "range"
+    assert structured["preferred_window"] == "mid"
+    assert len(structured["price_ranges"]) == 3
+    assert structured["best_option"]["date"] == "2027-09-14"
+
+
+def test_preferred_window_beginning_and_near_end_buckets(tmp_path: Path) -> None:
+    now_sep = datetime(2027, 9, 1)
+    r_beg_sep = ff._resolve_search_window(
+        {"origin": "YYC", "destination": "KTM", "date": "beginning of September", "trip_type": "one_way"},
+        today=datetime(2026, 12, 31),
+    )
+    assert r_beg_sep["kind"] == "range"
+    assert r_beg_sep["preferred_window"] == "beginning"
+    assert r_beg_sep["window_start"] == "2027-09-01"
+    assert r_beg_sep["window_end"] == "2027-09-30"
+
+    r_beg_month = ff._resolve_search_window(
+        {"origin": "YYC", "destination": "KTM", "date": "beginning of the month", "trip_type": "one_way"},
+        today=now_sep,
+    )
+    assert r_beg_month["kind"] == "range"
+    assert r_beg_month["preferred_window"] == "beginning"
+    assert r_beg_month["window_start"] == "2027-09-01"
+    assert r_beg_month["window_end"] == "2027-09-30"
+
+    r_end_sep = ff._resolve_search_window(
+        {"origin": "YYC", "destination": "KTM", "date": "near end of September", "trip_days": 14},
+        today=datetime(2026, 12, 31),
+    )
+    assert r_end_sep["kind"] == "range"
+    assert r_end_sep["preferred_window"] == "end"
+    assert r_end_sep["window_start"] == "2027-09-01"
+    assert r_end_sep["window_end"] == "2027-09-30"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "calendar": [
+                    {"departure": "2027-09-03", "price": 1240},
+                    {"departure": "2027-09-15", "price": 1150},
+                    {"departure": "2027-09-24", "price": 1310},
+                ]
+            },
+        )
+
+    ledger1 = _make_ledger(tmp_path / "beg")
+    with fp.SerpApiFlightProvider("test-serpapi-key-xyz", ledger=ledger1, transport=httpx.MockTransport(handler)) as p1:
+        res_beg = p1.scan_range(
+            "YYC", "KTM", "2027-09-01", "2027-09-30", durations=[None], trip_type="one_way", preferred_window="beginning"
+        )
+        assert res_beg["durations"][0]["verified_best"]["date"] == "2027-09-03"
+        assert res_beg["price_ranges"][0]["selected"] is True
+        assert res_beg["price_ranges"][1]["selected"] is False
+
+    ledger2 = _make_ledger(tmp_path / "end")
+    with fp.SerpApiFlightProvider("test-serpapi-key-xyz", ledger=ledger2, transport=httpx.MockTransport(handler)) as p2:
+        res_end = p2.scan_range(
+            "YYC", "KTM", "2027-09-01", "2027-09-30", durations=[14], trip_type="round_trip", preferred_window="end"
+        )
+        assert res_end["durations"][0]["verified_best"]["date"] == "2027-09-24"
+        assert res_end["durations"][0]["verified_best"]["return_date"] == "2027-10-08"
+        assert res_end["price_ranges"][2]["selected"] is True
+        assert res_end["price_ranges"][0]["selected"] is False
+
+
+def test_febuary_typo_month_parsing_leap_and_non_leap() -> None:
+    non_leap = ff._resolve_search_window(
+        {"origin": "YYC", "destination": "KTM", "date": "Febuary", "trip_type": "one_way"},
+        today=datetime(2027, 1, 15),
+    )
+    assert non_leap["kind"] == "range"
+    assert non_leap["window_start"] == "2027-02-01"
+    assert non_leap["window_end"] == "2027-02-28"
+
+    leap = ff._resolve_search_window(
+        {"origin": "YYC", "destination": "KTM", "date": "Febuary", "trip_type": "one_way"},
+        today=datetime(2027, 11, 1),
+    )
+    assert leap["kind"] == "range"
+    assert leap["window_start"] == "2028-02-01"
+    assert leap["window_end"] == "2028-02-29"
+
+    buckets_leap = fp.build_price_ranges_from_daily_fares(
+        {"2028-02-29": 1400}, "2028-02-01", "2028-02-29", trip_days=None, preferred_window="end"
+    )
+    assert buckets_leap[2]["end_date"] == "2028-02-29"
+    assert buckets_leap[2]["best_date"] == "2028-02-29"
+
+
+def test_empty_preferred_bucket_falls_back_to_overall_cheapest(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "calendar": [
+                    {"departure": "2027-09-04", "price": 1200},
+                    {"departure": "2027-09-25", "price": 1380},
+                ]
+            },
+        )
+
+    ledger = _make_ledger(tmp_path / "empty_mid")
+    with fp.SerpApiFlightProvider("test-serpapi-key-xyz", ledger=ledger, transport=httpx.MockTransport(handler)) as prov:
+        res = prov.scan_range(
+            "YYC", "KTM", "2027-09-01", "2027-09-30", durations=[14], trip_type="round_trip", preferred_window="mid"
+        )
+
+    assert res["status"] == "success"
+    buckets = {b["bucket"]: b for b in res["price_ranges"]}
+    assert buckets["mid"]["selected"] is True
+    assert buckets["mid"]["min_price"] is None
+    assert buckets["mid"]["max_price"] is None
+    assert buckets["mid"]["best_date"] is None
+    assert buckets["mid"]["best_return_date"] is None
+
+    # Safely falls back to overall cheapest (2027-09-04 at $1200)
+    vb = res["durations"][0]["verified_best"]
+    assert vb["date"] == "2027-09-04"
+    assert vb["price_int"] == 1200
+    assert ledger.get_status()["used"] == 1

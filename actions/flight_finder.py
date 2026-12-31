@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import calendar
 import concurrent.futures
+import difflib
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from actions.flight_providers import (
     FlightQuotaExceededError,
     SerpApiFlightProvider,
     _redact_secrets,
+    build_price_ranges_from_daily_fares,
 )
 
 
@@ -47,6 +49,43 @@ _MONTH_MAP: dict[str, int] = {
     "ocak": 1, "şubat": 2, "mart": 3, "nisan": 4,
     "mayıs": 5, "haziran": 6, "temmuz": 7, "ağustos": 8,
     "eylül": 9, "ekim": 10, "kasım": 11, "aralık": 12,
+}
+
+_MONTH_TYPO_MAP: dict[str, int] = {
+    "janurary": 1,
+    "janury": 1,
+    "janauary": 1,
+    "febuary": 2,
+    "februry": 2,
+    "febraury": 2,
+    "septemeber": 9,
+    "septmber": 9,
+    "setpember": 9,
+    "septermber": 9,
+    "octomber": 10,
+    "octber": 10,
+    "novemeber": 11,
+    "novmber": 11,
+    "decemeber": 12,
+    "decmeber": 12,
+    "deceber": 12,
+}
+
+_MONTH_FUZZY_KEYS: list[str] = [k for k in _MONTH_MAP if len(k) >= 4]
+
+_MONTH_CANONICAL_NAMES: dict[int, str] = {
+    1: "january",
+    2: "february",
+    3: "march",
+    4: "april",
+    5: "may",
+    6: "june",
+    7: "july",
+    8: "august",
+    9: "september",
+    10: "october",
+    11: "november",
+    12: "december",
 }
 
 # Primary international gateways when user specifies a country instead of a city/airport.
@@ -299,6 +338,90 @@ def _safe_replace_year(dt: datetime, year: int) -> datetime:
         return dt.replace(year=year, day=28)
 
 
+def _resolve_month_in_text(text: str) -> int | None:
+    """Resolves a month number from text, preserving exact matches before typo/fuzzy matching."""
+    lower = (text or "").strip().lower()
+    if not lower:
+        return None
+
+    for name, month_num in sorted(_MONTH_MAP.items(), key=lambda kv: -len(kv[0])):
+        if re.search(rf"\b{re.escape(name)}\b", lower):
+            return month_num
+
+    for typo, month_num in sorted(_MONTH_TYPO_MAP.items(), key=lambda kv: -len(kv[0])):
+        if re.search(rf"\b{re.escape(typo)}\b", lower):
+            return month_num
+
+    for tok in re.findall(r"[a-zA-ZçğıöşüÇĞİÖŞÜ]+", lower):
+        if len(tok) < 4:
+            continue
+        matches = difflib.get_close_matches(tok, _MONTH_FUZZY_KEYS, n=1, cutoff=0.78)
+        if matches:
+            return _MONTH_MAP[matches[0]]
+
+    return None
+
+
+def _normalize_month_typos(text: str) -> str:
+    """Replaces misspelled month tokens with canonical English month names for date parsers."""
+    def _replace_tok(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        low = tok.lower()
+        if low in _MONTH_MAP:
+            return tok
+        if low in _MONTH_TYPO_MAP:
+            return _MONTH_CANONICAL_NAMES[_MONTH_TYPO_MAP[low]]
+        if len(low) >= 4:
+            matches = difflib.get_close_matches(low, _MONTH_FUZZY_KEYS, n=1, cutoff=0.78)
+            if matches:
+                return _MONTH_CANONICAL_NAMES[_MONTH_MAP[matches[0]]]
+        return tok
+
+    return re.sub(r"[a-zA-ZçğıöşüÇĞİÖŞÜ]+", _replace_tok, text)
+
+
+def _extract_preferred_window(text: str) -> str | None:
+    """Extracts a sub-month window preference ('beginning', 'mid', or 'end') from text."""
+    raw = (text or "").strip().lower()
+    if not raw:
+        return None
+    if re.search(r"\b(beginning|early|start)\b", raw):
+        return "beginning"
+    if re.search(r"\b(mid|middle)\b", raw):
+        return "mid"
+    if re.search(r"\b(near\s+end|end|late)\b", raw):
+        return "end"
+    return None
+
+
+def _normalize_preferred_window(val: Any) -> str | None:
+    """Normalizes an explicit or free-text preferred_window value to 'beginning'|'mid'|'end'|None."""
+    if val is None or isinstance(val, bool):
+        return None
+    low = str(val).strip().lower()
+    if not low:
+        return None
+    if low in ("beginning", "mid", "end"):
+        return low
+    return _extract_preferred_window(low)
+
+
+def _has_specific_day(text: str) -> bool:
+    """Returns True when text contains a concrete day-of-month (not just a year or YYYY-MM)."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    if re.match(r"^\d{4}-\d{1,2}-\d{1,2}$", s):
+        return True
+    if re.search(r"\d{1,2}[./-]\d{1,2}[./-]\d{2,4}", s):
+        return True
+    if re.fullmatch(r"20\d{2}-\d{1,2}", s):
+        return False
+    without_ym = re.sub(r"\b20\d{2}-\d{1,2}\b", "", s)
+    without_year = re.sub(r"\b20\d{2}\b", "", without_ym)
+    return bool(re.search(r"\b\d{1,2}(?:st|nd|rd|th)?\b", without_year, re.IGNORECASE))
+
+
 def _parse_date(raw: str, today: datetime | None = None) -> str:
     raw = (raw or "").strip()
     lower = raw.lower()
@@ -323,7 +446,9 @@ def _parse_date(raw: str, today: datetime | None = None) -> str:
             return val.strftime("%Y-%m-%d")
 
     has_explicit_year = bool(re.search(r"\b20\d{2}\b", raw))
-    cleaned = re.sub(r"(?i)\b(around|close to|about|on|for|from|to|near)\b", "", raw).strip()
+    cleaned = _normalize_month_typos(
+        re.sub(r"(?i)\b(around|close to|about|on|for|from|to|near)\b", "", raw).strip()
+    )
     try:
         from dateutil import parser as dt_parser
         dt = dt_parser.parse(cleaned, fuzzy=True, default=now.replace(hour=0, minute=0, second=0, microsecond=0))
@@ -333,13 +458,13 @@ def _parse_date(raw: str, today: datetime | None = None) -> str:
     except Exception:
         pass
 
-    for month_name, month_num in _MONTH_MAP.items():
-        if re.search(rf"\b{re.escape(month_name)}\b", lower):
-            day_match = re.search(r"\d{1,2}", raw)
-            if day_match:
-                day = min(int(day_match.group()), calendar.monthrange(now.year, month_num)[1])
-                year = now.year if (month_num, day) >= (now.month, now.day) else now.year + 1
-                return f"{year}-{month_num:02d}-{day:02d}"
+    month_num = _resolve_month_in_text(raw)
+    if month_num is not None:
+        day_match = re.search(r"\d{1,2}", re.sub(r"\b20\d{2}\b", "", raw))
+        if day_match:
+            day = min(int(day_match.group()), calendar.monthrange(now.year, month_num)[1])
+            year = now.year if (month_num, day) >= (now.month, now.day) else now.year + 1
+            return f"{year}-{month_num:02d}-{day:02d}"
 
     print(f"[FlightFinder] ⚠️ Could not parse date '{raw}' — using today.")
     return now.strftime("%Y-%m-%d")
@@ -375,25 +500,46 @@ def _parse_month_bounds(
     year_match = re.search(r"\b(20\d{2})\b", text)
     explicit_year = int(year_match.group(1)) if year_match else None
 
-    for name, month_num in sorted(_MONTH_MAP.items(), key=lambda kv: -len(kv[0])):
-        if re.search(rf"\b{re.escape(name)}\b", lower):
-            if explicit_year is not None:
-                year = explicit_year
-            elif min_dt is not None:
-                year = min_dt.year if month_num >= min_dt.month else min_dt.year + 1
-            else:
-                year = now.year if month_num >= now.month else now.year + 1
+    month_num = _resolve_month_in_text(text)
+    if month_num is not None:
+        if explicit_year is not None:
+            year = explicit_year
+        elif min_dt is not None:
+            year = min_dt.year if month_num >= min_dt.month else min_dt.year + 1
+        else:
+            year = now.year if month_num >= now.month else now.year + 1
+        last_day = calendar.monthrange(year, month_num)[1]
+        start = datetime(year, month_num, 1)
+        end = datetime(year, month_num, last_day)
+        if end < now and year == now.year:
+            year = now.year + 1
             last_day = calendar.monthrange(year, month_num)[1]
             start = datetime(year, month_num, 1)
             end = datetime(year, month_num, last_day)
-            if end < now and year == now.year:
-                year = now.year + 1
-                last_day = calendar.monthrange(year, month_num)[1]
-                start = datetime(year, month_num, 1)
-                end = datetime(year, month_num, last_day)
-            if start < now <= end:
-                start = now
-            return start, end
+        if start < now <= end:
+            start = now
+        return start, end
+
+    ref = min_dt or now
+    if re.search(r"\bnext\s+month\b", lower):
+        year = ref.year + (1 if ref.month == 12 else 0)
+        month = (ref.month % 12) + 1
+        last_day = calendar.monthrange(year, month)[1]
+        start = datetime(year, month, 1)
+        end = datetime(year, month, last_day)
+        if start < now <= end:
+            start = now
+        return start, end
+
+    if re.search(r"\b(?:this|the)\s+month\b", lower):
+        year, month = ref.year, ref.month
+        last_day = calendar.monthrange(year, month)[1]
+        start = datetime(year, month, 1)
+        end = datetime(year, month, last_day)
+        if start < now <= end:
+            start = now
+        return start, end
+
     return None
 
 
@@ -500,11 +646,28 @@ def _resolve_search_window(params: dict, today: datetime | None = None) -> dict:
         date_end_raw = return_raw
         return_raw = ""
 
+    preferred_window = (
+        _normalize_preferred_window(params.get("preferred_window"))
+        or _extract_preferred_window(search_month_raw)
+        or _extract_preferred_window(date_raw)
+    )
+
+    date_is_month_range = bool(
+        mode_raw != "exact"
+        and date_raw
+        and not _has_specific_day(date_raw)
+        and (
+            _extract_preferred_window(date_raw) is not None
+            or _parse_month_bounds(date_raw, today=now) is not None
+        )
+    )
+
     is_range = bool(
         mode_raw == "range"
         or search_month_raw
         or end_month_raw
         or date_end_raw
+        or date_is_month_range
     )
 
     if not is_range:
@@ -582,19 +745,32 @@ def _resolve_search_window(params: dict, today: datetime | None = None) -> dict:
                 return {"kind": "error", "message": f"Could not understand the end month '{end_month_raw}'."}
             win_end = end_bounds[1]
     elif date_raw:
-        win_start = datetime.strptime(_parse_date(date_raw, today=now), "%Y-%m-%d")
-        if date_end_raw:
-            win_end = datetime.strptime(_parse_date(date_end_raw, today=now), "%Y-%m-%d")
-            if win_end < win_start and not re.search(r"\b20\d{2}\b", date_end_raw):
-                win_end = _safe_replace_year(win_end, win_start.year + 1)
-        elif end_month_raw:
-            end_bounds = _parse_month_bounds(end_month_raw, today=now, min_dt=win_start)
-            win_end = end_bounds[1] if end_bounds else win_start + timedelta(days=30)
-        elif win_start.day == 1:
-            last_day = calendar.monthrange(win_start.year, win_start.month)[1]
-            win_end = datetime(win_start.year, win_start.month, last_day)
+        month_bounds = (
+            _parse_month_bounds(date_raw, today=now)
+            if (not date_end_raw and not _has_specific_day(date_raw))
+            else None
+        )
+        if month_bounds is not None:
+            win_start, win_end = month_bounds
+            if end_month_raw:
+                end_bounds = _parse_month_bounds(end_month_raw, today=now, min_dt=win_start)
+                if not end_bounds:
+                    return {"kind": "error", "message": f"Could not understand the end month '{end_month_raw}'."}
+                win_end = end_bounds[1]
         else:
-            win_end = win_start + timedelta(days=30)
+            win_start = datetime.strptime(_parse_date(date_raw, today=now), "%Y-%m-%d")
+            if date_end_raw:
+                win_end = datetime.strptime(_parse_date(date_end_raw, today=now), "%Y-%m-%d")
+                if win_end < win_start and not re.search(r"\b20\d{2}\b", date_end_raw):
+                    win_end = _safe_replace_year(win_end, win_start.year + 1)
+            elif end_month_raw:
+                end_bounds = _parse_month_bounds(end_month_raw, today=now, min_dt=win_start)
+                win_end = end_bounds[1] if end_bounds else win_start + timedelta(days=30)
+            elif win_start.day == 1:
+                last_day = calendar.monthrange(win_start.year, win_start.month)[1]
+                win_end = datetime(win_start.year, win_start.month, last_day)
+            else:
+                win_end = win_start + timedelta(days=30)
     else:
         return {"kind": "error", "message": "Please specify a starting date or month for the flexible search."}
 
@@ -631,6 +807,7 @@ def _resolve_search_window(params: dict, today: datetime | None = None) -> dict:
         "window_end": win_end.strftime("%Y-%m-%d"),
         "durations": durations,
         "horizon_note": horizon_note,
+        "preferred_window": preferred_window,
     }
 
 
@@ -1366,7 +1543,9 @@ async def _scan_flexible_range_on_page(
     airline: str | None = None,
     currency: str = DEFAULT_CURRENCY,
     on_progress: Callable[[str], None] | None = None,
+    preferred_window: str | None = None,
 ) -> dict:
+    eff_preferred = _normalize_preferred_window(preferred_window)
     win_start = datetime.strptime(window_start, "%Y-%m-%d")
     win_end = datetime.strptime(window_end, "%Y-%m-%d")
     anchors = _month_anchor_dates(win_start, win_end)
@@ -1425,7 +1604,26 @@ async def _scan_flexible_range_on_page(
         price_low_ceil = sorted_prices[min(len(sorted_prices) - 1, max(0, len(sorted_prices) // 4))]
         price_median = sorted_prices[len(sorted_prices) // 2]
         price_max = sorted_prices[-1]
-        top_dates = _pick_top_dates(daily_fares, d, count=3)
+        price_ranges = build_price_ranges_from_daily_fares(
+            daily_fares,
+            window_start,
+            window_end,
+            trip_days=d,
+            preferred_window=eff_preferred,
+        )
+        selected_bucket = next(
+            (b for b in price_ranges if b["bucket"] == eff_preferred and b["best_date"] is not None),
+            None,
+        )
+        if selected_bucket is not None:
+            bucket_fares = {
+                iso: p
+                for iso, p in daily_fares.items()
+                if selected_bucket["start_date"] <= iso <= selected_bucket["end_date"]
+            }
+            top_dates = _pick_top_dates(bucket_fares, d, count=3)
+        else:
+            top_dates = _pick_top_dates(daily_fares, d, count=3)
 
         best_entry = top_dates[0]
         if on_progress:
@@ -1482,6 +1680,8 @@ async def _scan_flexible_range_on_page(
             "price_median": price_median,
             "price_max": price_max,
             "top_dates": top_dates,
+            "price_ranges": price_ranges,
+            "preferred_window": eff_preferred,
             "verified_best": {
                 "date": best_entry["date"],
                 "return_date": best_entry["return_date"],
@@ -1497,6 +1697,18 @@ async def _scan_flexible_range_on_page(
             },
         })
 
+    if duration_results:
+        best_dur = min(duration_results, key=lambda x: x["verified_best"]["price_int"])
+        top_price_ranges = best_dur["price_ranges"]
+    else:
+        top_price_ranges = build_price_ranges_from_daily_fares(
+            {},
+            window_start,
+            window_end,
+            trip_days=durations[0] if durations else None,
+            preferred_window=eff_preferred,
+        )
+
     return {
         "status": "success" if duration_results else "empty",
         "origin": origin,
@@ -1506,6 +1718,8 @@ async def _scan_flexible_range_on_page(
         "window_end": window_end,
         "currency": currency,
         "durations": duration_results,
+        "price_ranges": top_price_ranges,
+        "preferred_window": eff_preferred,
     }
 
 
@@ -1523,6 +1737,7 @@ def scan_flexible_range_headless(
     airline: str | None = None,
     currency: str = DEFAULT_CURRENCY,
     on_progress: Callable[[str], None] | None = None,
+    preferred_window: str | None = None,
 ) -> dict:
     return _RUNNER.run_with_context(
         lambda page: _scan_flexible_range_on_page(
@@ -1540,6 +1755,7 @@ def scan_flexible_range_headless(
             airline=airline,
             currency=currency,
             on_progress=on_progress,
+            preferred_window=preferred_window,
         ),
         timeout=120,
     )
@@ -1561,10 +1777,12 @@ def scan_flexible_range(
     on_progress: Callable[[str], None] | None = None,
     verify_best: bool = True,
     is_poll: bool = False,
+    preferred_window: str | None = None,
 ) -> dict:
     """Dispatches flexible date-range scanning to SerpApi primary or Playwright fallback."""
     norm_origin, _ = _normalize_location(origin)
     norm_dest, _ = _normalize_location(destination)
+    eff_preferred = _normalize_preferred_window(preferred_window)
     api_key = get_serpapi_key()
     settings = get_serpapi_settings()
 
@@ -1587,6 +1805,7 @@ def scan_flexible_range(
                     on_progress=on_progress,
                     verify_best=verify_best,
                     is_poll=is_poll,
+                    preferred_window=eff_preferred,
                 )
             res["provider"] = "serpapi"
             return res
@@ -1608,6 +1827,7 @@ def scan_flexible_range(
         airline=airline,
         currency=currency,
         on_progress=on_progress,
+        preferred_window=eff_preferred,
     )
     res["provider"] = "playwright"
     return res
@@ -1846,6 +2066,24 @@ def _format_spoken(
     return " ".join(lines)
 
 
+def _normalize_discounts(discounts: list[dict] | None) -> list[dict]:
+    """Ensures each discount item exposes both coupon_lookup_url and web_lookup_url."""
+    if not discounts:
+        return []
+    normalized: list[dict] = []
+    for d in discounts:
+        if not isinstance(d, dict):
+            continue
+        item = dict(d)
+        coupon_url = item.get("coupon_lookup_url") or item.get("web_lookup_url")
+        if coupon_url:
+            item["coupon_lookup_url"] = coupon_url
+            if not item.get("web_lookup_url"):
+                item["web_lookup_url"] = coupon_url
+        normalized.append(item)
+    return normalized
+
+
 def _format_range_spoken(
     scan_res: dict,
     route_note: str | None = None,
@@ -1869,6 +2107,11 @@ def _format_range_spoken(
     prefix = f"{notes} " if notes else ""
 
     bag_desc = _format_baggage_summary(carry_on, checked_bags, baggage_note=eff_baggage_note)
+    pref_label_map = {
+        "beginning": "beginning-of-month",
+        "mid": "mid-month",
+        "end": "end-of-month",
+    }
 
     parts: list[str] = []
     for entry in durations:
@@ -1884,13 +2127,51 @@ def _format_range_spoken(
         stops_str = "non-stop" if stops_num == 0 else f"{stops_num} stop{'s' if stops_num > 1 else ''}"
         dur_str = f", {vb['duration']}" if vb.get("duration") else ""
         sep_str = " (separate tickets)" if vb.get("separate_tickets") else ""
+        airline_part = f" on {vb['airline']}" if vb.get("airline") else ""
+
+        pref_win = entry.get("preferred_window") or scan_res.get("preferred_window")
+        buckets = entry.get("price_ranges") or scan_res.get("price_ranges") or []
+        if pref_win in pref_label_map:
+            has_pref_deal = any(
+                b.get("bucket") == pref_win and b.get("best_date") is not None
+                for b in buckets
+            )
+            if has_pref_deal:
+                deal_sentence = (
+                    f"For your {pref_label_map[pref_win]} preference, the best deal is {vb['price']} {curr} "
+                    f"{date_span}{airline_part} ({stops_str}{dur_str}){sep_str}."
+                )
+            else:
+                deal_sentence = (
+                    f"No fares were available for your {pref_label_map[pref_win]} preference, so the best overall deal is "
+                    f"{vb['price']} {curr} {date_span}{airline_part} ({stops_str}{dur_str}){sep_str}."
+                )
+        else:
+            deal_sentence = (
+                f"The best verified deal is {vb['price']} {curr} {date_span}{airline_part} "
+                f"({stops_str}{dur_str}){sep_str}."
+            )
 
         line = (
             f"For a {trip_label} flight from {origin} to {dest} between {w_start} and {w_end}{bag_desc}, "
             f"the cheapest price range is {band} (peak days reach ${entry['price_max']} {curr}). "
-            f"The best verified deal is {vb['price']} {curr} {date_span} on {vb['airline']} "
-            f"({stops_str}{dur_str}){sep_str}."
+            f"{deal_sentence}"
         )
+
+        if buckets:
+            bucket_bits: list[str] = []
+            for b in buckets:
+                lbl = b.get("label") or b.get("bucket", "")
+                b_min = b.get("min_price")
+                b_max = b.get("max_price")
+                if b_min is None:
+                    bucket_bits.append(f"{lbl}: no fares")
+                elif b_max is not None and b_max != b_min:
+                    bucket_bits.append(f"{lbl}: ${b_min}–${b_max}")
+                else:
+                    bucket_bits.append(f"{lbl}: ${b_min}")
+            line += f" Breakdown: {'; '.join(bucket_bits)}."
+
         runners = [t for t in entry.get("top_dates", [])[1:3]]
         if runners:
             alt_bits = [
@@ -2003,8 +2284,9 @@ def _format_text_report(
             lines.append(f"  - {name}{promo_part}: {summary}")
             if url:
                 lines.append(f"    Official: {url}")
-            if d.get("web_lookup_url"):
-                lines.append(f"    Coupons : {d['web_lookup_url']}")
+            coupon_url = d.get("coupon_lookup_url") or d.get("web_lookup_url")
+            if coupon_url:
+                lines.append(f"    Coupons : {coupon_url}")
         lines.append("")
 
     return "\n".join(lines)
@@ -2132,7 +2414,7 @@ def flight_finder_structured(
         price_str = str(entry.get("price") or "")
         curr = entry.get("currency", DEFAULT_CURRENCY)
         airline = entry.get("airline") or "Google Flights"
-        cached_discounts = (
+        cached_discounts = _normalize_discounts(
             entry.get("discounts")
             if entry.get("discounts") is not None
             else match_flight_discounts([entry.get("airline", "")], get_travel_prefs())
@@ -2165,6 +2447,7 @@ def flight_finder_structured(
                 "return_date": entry.get("return_date"),
                 "trip_type": entry.get("trip_type", "round_trip"),
                 "currency": curr,
+                "preferred_window": entry.get("preferred_window"),
             },
             "price_band": None,
             "best_option": {
@@ -2178,6 +2461,8 @@ def flight_finder_structured(
                 "separate_tickets": False,
                 "page_url": entry["page_url"],
             },
+            "preferred_window": entry.get("preferred_window"),
+            "price_ranges": entry.get("price_ranges") or [],
             "top_dates": [],
             "top_options": [],
             "discounts": cached_discounts,
@@ -2271,6 +2556,7 @@ def flight_finder_structured(
 
     try:
         if resolved["kind"] == "range":
+            pref_window = resolved.get("preferred_window")
             _emit_progress(
                 f"Scanning {origin} → {destination} ({resolved['window_start']} to {resolved['window_end']}){bag_log}..."
             )
@@ -2290,6 +2576,7 @@ def flight_finder_structured(
                 on_progress=_emit_progress,
                 verify_best=True,
                 is_poll=False,
+                preferred_window=pref_window,
             )
             provider_name = scan_res.get("provider") or ("serpapi" if get_serpapi_key() else "playwright")
             baggage_note = scan_res.get("baggage_note")
@@ -2307,6 +2594,7 @@ def flight_finder_structured(
                 spoken = f"{spoken} {baggage_note}"
 
             durations_list = scan_res.get("durations", [])
+            eff_pref_window = scan_res.get("preferred_window", pref_window)
             search_params = {
                 "origin": origin,
                 "destination": destination,
@@ -2319,6 +2607,7 @@ def flight_finder_structured(
                 "date": resolved["window_start"],
                 "date_end": resolved["window_end"],
                 "trip_days": resolved["durations"][0] if resolved["durations"] else None,
+                "preferred_window": eff_pref_window,
                 "passengers": passengers,
                 "cabin": cabin,
                 "carry_on": carry_on,
@@ -2337,6 +2626,8 @@ def flight_finder_structured(
                     "search_params": search_params,
                     "price_band": None,
                     "best_option": None,
+                    "preferred_window": eff_pref_window,
+                    "price_ranges": scan_res.get("price_ranges") or [],
                     "top_dates": [],
                     "top_options": [],
                     "discounts": [],
@@ -2345,9 +2636,10 @@ def flight_finder_structured(
 
             best_dur = min(durations_list, key=lambda x: x["verified_best"]["price_int"])
             vb = best_dur["verified_best"]
+            dur_price_ranges = best_dur.get("price_ranges") or scan_res.get("price_ranges") or []
             pool = vb.get("returning") if (resolved["trip_type"] == "round_trip" and vb.get("returning")) else vb.get("outbound", [])
             airlines_seen = [vb.get("airline", "")] + [f.get("airline", "") for f in (pool or [])]
-            discounts = match_flight_discounts(airlines_seen, discount_profile)
+            discounts = _normalize_discounts(match_flight_discounts(airlines_seen, discount_profile))
 
             _save_search_cache({
                 "origin": origin,
@@ -2364,6 +2656,8 @@ def flight_finder_structured(
                 "page_url": vb.get("page_url", ""),
                 "provider": provider_name,
                 "baggage_note": baggage_note,
+                "preferred_window": eff_pref_window,
+                "price_ranges": dur_price_ranges,
                 "discounts": discounts,
             })
             if allow_open_browser and want_open_browser and vb.get("page_url"):
@@ -2394,6 +2688,8 @@ def flight_finder_structured(
                     "separate_tickets": bool(vb.get("separate_tickets", False)),
                     "page_url": vb.get("page_url", ""),
                 },
+                "preferred_window": eff_pref_window,
+                "price_ranges": dur_price_ranges,
                 "top_dates": best_dur.get("top_dates", [])[:3],
                 "top_options": (pool or [])[:5],
                 "discounts": discounts,
@@ -2473,7 +2769,7 @@ def flight_finder_structured(
         best_card = min(priced, key=lambda x: _price_str_to_int(x.get("price"))) if priced else outbound[0]
 
         airlines_seen = [f.get("airline", "") for f in (pool or outbound)]
-        discounts = match_flight_discounts(airlines_seen, discount_profile)
+        discounts = _normalize_discounts(match_flight_discounts(airlines_seen, discount_profile))
 
         _save_search_cache({
             "origin": origin,
@@ -2618,6 +2914,7 @@ def flight_finder(
 
     try:
         if resolved["kind"] == "range":
+            pref_window = resolved.get("preferred_window")
             _emit_progress(
                 f"[FlightFinder] Scanning {origin} → {destination} "
                 f"({resolved['window_start']} to {resolved['window_end']}){bag_log}"
@@ -2638,6 +2935,7 @@ def flight_finder(
                 on_progress=_emit_progress,
                 verify_best=True,
                 is_poll=False,
+                preferred_window=pref_window,
             )
             provider_name = scan_res.get("provider") or ("serpapi" if get_serpapi_key() else "playwright")
             baggage_note = scan_res.get("baggage_note")
@@ -2646,9 +2944,11 @@ def flight_finder(
             if scan_res["durations"]:
                 best_dur = min(scan_res["durations"], key=lambda x: x["verified_best"]["price_int"])
                 best0 = best_dur["verified_best"]
+                dur_price_ranges = best_dur.get("price_ranges") or scan_res.get("price_ranges") or []
+                eff_pref_window = scan_res.get("preferred_window", pref_window)
                 pool = best0.get("returning") if (resolved["trip_type"] == "round_trip" and best0.get("returning")) else best0.get("outbound", [])
                 airlines_seen = [best0.get("airline", "")] + [f.get("airline", "") for f in (pool or [])]
-                discounts = match_flight_discounts(airlines_seen, discount_profile)
+                discounts = _normalize_discounts(match_flight_discounts(airlines_seen, discount_profile))
 
                 _save_search_cache({
                     "origin": origin,
@@ -2665,6 +2965,8 @@ def flight_finder(
                     "page_url": best0["page_url"],
                     "provider": provider_name,
                     "baggage_note": baggage_note,
+                    "preferred_window": eff_pref_window,
+                    "price_ranges": dur_price_ranges,
                     "discounts": discounts,
                 })
                 if want_open_browser and best0.get("page_url"):
@@ -2736,7 +3038,7 @@ def flight_finder(
         best_card = min(priced, key=lambda x: _price_str_to_int(x["price"])) if priced else outbound[0]
 
         airlines_seen = [f.get("airline", "") for f in (pool or outbound)]
-        discounts = match_flight_discounts(airlines_seen, discount_profile)
+        discounts = _normalize_discounts(match_flight_discounts(airlines_seen, discount_profile))
 
         _save_search_cache({
             "origin": origin,

@@ -8,6 +8,7 @@ flight finder, flight tracker, live weather, and web search capabilities.
 from __future__ import annotations
 
 import calendar
+import difflib
 import re
 import threading
 import time
@@ -18,7 +19,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from actions.flight_discounts import format_discounts_spoken, match_flight_discounts
+from actions.flight_discounts import (
+    format_discounts_spoken,
+    is_safe_discount_url,
+    match_flight_discounts,
+)
 from actions.flight_finder import (
     DEFAULT_CURRENCY,
     _MONTH_MAP,
@@ -486,6 +491,73 @@ def _add_months(dt: datetime, months: int) -> datetime:
     return dt.replace(year=year, month=month, day=day)
 
 
+_CANONICAL_MONTHS: tuple[str, ...] = (
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+)
+
+_NON_MONTH_TOKENS: frozenset[str] = frozenset({
+    "flight", "flights", "month", "months", "around", "middle", "beginning",
+    "travel", "search", "return", "returning", "departing", "tracking",
+    "tracker", "cheapest", "tickets", "ticket", "carry", "checked", "student",
+    "coupon", "coupons", "airline", "airlines", "ottawa", "calgary", "dubai",
+    "london", "nepal", "india", "toronto", "montreal", "canada", "between",
+})
+
+
+def _normalize_preferred_window(raw: Any) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    cleaned = str(raw).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in ("beginning", "early", "start", "first"):
+        return "beginning"
+    if cleaned in ("mid", "middle"):
+        return "mid"
+    if cleaned in ("end", "late", "last"):
+        return "end"
+    return None
+
+
+def _extract_preferred_window_from_text(text: str | None) -> str | None:
+    if not text or not isinstance(text, str):
+        return None
+    low = text.lower()
+    if re.search(
+        r"\b(?:beginning\s+of|start\s+of|early\s+(?:in|this|next|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|first\s+week)\b",
+        low,
+    ):
+        return "beginning"
+    if re.search(r"\b(?:mid(?:dle)?(?:\s+of)?(?:\s+|-|$)|mid[- ]?month)\b", low):
+        return "mid"
+    if re.search(
+        r"\b(?:near\s+(?:the\s+)?end|at\s+(?:the\s+)?end|end\s+of|late\s+(?:in|this|next|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|last\s+week)\b",
+        low,
+    ):
+        return "end"
+    return None
+
+
+def _canonicalize_typo_months(lower_text: str) -> str:
+    """Normalizes common month misspellings (e.g., 'septemeber' -> 'september')."""
+    if not lower_text:
+        return ""
+
+    def _replace(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok in _MONTH_MAP or tok in _NON_MONTH_TOKENS or len(tok) < 5:
+            return tok
+        candidates = [
+            m for m in _CANONICAL_MONTHS
+            if len(m) >= 5 and m[0] == tok[0] and abs(len(m) - len(tok)) <= 2
+        ]
+        hits = difflib.get_close_matches(tok, candidates, n=1, cutoff=0.82)
+        return hits[0] if hits else tok
+
+    return re.sub(r"\b[a-z]+\b", _replace, lower_text)
+
+
 def _parse_route_text(text: str) -> tuple[str | None, str | None]:
     """Extracts (origin, destination) from phrases like 'from Ottawa to Dubai' or 'YOW -> DXB'."""
     cleaned = re.sub(r"\s+", " ", (text or "").strip())
@@ -494,7 +566,9 @@ def _parse_route_text(text: str) -> tuple[str | None, str | None]:
 
     stop_tail = (
         r"(?=\s+(?:this|next|in|on|for|around|departing|returning|one[- ]way|round[- ]trip|"
-        r"with|under|by|during|between|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|"
+        r"with|under|by|during|between|"
+        r"(?:(?:near|at)\s+(?:the\s+)?)?(?:beginning|mid(?:dle)?|end|early|late)\b|"
+        r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|"
         r"jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|[?!.,]|$)"
     )
 
@@ -526,11 +600,18 @@ def _parse_travel_window_text(text: str, today: datetime | None = None) -> dict[
     """Parses relative or explicit date/month expressions into flight_finder slot fields."""
     now = (today or datetime.now()).replace(hour=0, minute=0, second=0, microsecond=0)
     raw = (text or "").strip()
-    lower = raw.lower()
+    lower = _canonicalize_typo_months(raw.lower())
     slots: dict[str, Any] = {}
 
     if not raw:
         return slots
+
+    pref_win = _extract_preferred_window_from_text(lower)
+
+    def _with_pref(res: dict[str, Any]) -> dict[str, Any]:
+        if pref_win:
+            res["preferred_window"] = pref_win
+        return res
 
     # Explicit two ISO or month-day dates: "2026-12-10 to 2026-12-24"
     iso_dates = re.findall(r"\b(20\d{2}-\d{2}-\d{2})\b", raw)
@@ -539,35 +620,35 @@ def _parse_travel_window_text(text: str, today: datetime | None = None) -> dict[
         slots["return_date"] = iso_dates[1]
         slots["trip_type"] = "round_trip"
         slots["mode"] = "exact"
-        return slots
+        return _with_pref(slots)
     if len(iso_dates) == 1:
         slots["date"] = iso_dates[0]
         slots["mode"] = "exact"
-        return slots
+        return _with_pref(slots)
 
     # Relative month phrases
     if re.search(r"\bthis\s+month\b", lower):
         slots["search_month"] = now.strftime("%B %Y")
         slots["mode"] = "range"
-        return slots
+        return _with_pref(slots)
     if re.search(r"\bnext\s+month\b", lower):
         nxt = _add_months(now.replace(day=1), 1)
         slots["search_month"] = nxt.strftime("%B %Y")
         slots["mode"] = "range"
-        return slots
+        return _with_pref(slots)
     m_in_months = re.search(r"\bin\s+(\d+)\s+months?\b|\b(\d+)\s+months?\s+from\s+now\b", lower)
     if m_in_months:
         n_m = int(m_in_months.group(1) or m_in_months.group(2))
         tgt = _add_months(now.replace(day=1), max(1, min(n_m, 11)))
         slots["search_month"] = tgt.strftime("%B %Y")
         slots["mode"] = "range"
-        return slots
+        return _with_pref(slots)
     if re.search(r"\bnext\s+week\b", lower):
         nxt_w = now + timedelta(days=7)
         slots["date"] = nxt_w.strftime("%Y-%m-%d")
         slots["date_end"] = (nxt_w + timedelta(days=7)).strftime("%Y-%m-%d")
         slots["mode"] = "range"
-        return slots
+        return _with_pref(slots)
 
     # Check exact date with day number e.g. "Dec 19 to Jan 3" or "December 19"
     month_names_alt = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
@@ -579,22 +660,29 @@ def _parse_travel_window_text(text: str, today: datetime | None = None) -> dict[
         slots["return_date"] = d2
         slots["trip_type"] = "round_trip"
         slots["mode"] = "exact"
-        return slots
+        return _with_pref(slots)
     if len(day_matches) == 1:
         slots["date"] = _parse_date(day_matches[0].group(0), today=now)
         slots["mode"] = "exact"
-        return slots
+        return _with_pref(slots)
 
-    # Month names without day numbers e.g. "May", "May 2027", "May to July"
+    # Month names without day numbers e.g. "May", "May 2027", "May to July", "mid Septemeber"
     month_only = list(re.finditer(rf"\b({month_names_alt})(?:\s+(20\d{{2}}))?\b", lower))
     if len(month_only) >= 2:
-        slots["search_month"] = month_only[0].group(0).strip()
-        slots["end_month"] = month_only[1].group(0).strip()
+        slots["search_month"] = month_only[0].group(0).strip().title()
+        slots["end_month"] = month_only[1].group(0).strip().title()
         slots["mode"] = "range"
-        return slots
+        return _with_pref(slots)
     if len(month_only) == 1:
-        slots["search_month"] = month_only[0].group(0).strip()
+        slots["search_month"] = month_only[0].group(0).strip().title()
         slots["mode"] = "range"
+        return _with_pref(slots)
+
+    # Implicit current month with explicit sub-month bucket ("beginning of the month", "near end of month")
+    if pref_win and re.search(r"\bmonth\b", lower):
+        slots["search_month"] = now.strftime("%B %Y")
+        slots["mode"] = "range"
+        slots["preferred_window"] = pref_win
         return slots
 
     return slots
@@ -708,10 +796,12 @@ def _llm_extract_intent(
         "JSON schema:\n"
         '{"intent": "...", "slots": {"origin": null, "destination": null, '
         '"date": null, "return_date": null, "search_month": null, "end_month": null, '
+        '"preferred_window": null, '
         '"trip_type": null, "trip_days": null, "carry_on": null, "checked_bags": null, '
         '"airline": null, "cabin": null, "passengers": null, "student": null, "end_date": null, "city": null, "query": null}}\n'
         "Rules:\n"
         "- Convert 'this month' to current Month Year; 'next month' to next Month Year.\n"
+        "- If user mentions part of a month ('beginning of the month', 'early May', 'mid September', 'near end of month'), set preferred_window to 'beginning', 'mid', or 'end'.\n"
         "- Convert durations like '2 weeks' to trip_days: 14 and trip_type: 'round_trip'.\n"
         "- If user says 'one way', set trip_type: 'one_way' and trip_days: null.\n"
         "- If user mentions student, student discount, student fare, or student flights, set student: true.\n"
@@ -758,14 +848,38 @@ def _normalize_relative_slots(slots: dict[str, Any], today: datetime) -> dict[st
         else:
             out.pop("trip_days", None)
 
-    # Normalize relative search_month phrases
+    # Normalize preferred_window
+    if "preferred_window" in out:
+        norm_pw = _normalize_preferred_window(out.get("preferred_window"))
+        if norm_pw:
+            out["preferred_window"] = norm_pw
+        else:
+            out.pop("preferred_window", None)
+
+    # Normalize relative search_month phrases (and extract embedded preferred_window / typo months)
     sm = str(out.get("search_month") or "").strip()
     if sm:
-        low_sm = sm.lower()
-        if "this month" in low_sm:
+        low_sm = _canonicalize_typo_months(sm.lower())
+        embedded_pw = _extract_preferred_window_from_text(low_sm)
+        if embedded_pw and not out.get("preferred_window"):
+            out["preferred_window"] = embedded_pw
+        if "this month" in low_sm or (embedded_pw and re.search(r"\bof\s+(?:the\s+)?month\b", low_sm)):
             out["search_month"] = today.strftime("%B %Y")
         elif "next month" in low_sm:
             out["search_month"] = _add_months(today.replace(day=1), 1).strftime("%B %Y")
+        else:
+            month_names_alt = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
+            m_clean = re.search(rf"\b({month_names_alt})(?:\s+(20\d{{2}}))?\b", low_sm)
+            if m_clean:
+                out["search_month"] = m_clean.group(0).strip().title()
+
+    em = str(out.get("end_month") or "").strip()
+    if em:
+        low_em = _canonicalize_typo_months(em.lower())
+        month_names_alt = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
+        m_end = re.search(rf"\b({month_names_alt})(?:\s+(20\d{{2}}))?\b", low_em)
+        if m_end:
+            out["end_month"] = m_end.group(0).strip().title()
 
     # Normalize student flag to bool when present
     if "student" in out:
@@ -887,11 +1001,60 @@ def _build_flight_followups(
         },
     ]
 
-    if not search_params.get("student") and isinstance(result, dict):
-        airlines_found = _extract_result_airlines(result)
+    is_range = bool(
+        search_params.get("mode") == "range"
+        or (isinstance(result, dict) and result.get("mode") == "range")
+    )
+    if is_range:
+        price_ranges = result.get("price_ranges") if isinstance(result, dict) else None
+        current_pref = _normalize_preferred_window(search_params.get("preferred_window"))
+        if isinstance(price_ranges, list) and price_ranges:
+            if current_pref is None:
+                sel = next((b for b in price_ranges if isinstance(b, dict) and b.get("selected")), None)
+                if sel:
+                    current_pref = _normalize_preferred_window(sel.get("bucket"))
+            priced_buckets = [
+                b for b in price_ranges
+                if isinstance(b, dict) and b.get("min_price") is not None
+            ]
+            candidate_buckets = priced_buckets if priced_buckets else [b for b in price_ranges if isinstance(b, dict)]
+            added_buckets = 0
+            for b in candidate_buckets:
+                b_key = _normalize_preferred_window(b.get("bucket"))
+                if not b_key or b_key == current_pref:
+                    continue
+                b_label = str(b.get("label") or b_key.capitalize()).strip()
+                chips.append({
+                    "label": b_label,
+                    "action": {
+                        "type": "refine_flight",
+                        "payload": {**search_params, "preferred_window": b_key},
+                    },
+                })
+                added_buckets += 1
+                if added_buckets >= 2:
+                    break
+        elif current_pref:
+            for b_key, b_label in (("beginning", "Beginning"), ("mid", "Mid"), ("end", "End")):
+                if b_key == current_pref:
+                    continue
+                chips.append({
+                    "label": b_label,
+                    "action": {
+                        "type": "refine_flight",
+                        "payload": {**search_params, "preferred_window": b_key},
+                    },
+                })
+
+    if isinstance(result, dict):
+        airlines_found = [
+            a for a in _extract_result_airlines(result)
+            if a.strip().lower() not in ("available airline", "unknown", "google flights")
+        ]
         raw_discounts = result.get("discounts")
+        discount_list = raw_discounts if isinstance(raw_discounts, list) else []
         student_offers = [
-            d for d in (raw_discounts if isinstance(raw_discounts, list) else [])
+            d for d in discount_list
             if isinstance(d, dict) and d.get("category") == "student"
         ]
         if not student_offers and airlines_found:
@@ -899,18 +1062,29 @@ def _build_flight_followups(
                 d for d in match_flight_discounts(airlines_found, profile={"student": True})
                 if d.get("category") == "student"
             ]
-        if student_offers:
-            matched_airlines = airlines_found or list(
-                dict.fromkeys(
-                    str(d.get("carrier")).strip()
-                    for d in student_offers
-                    if d.get("carrier")
-                )
+        matched_airlines = airlines_found or list(
+            dict.fromkeys(
+                str(d.get("carrier")).strip()
+                for d in discount_list
+                if isinstance(d, dict) and d.get("carrier")
             )
+        )
+        if not search_params.get("student") and student_offers:
             chips.append({
                 "label": "Check student discounts",
                 "action": {
                     "type": "check_student_discounts",
+                    "payload": {
+                        "airlines": matched_airlines,
+                        "search_params": search_params,
+                    },
+                },
+            })
+        if matched_airlines or discount_list:
+            chips.append({
+                "label": "Get Coupon",
+                "action": {
+                    "type": "get_coupon",
                     "payload": {
                         "airlines": matched_airlines,
                         "search_params": search_params,
@@ -1164,6 +1338,7 @@ def _execute_flight_track_async(session_id: str, slots: dict[str, Any]) -> dict[
             trip_days=slots.get("trip_days"),
             currency=str(slots.get("currency") or "CAD"),
             on_progress=emit_progress,
+            preferred_window=slots.get("preferred_window"),
         )
         if res.get("status") == "success":
             trackers = list_flight_trackers_structured(include_expired=False)
@@ -1410,7 +1585,8 @@ def _handle_action(
             "followups": _starter_chips(),
         }
 
-    if a_type == "check_student_discounts":
+    if a_type in ("check_student_discounts", "get_coupon"):
+        is_student_action = a_type == "check_student_discounts"
         raw_airlines = payload.get("airlines")
         airlines: list[str] = []
         if isinstance(raw_airlines, list):
@@ -1423,39 +1599,116 @@ def _handle_action(
             if isinstance(payload.get("search_params"), dict)
             else dict(session.get("last_flight_context") or {})
         )
+        stored_discounts: list[dict[str, Any]] = []
+        tracker_route = ""
 
-        if not airlines:
+        tracker_id = str(payload.get("tracker_id") or "").strip()
+        if tracker_id:
+            all_trackers = list_flight_trackers_structured(include_expired=True)
+            matched_trk = next((t for t in all_trackers if t.get("id") == tracker_id), None)
+            if matched_trk:
+                if matched_trk.get("origin") and matched_trk.get("destination"):
+                    tracker_route = f"{matched_trk['origin']} → {matched_trk['destination']}"
+                if isinstance(matched_trk.get("discounts"), list):
+                    stored_discounts = [d for d in matched_trk["discounts"] if isinstance(d, dict)]
+                if not airlines:
+                    for cand in (matched_trk.get("best_airline"), matched_trk.get("airline")):
+                        if isinstance(cand, str) and cand.strip():
+                            airlines.append(cand.strip())
+                    if not airlines and stored_discounts:
+                        airlines = [
+                            str(d.get("carrier")).strip()
+                            for d in stored_discounts
+                            if isinstance(d.get("carrier"), str) and d.get("carrier").strip()
+                        ]
+
+        if not airlines and not tracker_id:
             cached = flight_finder_structured({"mode": "open_browser"}, allow_open_browser=False)
             if cached.get("status") == "cached":
                 airlines = _extract_result_airlines(cached)
                 if not search_params and isinstance(cached.get("search_params"), dict):
                     search_params = dict(cached["search_params"])
 
-        profile = {**get_travel_prefs(), "student": True}
-        offers = match_flight_discounts(airlines, profile=profile)
-        spoken = format_discounts_spoken(offers)
+        clean_airlines = [
+            a for a in airlines
+            if a.strip().lower() not in ("available airline", "unknown", "google flights")
+        ]
+
+        base_prefs = dict(get_travel_prefs() or {})
+        if is_student_action:
+            profile = {**base_prefs, "student": True}
+        else:
+            profile = dict(base_prefs)
+            if "student" in payload and payload.get("student") is not None:
+                profile["student"] = bool(payload.get("student"))
+
+        offers = match_flight_discounts(clean_airlines, profile=profile) if clean_airlines else []
+        if not offers and stored_discounts:
+            if is_student_action:
+                offers = [
+                    d for d in stored_discounts
+                    if str(d.get("category") or "").lower() != "coupon_lookup"
+                ]
+            else:
+                offers = list(stored_discounts)
+
         next_followups = (
-            _build_flight_followups({**search_params, "student": True})
+            _build_flight_followups({**search_params, **({"student": True} if is_student_action else {})})
             if search_params
             else _starter_chips()
         )
 
         if not offers:
-            carrier_note = f" for {', '.join(airlines)}" if airlines else ""
+            carrier_note = f" for {', '.join(clean_airlines)}" if clean_airlines else (f" for {tracker_route}" if tracker_route else "")
+            empty_msg = (
+                f"No verified student discount programs matched{carrier_note}."
+                if is_student_action
+                else f"No airline discounts or coupon links matched{carrier_note}."
+            )
             return {
                 "status": "completed",
                 "assistant_state": "idle",
-                "message": f"No verified student discount programs matched{carrier_note}.",
+                "message": empty_msg,
                 "spoken": "",
                 "discounts": [],
                 "followups": next_followups,
             }
 
-        lines = [spoken] if spoken else ["Verified student & airline discounts:"]
+        verified_offers = [
+            o for o in offers
+            if str(o.get("category") or "").strip().lower() != "coupon_lookup"
+        ]
+        lookup_offers = [
+            o for o in offers
+            if str(o.get("category") or "").strip().lower() == "coupon_lookup"
+        ]
+
+        if is_student_action:
+            if verified_offers:
+                spoken = format_discounts_spoken(verified_offers)
+                header = spoken or "Verified student & airline discounts:"
+            else:
+                carriers_txt = ", ".join(clean_airlines) or tracker_route or "these carriers"
+                spoken = (
+                    f"No verified student discount programs matched for {carriers_txt}, "
+                    f"but coupon lookup links are available."
+                )
+                header = spoken
+        else:
+            spoken = format_discounts_spoken(offers)
+            header = spoken or (
+                f"Airline discounts & coupon links for {tracker_route}:"
+                if tracker_route
+                else "Airline discounts & coupon links:"
+            )
+
+        lines = [header]
         discount_links: list[dict[str, str]] = []
+        seen_urls: set[str] = set()
+
         for offer in offers:
             carrier = str(offer.get("carrier") or "").strip()
-            prog = str(offer.get("program_name") or "Student Offer").strip()
+            prog = str(offer.get("program_name") or carrier or "Airline Offer").strip()
             promo = offer.get("promo_code")
             summary = str(offer.get("summary") or "").strip()
             eligibility = str(offer.get("eligibility") or "").strip()
@@ -1464,7 +1717,8 @@ def _handle_action(
             lines.append(f"- {prog}{promo_part}: {summary}{elig_part}")
 
             official_url = str(offer.get("official_url") or "").strip()
-            if official_url:
+            if official_url and is_safe_discount_url(official_url) and official_url not in seen_urls:
+                seen_urls.add(official_url)
                 domain = urllib.parse.urlparse(official_url).netloc.replace("www.", "")
                 snippet = f"Promo code: {promo} · {summary}" if promo else summary
                 discount_links.append({
@@ -1474,6 +1728,23 @@ def _handle_action(
                     "snippet": snippet,
                 })
 
+            lookup_url = str(offer.get("coupon_lookup_url") or offer.get("web_lookup_url") or "").strip()
+            if lookup_url and is_safe_discount_url(lookup_url) and lookup_url not in seen_urls:
+                seen_urls.add(lookup_url)
+                domain = urllib.parse.urlparse(lookup_url).netloc.replace("www.", "")
+                c_title = f"{carrier or prog} — Coupon Lookup"
+                discount_links.append({
+                    "title": c_title,
+                    "url": lookup_url,
+                    "domain": domain,
+                    "snippet": summary or f"Community promo codes for {carrier or prog}",
+                })
+
+        card_title = (
+            "Verified Student & Airline Discounts"
+            if (is_student_action and verified_offers)
+            else "Airline Coupon & Discount Links"
+        )
         resp: dict[str, Any] = {
             "status": "completed",
             "assistant_state": "success",
@@ -1483,7 +1754,7 @@ def _handle_action(
             "followups": next_followups,
         }
         if discount_links:
-            resp["card"] = _build_web_links_card(discount_links, "Verified Student & Airline Discounts", False)
+            resp["card"] = _build_web_links_card(discount_links, card_title, False)
         return resp
 
     if a_type == "start_flow":
@@ -2438,6 +2709,10 @@ def handle_chat(
                 slots["destination"] = r_dest
         if not (slots.get("search_month") or slots.get("date")):
             slots.update(_parse_travel_window_text(clean_msg, today=now))
+        elif not slots.get("preferred_window"):
+            win_pref = _parse_travel_window_text(clean_msg, today=now).get("preferred_window")
+            if win_pref:
+                slots["preferred_window"] = win_pref
         if not slots.get("trip_days") and slots.get("trip_type") != "one_way":
             slots.update(_parse_trip_duration_text(clean_msg))
         if "student" not in slots and re.search(r"\bstudent\b", lower):
