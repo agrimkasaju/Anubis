@@ -117,6 +117,7 @@ flight_finder
   carry_on: integer (optional)
   checked_bags: integer (optional)
   airline: string (optional)
+  student: boolean (optional)
   currency: string (optional, default "CAD")
   open_browser: boolean (optional)
 

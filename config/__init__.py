@@ -2,6 +2,11 @@ import json
 import os
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
+
 _CONFIG_PATH = Path(__file__).parent / "api_keys.json"
 _ENV_PATH = Path(__file__).parent.parent / ".env"
 
@@ -266,3 +271,122 @@ def get_orion_affective_dialog(default: bool = DEFAULT_ORION_AFFECTIVE_DIALOG) -
     if cfg is not None:
         return bool(cfg)
     return default
+
+
+_TRAVEL_PREFS_PATH = Path(__file__).parent.parent / "data" / "travel_prefs.json"
+_TRAVEL_PREFS_LOCK_PATH = Path(__file__).parent.parent / "data" / ".travel_prefs.lock"
+
+
+def _sanitize_travel_prefs(raw: object) -> dict:
+    if not isinstance(raw, dict):
+        return {
+            "student": False,
+            "card_programs": [],
+            "show_web_coupon_links": True,
+        }
+
+    student_val = raw.get("student")
+    student = student_val if isinstance(student_val, bool) else False
+
+    raw_cards = raw.get("card_programs")
+    card_programs: list[str] = []
+    if isinstance(raw_cards, (list, tuple)):
+        seen: set[str] = set()
+        for item in raw_cards:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned:
+                    key = cleaned.lower()
+                    if key not in seen:
+                        seen.add(key)
+                        card_programs.append(cleaned)
+
+    links_val = raw.get("show_web_coupon_links")
+    show_web_coupon_links = links_val if isinstance(links_val, bool) else True
+
+    return {
+        "student": student,
+        "card_programs": card_programs,
+        "show_web_coupon_links": show_web_coupon_links,
+    }
+
+
+def _read_travel_prefs_unlocked() -> dict:
+    if _TRAVEL_PREFS_PATH.exists():
+        try:
+            data = json.loads(_TRAVEL_PREFS_PATH.read_text(encoding="utf-8"))
+            return _sanitize_travel_prefs(data)
+        except Exception:
+            pass
+    return _sanitize_travel_prefs(None)
+
+
+def get_travel_prefs() -> dict:
+    _TRAVEL_PREFS_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        return _read_travel_prefs_unlocked()
+    with open(_TRAVEL_PREFS_LOCK_PATH, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_SH)
+        try:
+            return _read_travel_prefs_unlocked()
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def save_travel_prefs(
+    student: bool | dict | None = None,
+    card_programs: list[str] | tuple[str, ...] | None = None,
+    show_web_coupon_links: bool | None = None,
+    **_: object,
+) -> dict:
+    import threading
+
+    _TRAVEL_PREFS_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _TRAVEL_PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    def _apply_and_write() -> dict:
+        current = _read_travel_prefs_unlocked()
+        candidate = dict(current)
+
+        if isinstance(student, dict):
+            if student.get("student") is not None:
+                candidate["student"] = student["student"]
+            if student.get("card_programs") is not None:
+                candidate["card_programs"] = student["card_programs"]
+            if student.get("show_web_coupon_links") is not None:
+                candidate["show_web_coupon_links"] = student["show_web_coupon_links"]
+        elif student is not None:
+            candidate["student"] = student
+
+        if card_programs is not None:
+            candidate["card_programs"] = card_programs
+        if show_web_coupon_links is not None:
+            candidate["show_web_coupon_links"] = show_web_coupon_links
+
+        sanitized = _sanitize_travel_prefs(candidate)
+        tmp_path = _TRAVEL_PREFS_PATH.parent / (
+            f".{_TRAVEL_PREFS_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(sanitized, indent=2))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, _TRAVEL_PREFS_PATH)
+        except Exception:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+        return sanitized
+
+    if fcntl is None:
+        return _apply_and_write()
+    with open(_TRAVEL_PREFS_LOCK_PATH, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            return _apply_and_write()
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)

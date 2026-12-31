@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+import concurrent.futures
 import json
 import os
 import re
@@ -12,10 +13,18 @@ import threading
 import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import quote_plus
 
-from config import is_windows, is_mac
+from config import get_travel_prefs, is_mac, is_windows
+from memory.config_manager import get_serpapi_key, get_serpapi_settings
+from actions.flight_discounts import format_discounts_spoken, match_flight_discounts
+from actions.flight_providers import (
+    FlightAuthError,
+    FlightQuotaExceededError,
+    SerpApiFlightProvider,
+    _redact_secrets,
+)
 
 
 def _get_base_dir() -> Path:
@@ -47,7 +56,7 @@ _COUNTRY_GATEWAY_MAP: dict[str, tuple[str, str]] = {
     "pakistan": ("ISB", "Islamabad"),
     "bangladesh": ("DAC", "Dhaka"),
     "sri lanka": ("CMB", "Colombo"),
-    "japan": ("TYO", "Tokyo"),
+    "japan": ("HND", "Tokyo"),
     "uk": ("LHR", "London"),
     "united kingdom": ("LHR", "London"),
     "england": ("LHR", "London"),
@@ -110,6 +119,78 @@ _COUNTRY_GATEWAY_MAP: dict[str, tuple[str, str]] = {
     "singapore": ("SIN", "Singapore"),
 }
 
+# Major city names -> primary IATA airport/metro codes for clean SerpApi & Google Flights resolution.
+_CITY_AIRPORT_MAP: dict[str, tuple[str, str]] = {
+    # Canada
+    "calgary": ("YYC", "Calgary"),
+    "ottawa": ("YOW", "Ottawa"),
+    "toronto": ("YYZ", "Toronto"),
+    "vancouver": ("YVR", "Vancouver"),
+    "montreal": ("YUL", "Montreal"),
+    "montréal": ("YUL", "Montreal"),
+    "edmonton": ("YEG", "Edmonton"),
+    "halifax": ("YHZ", "Halifax"),
+    "winnipeg": ("YWG", "Winnipeg"),
+    "quebec city": ("YQB", "Quebec City"),
+    "victoria": ("YYJ", "Victoria"),
+    # US
+    "new york": ("JFK", "New York"),
+    "los angeles": ("LAX", "Los Angeles"),
+    "chicago": ("ORD", "Chicago"),
+    "san francisco": ("SFO", "San Francisco"),
+    "seattle": ("SEA", "Seattle"),
+    "boston": ("BOS", "Boston"),
+    "miami": ("MIA", "Miami"),
+    "washington": ("IAD", "Washington"),
+    "dallas": ("DFW", "Dallas"),
+    "atlanta": ("ATL", "Atlanta"),
+    "houston": ("IAH", "Houston"),
+    "denver": ("DEN", "Denver"),
+    "las vegas": ("LAS", "Las Vegas"),
+    # Europe
+    "london": ("LHR", "London"),
+    "paris": ("CDG", "Paris"),
+    "frankfurt": ("FRA", "Frankfurt"),
+    "munich": ("MUC", "Munich"),
+    "amsterdam": ("AMS", "Amsterdam"),
+    "zurich": ("ZRH", "Zurich"),
+    "madrid": ("MAD", "Madrid"),
+    "barcelona": ("BCN", "Barcelona"),
+    "rome": ("FCO", "Rome"),
+    "milan": ("MXP", "Milan"),
+    "vienna": ("VIE", "Vienna"),
+    "dublin": ("DUB", "Dublin"),
+    "istanbul": ("IST", "Istanbul"),
+    # Middle East
+    "dubai": ("DXB", "Dubai"),
+    "abu dhabi": ("AUH", "Abu Dhabi"),
+    "doha": ("DOH", "Doha"),
+    # South Asia
+    "kathmandu": ("KTM", "Kathmandu"),
+    "new delhi": ("DEL", "New Delhi"),
+    "delhi": ("DEL", "New Delhi"),
+    "mumbai": ("BOM", "Mumbai"),
+    "bangalore": ("BLR", "Bengaluru"),
+    "bengaluru": ("BLR", "Bengaluru"),
+    "chennai": ("MAA", "Chennai"),
+    "hyderabad": ("HYD", "Hyderabad"),
+    "kolkata": ("CCU", "Kolkata"),
+    "islamabad": ("ISB", "Islamabad"),
+    "karachi": ("KHI", "Karachi"),
+    "lahore": ("LHE", "Lahore"),
+    "dhaka": ("DAC", "Dhaka"),
+    "colombo": ("CMB", "Colombo"),
+    # Asia-Pacific
+    "tokyo": ("HND", "Tokyo"),
+    "singapore": ("SIN", "Singapore"),
+    "hong kong": ("HKG", "Hong Kong"),
+    "seoul": ("ICN", "Seoul"),
+    "bangkok": ("BKK", "Bangkok"),
+    "sydney": ("SYD", "Sydney"),
+    "melbourne": ("MEL", "Melbourne"),
+    "auckland": ("AKL", "Auckland"),
+}
+
 _CABIN_CODE: dict[str, str] = {
     "economy": "1",
     "premium": "2",
@@ -122,15 +203,93 @@ _USER_AGENT = (
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
+_LAST_PROVIDER_LOCAL = threading.local()
+
 
 def _normalize_location(raw: str) -> tuple[str, str | None]:
-    """Resolves country-level names to a primary gateway airport code to avoid Explore redirects."""
+    """Resolves country-level names to gateway airport codes and known cities to IATA codes."""
     cleaned = (raw or "").strip()
     key = cleaned.lower()
     if key in _COUNTRY_GATEWAY_MAP:
         code, city = _COUNTRY_GATEWAY_MAP[key]
         return code, f"{cleaned} -> {city} ({code})"
+    if key in _CITY_AIRPORT_MAP:
+        code, _ = _CITY_AIRPORT_MAP[key]
+        return code, None
+    if re.fullmatch(r"[A-Za-z]{3}", cleaned):
+        return cleaned.upper(), None
     return cleaned, None
+
+
+def _safe_nonneg_int(val: Any, default: int = 0, minimum: int = 0) -> int:
+    """Coerces val to an integer >= minimum, returning max(minimum, default) on invalid input."""
+    if val is None or isinstance(val, bool):
+        return max(minimum, default)
+    try:
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if not cleaned:
+                return max(minimum, default)
+            parsed = int(float(cleaned)) if "." in cleaned else int(cleaned)
+        else:
+            parsed = int(val)
+    except (TypeError, ValueError, OverflowError):
+        return max(minimum, default)
+    return max(minimum, parsed)
+
+
+def _safe_bool(val: Any, default: bool = False) -> bool:
+    """Parses booleans from native types and common string literals."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+        return default
+    return bool(val)
+
+
+def _format_exception(e: Exception) -> str:
+    """Formats exceptions safely with secret redaction and non-empty timeout/fallback text."""
+    is_timeout = isinstance(
+        e,
+        (TimeoutError, concurrent.futures.TimeoutError, asyncio.TimeoutError),
+    ) or "timeout" in type(e).__name__.lower()
+    raw_msg = _redact_secrets(str(e)).strip()
+    if is_timeout:
+        return f"Request timed out: {raw_msg}" if raw_msg else "Request timed out."
+    return raw_msg or type(e).__name__
+
+
+def _format_baggage_summary(
+    carry_on: int = 0,
+    checked_bags: int = 0,
+    baggage_note: str | None = None,
+) -> str:
+    """Returns spoken baggage phrase without falsely claiming checked bags are included when unfiltered."""
+    eff_checked = 0 if baggage_note else max(0, int(checked_bags or 0))
+    eff_carry = max(0, int(carry_on or 0))
+    if eff_carry > 0 and eff_checked > 0:
+        return f" with {eff_carry} carry-on and {eff_checked} checked bag{'s' if eff_checked > 1 else ''} included"
+    if eff_carry > 0:
+        return f" with {eff_carry} carry-on bag{'s' if eff_carry > 1 else ''} included"
+    if eff_checked > 0:
+        return f" with {eff_checked} checked bag{'s' if eff_checked > 1 else ''} included"
+    return ""
+
+
+def _resolve_discount_profile(student_override: bool | None) -> tuple[dict, bool]:
+    profile = dict(get_travel_prefs() or {})
+    if student_override is not None:
+        profile["student"] = bool(student_override)
+    return profile, bool(profile.get("student", False))
 
 
 def _safe_replace_year(dt: datetime, year: int) -> datetime:
@@ -314,7 +473,7 @@ def _resolve_search_window(params: dict, today: datetime | None = None) -> dict:
     now = (today or datetime.now()).replace(hour=0, minute=0, second=0, microsecond=0)
     action = str(params.get("action") or "").strip().lower()
     mode_raw = str(params.get("mode") or "").strip().lower()
-    want_open_browser = bool(params.get("open_browser")) or action == "open_browser" or mode_raw == "open_browser"
+    want_open_browser = _safe_bool(params.get("open_browser"), False) or action == "open_browser" or mode_raw == "open_browser"
 
     date_raw = str(params.get("date") or "").strip()
     date_end_raw = str(params.get("date_end") or "").strip()
@@ -665,9 +824,9 @@ async def _wait_for_flight_cards(page, timeout: int = 25, label: str = "flights"
         if "/travel/explore" in current_url:
             print(f"[FlightFinder] ⚡ Redirected to Explore page for {label}; aborting card wait.")
             return []
-        if "/sorry/" in current_url:
+        if any(gate in current_url for gate in ("/sgsync", "/sorry/", "accounts.google.com", "/consent")):
             print(f"[FlightFinder] ⚠️ Gate URL: {current_url.split('?')[0]}")
-            raise RuntimeError("Google Flights presented a traffic verification gate; please try again later.")
+            raise RuntimeError("Google Flights presented a traffic or session verification gate; please try again later.")
 
         cards = await page.query_selector_all("li.pIav2d")
         if cards:
@@ -705,6 +864,23 @@ async def _wait_for_flight_cards(page, timeout: int = 25, label: str = "flights"
                 if ("no flights found" in lower_txt or "no matching flights" in lower_txt) and "oops" not in lower_txt:
                     print(f"[FlightFinder] ℹ️ Google Flights returned no matching flights for {label}.")
                     return []
+                if i >= 8:
+                    is_bare_landing = (
+                        "/travel/flights" in current_url
+                        and "q=" not in current_url
+                        and "tfs=" not in current_url
+                    )
+                    is_empty_landing_text = (
+                        "where to?" in lower_txt
+                        and not any(
+                            k in lower_txt
+                            for k in ("departing flights", "best flights", "other flights", "returning flights")
+                        )
+                    )
+                    if is_bare_landing or is_empty_landing_text:
+                        raise RuntimeError(
+                            "Google Flights returned an empty landing page (headless/session gate)."
+                        )
             except RuntimeError:
                 raise
             except Exception:
@@ -972,49 +1148,6 @@ async def _scrape_cards_on_page(
     return outbound, returning, page.url
 
 
-async def scrape_flights_headless_async(
-    origin: str,
-    destination: str,
-    date: str,
-    return_date: str | None = None,
-    passengers: int = 1,
-    cabin: str = "economy",
-    carry_on: int = 0,
-    checked_bags: int = 0,
-    airline: str | None = None,
-    trip_type: str | None = None,
-    currency: str = DEFAULT_CURRENCY,
-) -> tuple[list[dict], list[dict], str]:
-    from playwright.async_api import async_playwright
-
-    default_browsers_dir = BASE_DIR / ".playwright-browsers"
-    if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ and default_browsers_dir.exists():
-        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(default_browsers_dir)
-
-    pw = await async_playwright().start()
-    browser = await pw.chromium.launch(headless=True, args=["--no-sandbox", "--disable-setuid-sandbox"])
-    context = await browser.new_context(user_agent=_USER_AGENT, viewport={"width": 1280, "height": 900}, locale="en-CA")
-    page = await context.new_page()
-    try:
-        return await _scrape_cards_on_page(
-            page,
-            origin=origin,
-            destination=destination,
-            date=date,
-            return_date=return_date,
-            passengers=passengers,
-            cabin=cabin,
-            carry_on=carry_on,
-            checked_bags=checked_bags,
-            airline=airline,
-            trip_type=trip_type,
-            currency=currency,
-        )
-    finally:
-        await browser.close()
-        await pw.stop()
-
-
 def scrape_flights_headless(
     origin: str,
     destination: str,
@@ -1045,6 +1178,68 @@ def scrape_flights_headless(
         ),
         timeout=90,
     )
+
+
+def search_flights(
+    origin: str,
+    destination: str,
+    date: str,
+    return_date: str | None = None,
+    passengers: int = 1,
+    cabin: str = "economy",
+    carry_on: int = 0,
+    checked_bags: int = 0,
+    airline: str | None = None,
+    trip_type: str | None = None,
+    currency: str = DEFAULT_CURRENCY,
+    fetch_return_legs: bool = True,
+    is_poll: bool = False,
+) -> tuple[list[dict], list[dict], str, str | None]:
+    """Dispatches exact flight search to SerpApi primary or Playwright fallback."""
+    norm_origin, _ = _normalize_location(origin)
+    norm_dest, _ = _normalize_location(destination)
+    api_key = get_serpapi_key()
+    settings = get_serpapi_settings()
+
+    if api_key:
+        try:
+            with SerpApiFlightProvider(api_key) as provider:
+                out, ret, url, baggage_note = provider.search_exact(
+                    origin=norm_origin,
+                    destination=norm_dest,
+                    date=date,
+                    return_date=return_date,
+                    passengers=passengers,
+                    cabin=cabin,
+                    carry_on=carry_on,
+                    checked_bags=checked_bags,
+                    airline=airline,
+                    trip_type=trip_type,
+                    currency=currency,
+                    fetch_return_legs=fetch_return_legs,
+                    is_poll=is_poll,
+                )
+            _LAST_PROVIDER_LOCAL.provider = "serpapi"
+            return out, ret, url, baggage_note
+        except (FlightQuotaExceededError, FlightAuthError):
+            if not settings.get("allow_playwright_fallback"):
+                raise
+
+    out, ret, url = scrape_flights_headless(
+        origin=norm_origin,
+        destination=norm_dest,
+        date=date,
+        return_date=return_date,
+        passengers=passengers,
+        cabin=cabin,
+        carry_on=carry_on,
+        checked_bags=checked_bags,
+        airline=airline,
+        trip_type=trip_type,
+        currency=currency,
+    )
+    _LAST_PROVIDER_LOCAL.provider = "playwright"
+    return out, ret, url, None
 
 
 def _month_anchor_dates(win_start: datetime, win_end: datetime) -> list[datetime]:
@@ -1350,6 +1545,74 @@ def scan_flexible_range_headless(
     )
 
 
+def scan_flexible_range(
+    origin: str,
+    destination: str,
+    window_start: str,
+    window_end: str,
+    durations: list[int | None],
+    trip_type: str = "round_trip",
+    passengers: int = 1,
+    cabin: str = "economy",
+    carry_on: int = 0,
+    checked_bags: int = 0,
+    airline: str | None = None,
+    currency: str = DEFAULT_CURRENCY,
+    on_progress: Callable[[str], None] | None = None,
+    verify_best: bool = True,
+    is_poll: bool = False,
+) -> dict:
+    """Dispatches flexible date-range scanning to SerpApi primary or Playwright fallback."""
+    norm_origin, _ = _normalize_location(origin)
+    norm_dest, _ = _normalize_location(destination)
+    api_key = get_serpapi_key()
+    settings = get_serpapi_settings()
+
+    if api_key:
+        try:
+            with SerpApiFlightProvider(api_key) as provider:
+                res = provider.scan_range(
+                    origin=norm_origin,
+                    destination=norm_dest,
+                    window_start=window_start,
+                    window_end=window_end,
+                    durations=durations,
+                    trip_type=trip_type,
+                    passengers=passengers,
+                    cabin=cabin,
+                    carry_on=carry_on,
+                    checked_bags=checked_bags,
+                    airline=airline,
+                    currency=currency,
+                    on_progress=on_progress,
+                    verify_best=verify_best,
+                    is_poll=is_poll,
+                )
+            res["provider"] = "serpapi"
+            return res
+        except (FlightQuotaExceededError, FlightAuthError):
+            if not settings.get("allow_playwright_fallback"):
+                raise
+
+    res = scan_flexible_range_headless(
+        origin=norm_origin,
+        destination=norm_dest,
+        window_start=window_start,
+        window_end=window_end,
+        durations=durations,
+        trip_type=trip_type,
+        passengers=passengers,
+        cabin=cabin,
+        carry_on=carry_on,
+        checked_bags=checked_bags,
+        airline=airline,
+        currency=currency,
+        on_progress=on_progress,
+    )
+    res["provider"] = "playwright"
+    return res
+
+
 def _save_search_cache(entry: dict) -> None:
     try:
         LAST_SEARCH_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -1380,10 +1643,7 @@ def _load_search_cache() -> dict:
 
 
 def _open_url_in_browser(url: str) -> bool:
-    if not (
-        url.startswith("https://www.google.ca/travel/flights")
-        or url.startswith("https://www.google.com/travel/flights")
-    ):
+    if not SerpApiFlightProvider.is_safe_google_flights_url(url):
         return False
     try:
         opened = webbrowser.open(url)
@@ -1464,69 +1724,6 @@ def _open_cached_flight(params: dict, date_hint: str = "") -> str:
     )
 
 
-def _parse_flights_regex(raw_text: str) -> list[dict]:
-    pattern = re.compile(
-        r"(\d{1,2}:\d{2}\s*(?:AM|PM|am|pm))\s*[–\-—]\s*(\d{1,2}:\d{2}\s*(?:AM|PM|am|pm))\s*\n+"
-        r"([^\n]+)\s*\n+"
-        r"(\d+\s*h[r]?\s*(?:\d+\s*m(?:in)?)?)\s*\n+"
-        r"[^\n]+\s*\n+"
-        r"(Nonstop|\d+\s*stop[s]?)"
-        r"(?:.*?\n+)*?"
-        r"(?:CA|US)?(\$\d[\d,]*)",
-        re.MULTILINE,
-    )
-    flights = []
-    for m in pattern.finditer(raw_text):
-        dep, arr, airline, dur, stops, price = m.groups()
-        airline_clean = airline.split("Operated")[0].strip()
-        stop_count = 0 if "nonstop" in stops.lower() else int(re.search(r"\d+", stops).group() if re.search(r"\d+", stops) else 1)
-        flights.append({
-            "airline": airline_clean,
-            "departure": dep.strip(),
-            "arrival": arr.strip(),
-            "duration": dur.strip(),
-            "stops": stop_count,
-            "price": price.strip(),
-            "currency": DEFAULT_CURRENCY,
-        })
-        if len(flights) >= 5:
-            break
-    return flights
-
-
-def _parse_flights_with_gemini(
-    raw_text: str,
-    origin: str,
-    destination: str,
-    date: str,
-) -> list[dict]:
-    from or_client import client
-
-    prompt = (
-        f"Extract flight options from {origin} to {destination} on {date} "
-        f"from this Google Flights page text:\n\n{raw_text[:12000]}\n\n"
-        f"Return ONLY a JSON object with this exact structure:\n"
-        f'{{"flights": [{{"airline":"...","departure":"HH:MM","arrival":"HH:MM",'
-        f'"duration":"Xh Ym","stops":0,"price":"...","currency":"{DEFAULT_CURRENCY}"}}]}}\n'
-        f'If no flights found, return: {{"flights": []}}'
-    )
-
-    try:
-        result = client.chat_json(prompt, system="Return only valid JSON object. No extra text.")
-        flights = result.get("flights") if isinstance(result, dict) else (result if isinstance(result, list) else [])
-        if flights:
-            return flights
-    except Exception as e:
-        print(f"[FlightFinder] ⚠️ parse failed: {e}")
-
-    fallback = _parse_flights_regex(raw_text)
-    if fallback:
-        print(f"[FlightFinder] ✈️ Regex fallback found {len(fallback)} flights")
-        return fallback
-
-    return []
-
-
 def _format_spoken(
     outbound: list[dict],
     returning: list[dict],
@@ -1537,6 +1734,7 @@ def _format_spoken(
     carry_on: int = 0,
     checked_bags: int = 0,
     trip_type: str = "one_way",
+    baggage_note: str | None = None,
 ) -> str:
     trip_desc = f"{origin} to {destination} on {date}" + (f" returning {return_date}" if return_date else "")
     if not outbound:
@@ -1545,13 +1743,7 @@ def _format_spoken(
             f"Try adjusting the dates or destination airport."
         )
 
-    bag_desc = ""
-    if carry_on > 0 and checked_bags > 0:
-        bag_desc = f" with {carry_on} carry-on and {checked_bags} checked bag{'s' if checked_bags > 1 else ''} included"
-    elif carry_on > 0:
-        bag_desc = f" with {carry_on} carry-on bag{'s' if carry_on > 1 else ''} included"
-    elif checked_bags > 0:
-        bag_desc = f" with {checked_bags} checked bag{'s' if checked_bags > 1 else ''} included"
+    bag_desc = _format_baggage_summary(carry_on, checked_bags, baggage_note=baggage_note)
 
     if trip_type == "one_way" or not return_date:
         lines = [f"Here are the top one-way flights from {origin} to {destination} on {date}{bag_desc}, sir."]
@@ -1591,14 +1783,16 @@ def _format_spoken(
 
     # Round-trip formatting (never mislabeled as one-way even if return leg cards failed to expand).
     if not returning:
-        out0 = outbound[0]
-        out_stops = "non-stop" if out0.get("stops", 0) == 0 else f"{out0.get('stops')} stop{'s' if out0.get('stops', 0) > 1 else ''}"
         priced_rt = [f for f in outbound if _price_str_to_int(f.get("price")) < 999999]
-        cheapest_rt = min(priced_rt, key=lambda x: _price_str_to_int(x["price"])) if priced_rt else out0
+        cheapest_rt = min(priced_rt, key=lambda x: _price_str_to_int(x["price"])) if priced_rt else outbound[0]
+        rt_stops_num = cheapest_rt.get("stops", 0)
+        if rt_stops_num is None:
+            rt_stops_num = 0
+        out_stops = "non-stop" if rt_stops_num == 0 else f"{rt_stops_num} stop{'s' if rt_stops_num > 1 else ''}"
         return (
             f"For a round trip from {origin} to {destination} departing {date} and returning {return_date}{bag_desc}, "
             f"round-trip fares start around {cheapest_rt.get('price', 'unavailable')} {cheapest_rt.get('currency', DEFAULT_CURRENCY)} "
-            f"on {cheapest_rt.get('airline', 'available airlines')} ({out0.get('duration', '')}, {out_stops})."
+            f"on {cheapest_rt.get('airline', 'available airlines')} ({cheapest_rt.get('duration', '')}, {out_stops})."
         )
 
     lines = [
@@ -1658,6 +1852,7 @@ def _format_range_spoken(
     horizon_note: str | None = None,
     carry_on: int = 0,
     checked_bags: int = 0,
+    baggage_note: str | None = None,
 ) -> str:
     origin = scan_res["origin"]
     dest = scan_res["destination"]
@@ -1665,6 +1860,7 @@ def _format_range_spoken(
     w_end = scan_res["window_end"]
     curr = scan_res.get("currency", DEFAULT_CURRENCY)
     durations = scan_res.get("durations", [])
+    eff_baggage_note = baggage_note or scan_res.get("baggage_note")
 
     if not durations:
         return f"I couldn't find priced dates from {origin} to {dest} between {w_start} and {w_end}, sir."
@@ -1672,13 +1868,7 @@ def _format_range_spoken(
     notes = " ".join(n for n in (route_note, horizon_note) if n)
     prefix = f"{notes} " if notes else ""
 
-    bag_desc = ""
-    if carry_on > 0 and checked_bags > 0:
-        bag_desc = f" with {carry_on} carry-on and {checked_bags} checked bag(s)"
-    elif carry_on > 0:
-        bag_desc = f" with {carry_on} carry-on bag(s)"
-    elif checked_bags > 0:
-        bag_desc = f" with {checked_bags} checked bag(s)"
+    bag_desc = _format_baggage_summary(carry_on, checked_bags, baggage_note=eff_baggage_note)
 
     parts: list[str] = []
     for entry in durations:
@@ -1723,8 +1913,20 @@ def _format_text_report(
     page_url: str,
     carry_on: int = 0,
     checked_bags: int = 0,
+    baggage_note: str | None = None,
+    discounts: list[dict] | None = None,
 ) -> str:
-    bag_filter_str = f"{carry_on} carry-on, {checked_bags} checked" if (carry_on or checked_bags) else "None (Base fare)"
+    if baggage_note:
+        bag_filter_str = (
+            f"{carry_on} carry-on (checked bags not filtered by provider)"
+            if carry_on
+            else "Carry-on filter only (checked bags not filtered by provider)"
+        )
+    elif carry_on or checked_bags:
+        bag_filter_str = f"{carry_on} carry-on, {checked_bags} checked"
+    else:
+        bag_filter_str = "None (Base fare)"
+
     lines = [
         "ANUBIS — Flight Search Results",
         "─" * 50,
@@ -1734,8 +1936,10 @@ def _format_text_report(
     ]
     if return_date:
         lines.append(f"Return         : {return_date}")
+    lines.append(f"Baggage Filter : {bag_filter_str}")
+    if baggage_note:
+        lines.append(f"Baggage Note   : {baggage_note}")
     lines += [
-        f"Baggage Filter : {bag_filter_str}",
         f"Searched       : {datetime.now().strftime('%Y-%m-%d %H:%M')}",
         f"Source         : {page_url}",
         "─" * 50,
@@ -1787,6 +1991,22 @@ def _format_text_report(
                 lines.append(f"  Layovers      : {f.get('layover')}")
             lines.append("")
 
+    if discounts:
+        lines.append("─" * 50)
+        lines.append("VERIFIED AIRLINE DISCOUNTS:")
+        for d in discounts:
+            name = d.get("program_name") or d.get("carrier") or "Airline Program"
+            summary = d.get("summary") or ""
+            promo = d.get("promo_code")
+            url = d.get("official_url") or ""
+            promo_part = f" [Promo: {promo}]" if promo else ""
+            lines.append(f"  - {name}{promo_part}: {summary}")
+            if url:
+                lines.append(f"    Official: {url}")
+            if d.get("web_lookup_url"):
+                lines.append(f"    Coupons : {d['web_lookup_url']}")
+        lines.append("")
+
     return "\n".join(lines)
 
 
@@ -1814,17 +2034,30 @@ def _save_to_desktop(content: str, origin: str, destination: str) -> str:
 
 def _parse_common_flight_options(params: dict) -> dict:
     """Normalizes passenger, cabin, currency, airline, and baggage parameters."""
-    passengers = max(1, int(params.get("passengers") or 1))
+    passengers = _safe_nonneg_int(params.get("passengers"), default=1, minimum=1)
     cabin = str(params.get("cabin") or "economy").strip().lower()
+    cabin = {
+        "premium economy": "premium",
+        "premium_economy": "premium",
+        "business class": "business",
+        "business_class": "business",
+        "first class": "first",
+        "first_class": "first",
+    }.get(cabin, cabin)
     if cabin not in _CABIN_CODE:
         cabin = "economy"
     currency = str(params.get("currency") or DEFAULT_CURRENCY).strip().upper()
     if currency not in ("USD", "CAD", "EUR", "GBP", "INR"):
         currency = DEFAULT_CURRENCY
-    save = bool(params.get("save", False))
+    save = _safe_bool(params.get("save"), default=False)
 
-    carry_on = max(0, int(params.get("carry_on") or params.get("carryon") or 0))
-    checked_bags = max(0, int(params.get("checked_bags") or params.get("checked_bag") or params.get("checked") or 0))
+    carry_raw = params.get("carry_on") if params.get("carry_on") not in (None, "") else params.get("carryon")
+    carry_on = _safe_nonneg_int(carry_raw, default=0, minimum=0)
+    checked_raw = next(
+        (params.get(k) for k in ("checked_bags", "checked_bag", "checked") if params.get(k) not in (None, "")),
+        None,
+    )
+    checked_bags = _safe_nonneg_int(checked_raw, default=0, minimum=0)
     preferred_airline = str(params.get("airline") or "").strip().lower()
     bags_raw = str(params.get("bags") or "").lower()
     if "both" in bags_raw:
@@ -1835,6 +2068,18 @@ def _parse_common_flight_options(params: dict) -> dict:
     elif "check" in bags_raw:
         checked_bags = max(checked_bags, 1)
 
+    student: bool | None = None
+    if "student" in params and params.get("student") is not None:
+        raw_student = params.get("student")
+        if isinstance(raw_student, str):
+            low_s = raw_student.strip().lower()
+            if low_s in ("true", "1", "yes", "on"):
+                student = True
+            elif low_s in ("false", "0", "no", "off"):
+                student = False
+        else:
+            student = bool(raw_student)
+
     return {
         "passengers": passengers,
         "cabin": cabin,
@@ -1843,6 +2088,7 @@ def _parse_common_flight_options(params: dict) -> dict:
         "carry_on": carry_on,
         "checked_bags": checked_bags,
         "preferred_airline": preferred_airline,
+        "student": student,
     }
 
 
@@ -1868,6 +2114,7 @@ def flight_finder_structured(
             return {
                 "status": "error",
                 "mode": "cached",
+                "provider": None,
                 "summary": "No saved flight search is available yet. Search a route first.",
                 "route": {},
                 "search_params": {},
@@ -1875,6 +2122,7 @@ def flight_finder_structured(
                 "best_option": None,
                 "top_dates": [],
                 "top_options": [],
+                "discounts": [],
                 "page_url": "",
             }
         if allow_open_browser:
@@ -1884,6 +2132,11 @@ def flight_finder_structured(
         price_str = str(entry.get("price") or "")
         curr = entry.get("currency", DEFAULT_CURRENCY)
         airline = entry.get("airline") or "Google Flights"
+        cached_discounts = (
+            entry.get("discounts")
+            if entry.get("discounts") is not None
+            else match_flight_discounts([entry.get("airline", "")], get_travel_prefs())
+        )
         if direct_url:
             summary = f"Prepared Google Flights link for {entry['origin']} → {entry['destination']} ({date_part})."
         else:
@@ -1894,6 +2147,7 @@ def flight_finder_structured(
         return {
             "status": "cached",
             "mode": "cached",
+            "provider": entry.get("provider"),
             "summary": summary,
             "route": {
                 "origin": entry.get("origin", ""),
@@ -1902,6 +2156,7 @@ def flight_finder_structured(
                 "raw_destination": entry.get("destination", ""),
                 "route_note": None,
                 "horizon_note": None,
+                "baggage_note": entry.get("baggage_note"),
             },
             "search_params": {
                 "origin": entry.get("origin", ""),
@@ -1918,13 +2173,14 @@ def flight_finder_structured(
                 "price": price_str,
                 "price_int": _price_str_to_int(price_str),
                 "airline": airline,
-                "stops": 0,
-                "duration": "",
+                "stops": entry.get("stops"),
+                "duration": entry.get("duration") or "",
                 "separate_tickets": False,
                 "page_url": entry["page_url"],
             },
             "top_dates": [],
             "top_options": [],
+            "discounts": cached_discounts,
             "page_url": entry["page_url"],
         }
 
@@ -1932,6 +2188,7 @@ def flight_finder_structured(
         return {
             "status": resolved["kind"],
             "mode": "exact",
+            "provider": None,
             "summary": resolved["message"],
             "route": {},
             "search_params": dict(params),
@@ -1939,11 +2196,12 @@ def flight_finder_structured(
             "best_option": None,
             "top_dates": [],
             "top_options": [],
+            "discounts": [],
             "page_url": "",
         }
 
     want_open_browser = (
-        bool(params.get("open_browser"))
+        _safe_bool(params.get("open_browser"), False)
         or str(params.get("mode") or "").strip().lower() == "open_browser"
         or str(params.get("action") or "").strip().lower() == "open_browser"
     )
@@ -1954,6 +2212,7 @@ def flight_finder_structured(
         return {
             "status": "error",
             "mode": "exact",
+            "provider": None,
             "summary": "Please provide both origin and destination.",
             "route": {},
             "search_params": dict(params),
@@ -1961,11 +2220,32 @@ def flight_finder_structured(
             "best_option": None,
             "top_dates": [],
             "top_options": [],
+            "discounts": [],
             "page_url": "",
         }
 
     origin, orig_note = _normalize_location(raw_origin)
     destination, dest_note = _normalize_location(raw_dest)
+    if origin.upper() == destination.upper():
+        return {
+            "status": "error",
+            "mode": "range" if resolved["kind"] == "range" else "exact",
+            "provider": None,
+            "summary": "Origin and destination cannot be the same airport.",
+            "route": {
+                "origin": origin,
+                "destination": destination,
+                "raw_origin": raw_origin,
+                "raw_destination": raw_dest,
+            },
+            "search_params": dict(params),
+            "price_band": None,
+            "best_option": None,
+            "top_dates": [],
+            "top_options": [],
+            "discounts": [],
+            "page_url": "",
+        }
     notes_list = [n for n in (orig_note, dest_note) if n]
     route_note = f"Using primary gateway ({', '.join(notes_list)})." if notes_list else None
 
@@ -1976,6 +2256,7 @@ def flight_finder_structured(
     carry_on = opts["carry_on"]
     checked_bags = opts["checked_bags"]
     preferred_airline = opts["preferred_airline"]
+    discount_profile, effective_student = _resolve_discount_profile(opts["student"])
     bag_log = f" | bags: {carry_on} carry-on, {checked_bags} checked" if (carry_on or checked_bags) else ""
 
     route_info = {
@@ -1985,6 +2266,7 @@ def flight_finder_structured(
         "raw_destination": raw_dest,
         "route_note": route_note,
         "horizon_note": resolved.get("horizon_note"),
+        "baggage_note": None,
     }
 
     try:
@@ -1992,7 +2274,7 @@ def flight_finder_structured(
             _emit_progress(
                 f"Scanning {origin} → {destination} ({resolved['window_start']} to {resolved['window_end']}){bag_log}..."
             )
-            scan_res = scan_flexible_range_headless(
+            scan_res = scan_flexible_range(
                 origin=origin,
                 destination=destination,
                 window_start=resolved["window_start"],
@@ -2006,14 +2288,24 @@ def flight_finder_structured(
                 airline=preferred_airline or None,
                 currency=currency,
                 on_progress=_emit_progress,
+                verify_best=True,
+                is_poll=False,
             )
+            provider_name = scan_res.get("provider") or ("serpapi" if get_serpapi_key() else "playwright")
+            baggage_note = scan_res.get("baggage_note")
+            route_info = {**route_info, "baggage_note": baggage_note}
+
             spoken = _format_range_spoken(
                 scan_res,
                 route_note=route_note,
                 horizon_note=resolved.get("horizon_note"),
                 carry_on=carry_on,
                 checked_bags=checked_bags,
+                baggage_note=baggage_note,
             )
+            if baggage_note:
+                spoken = f"{spoken} {baggage_note}"
+
             durations_list = scan_res.get("durations", [])
             search_params = {
                 "origin": origin,
@@ -2033,11 +2325,13 @@ def flight_finder_structured(
                 "checked_bags": checked_bags,
                 "airline": preferred_airline or None,
                 "currency": currency,
+                "student": effective_student,
             }
             if not durations_list:
                 return {
                     "status": "error",
                     "mode": "range",
+                    "provider": provider_name,
                     "summary": spoken,
                     "route": route_info,
                     "search_params": search_params,
@@ -2045,11 +2339,16 @@ def flight_finder_structured(
                     "best_option": None,
                     "top_dates": [],
                     "top_options": [],
+                    "discounts": [],
                     "page_url": "",
                 }
 
             best_dur = min(durations_list, key=lambda x: x["verified_best"]["price_int"])
             vb = best_dur["verified_best"]
+            pool = vb.get("returning") if (resolved["trip_type"] == "round_trip" and vb.get("returning")) else vb.get("outbound", [])
+            airlines_seen = [vb.get("airline", "")] + [f.get("airline", "") for f in (pool or [])]
+            discounts = match_flight_discounts(airlines_seen, discount_profile)
+
             _save_search_cache({
                 "origin": origin,
                 "destination": destination,
@@ -2060,15 +2359,20 @@ def flight_finder_structured(
                 "price": vb["price"],
                 "currency": currency,
                 "airline": vb["airline"],
+                "stops": vb.get("stops"),
+                "duration": vb.get("duration", ""),
                 "page_url": vb.get("page_url", ""),
+                "provider": provider_name,
+                "baggage_note": baggage_note,
+                "discounts": discounts,
             })
             if allow_open_browser and want_open_browser and vb.get("page_url"):
                 _open_url_in_browser(vb["page_url"])
 
-            pool = vb.get("returning") if (resolved["trip_type"] == "round_trip" and vb.get("returning")) else vb.get("outbound", [])
             return {
                 "status": "ok",
                 "mode": "range",
+                "provider": provider_name,
                 "summary": spoken,
                 "route": route_info,
                 "search_params": search_params,
@@ -2092,6 +2396,7 @@ def flight_finder_structured(
                 },
                 "top_dates": best_dur.get("top_dates", [])[:3],
                 "top_options": (pool or [])[:5],
+                "discounts": discounts,
                 "page_url": vb.get("page_url", ""),
             }
 
@@ -2103,7 +2408,8 @@ def flight_finder_structured(
         _emit_progress(
             f"Checking {origin} → {destination} ({date}{' to ' + return_date if return_date else ', one-way'}){bag_log}..."
         )
-        outbound, returning, page_url = scrape_flights_headless(
+        _LAST_PROVIDER_LOCAL.provider = None
+        outbound, returning, page_url, baggage_note = search_flights(
             origin=origin,
             destination=destination,
             date=date,
@@ -2115,7 +2421,14 @@ def flight_finder_structured(
             airline=preferred_airline or None,
             trip_type=trip_type,
             currency=currency,
+            fetch_return_legs=True,
+            is_poll=False,
         )
+        provider_name = getattr(_LAST_PROVIDER_LOCAL, "provider", None) or (
+            "serpapi" if get_serpapi_key() else "playwright"
+        )
+        route_info = {**route_info, "baggage_note": baggage_note}
+
         search_params = {
             "origin": origin,
             "destination": destination,
@@ -2129,11 +2442,13 @@ def flight_finder_structured(
             "checked_bags": checked_bags,
             "airline": preferred_airline or None,
             "currency": currency,
+            "student": effective_student,
         }
         if not outbound:
             return {
                 "status": "error",
                 "mode": "exact",
+                "provider": provider_name,
                 "summary": (
                     f"I couldn't find any flights for {origin} to {destination} on {date}"
                     + (f" returning {return_date}" if return_date else "")
@@ -2145,6 +2460,7 @@ def flight_finder_structured(
                 "best_option": None,
                 "top_dates": [],
                 "top_options": [],
+                "discounts": [],
                 "page_url": page_url or "",
             }
 
@@ -2156,6 +2472,9 @@ def flight_finder_structured(
                 priced = pref
         best_card = min(priced, key=lambda x: _price_str_to_int(x.get("price"))) if priced else outbound[0]
 
+        airlines_seen = [f.get("airline", "") for f in (pool or outbound)]
+        discounts = match_flight_discounts(airlines_seen, discount_profile)
+
         _save_search_cache({
             "origin": origin,
             "destination": destination,
@@ -2166,21 +2485,38 @@ def flight_finder_structured(
             "price": best_card.get("price", ""),
             "currency": best_card.get("currency", currency),
             "airline": best_card.get("airline", ""),
+            "stops": best_card.get("stops"),
+            "duration": best_card.get("duration", ""),
             "page_url": page_url,
+            "provider": provider_name,
+            "baggage_note": baggage_note,
+            "discounts": discounts,
         })
         if allow_open_browser and want_open_browser and page_url:
             _open_url_in_browser(page_url)
 
         spoken = _format_spoken(
-            outbound, returning, origin, destination, date, return_date, carry_on, checked_bags, trip_type=trip_type
+            outbound,
+            returning,
+            origin,
+            destination,
+            date,
+            return_date,
+            carry_on,
+            checked_bags,
+            trip_type=trip_type,
+            baggage_note=baggage_note,
         )
         if route_note:
             spoken = f"{route_note} {spoken}"
+        if baggage_note:
+            spoken = f"{spoken} {baggage_note}"
 
         best_price_str = best_card.get("price", "")
         return {
             "status": "ok",
             "mode": "exact",
+            "provider": provider_name,
             "summary": spoken,
             "route": route_info,
             "search_params": search_params,
@@ -2198,20 +2534,24 @@ def flight_finder_structured(
             },
             "top_dates": [],
             "top_options": (pool or outbound)[:5],
+            "discounts": discounts,
             "page_url": page_url,
         }
     except Exception as e:
-        print(f"[FlightFinder] ❌ {e}")
+        err_msg = _format_exception(e)
+        print(f"[FlightFinder] ❌ {err_msg}")
         return {
             "status": "error",
             "mode": "range" if resolved["kind"] == "range" else "exact",
-            "summary": f"Flight search failed: {e}",
+            "provider": None,
+            "summary": f"Flight search failed: {err_msg}",
             "route": route_info,
             "search_params": dict(params),
             "price_band": None,
             "best_option": None,
             "top_dates": [],
             "top_options": [],
+            "discounts": [],
             "page_url": "",
         }
 
@@ -2245,7 +2585,7 @@ def flight_finder(
         return resolved["message"]
 
     want_open_browser = (
-        bool(params.get("open_browser"))
+        _safe_bool(params.get("open_browser"), False)
         or str(params.get("mode") or "").strip().lower() == "open_browser"
         or str(params.get("action") or "").strip().lower() == "open_browser"
     )
@@ -2257,31 +2597,22 @@ def flight_finder(
 
     origin, orig_note = _normalize_location(raw_origin)
     destination, dest_note = _normalize_location(raw_dest)
+    if origin.upper() == destination.upper():
+        return "Origin and destination cannot be the same airport, sir."
     route_note = None
     if orig_note or dest_note:
         parts = [n for n in (orig_note, dest_note) if n]
         route_note = f"Using primary gateway ({', '.join(parts)})."
 
-    passengers = max(1, int(params.get("passengers") or 1))
-    cabin = str(params.get("cabin") or "economy").strip().lower()
-    if cabin not in _CABIN_CODE:
-        cabin = "economy"
-    currency = str(params.get("currency") or DEFAULT_CURRENCY).strip().upper()
-    if currency not in ("USD", "CAD", "EUR", "GBP", "INR"):
-        currency = DEFAULT_CURRENCY
-    save = bool(params.get("save", False))
-
-    carry_on = max(0, int(params.get("carry_on") or params.get("carryon") or 0))
-    checked_bags = max(0, int(params.get("checked_bags") or params.get("checked_bag") or params.get("checked") or 0))
-    preferred_airline = str(params.get("airline") or "").strip().lower()
-    bags_raw = str(params.get("bags") or "").lower()
-    if "both" in bags_raw:
-        carry_on = max(carry_on, 1)
-        checked_bags = max(checked_bags, 1)
-    elif "carry" in bags_raw:
-        carry_on = max(carry_on, 1)
-    elif "check" in bags_raw:
-        checked_bags = max(checked_bags, 1)
+    opts = _parse_common_flight_options(params)
+    passengers = opts["passengers"]
+    cabin = opts["cabin"]
+    currency = opts["currency"]
+    save = opts["save"]
+    carry_on = opts["carry_on"]
+    checked_bags = opts["checked_bags"]
+    preferred_airline = opts["preferred_airline"]
+    discount_profile, _ = _resolve_discount_profile(opts["student"])
 
     bag_log = f" | bags: {carry_on} carry-on, {checked_bags} checked" if (carry_on or checked_bags) else ""
 
@@ -2291,7 +2622,7 @@ def flight_finder(
                 f"[FlightFinder] Scanning {origin} → {destination} "
                 f"({resolved['window_start']} to {resolved['window_end']}){bag_log}"
             )
-            scan_res = scan_flexible_range_headless(
+            scan_res = scan_flexible_range(
                 origin=origin,
                 destination=destination,
                 window_start=resolved["window_start"],
@@ -2305,9 +2636,20 @@ def flight_finder(
                 airline=preferred_airline or None,
                 currency=currency,
                 on_progress=_emit_progress,
+                verify_best=True,
+                is_poll=False,
             )
+            provider_name = scan_res.get("provider") or ("serpapi" if get_serpapi_key() else "playwright")
+            baggage_note = scan_res.get("baggage_note")
+            discounts: list[dict] = []
+
             if scan_res["durations"]:
-                best0 = min(scan_res["durations"], key=lambda x: x["verified_best"]["price_int"])["verified_best"]
+                best_dur = min(scan_res["durations"], key=lambda x: x["verified_best"]["price_int"])
+                best0 = best_dur["verified_best"]
+                pool = best0.get("returning") if (resolved["trip_type"] == "round_trip" and best0.get("returning")) else best0.get("outbound", [])
+                airlines_seen = [best0.get("airline", "")] + [f.get("airline", "") for f in (pool or [])]
+                discounts = match_flight_discounts(airlines_seen, discount_profile)
+
                 _save_search_cache({
                     "origin": origin,
                     "destination": destination,
@@ -2318,7 +2660,12 @@ def flight_finder(
                     "price": best0["price"],
                     "currency": currency,
                     "airline": best0["airline"],
+                    "stops": best0.get("stops"),
+                    "duration": best0.get("duration", ""),
                     "page_url": best0["page_url"],
+                    "provider": provider_name,
+                    "baggage_note": baggage_note,
+                    "discounts": discounts,
                 })
                 if want_open_browser and best0.get("page_url"):
                     _open_url_in_browser(best0["page_url"])
@@ -2329,7 +2676,13 @@ def flight_finder(
                 horizon_note=resolved.get("horizon_note"),
                 carry_on=carry_on,
                 checked_bags=checked_bags,
+                baggage_note=baggage_note,
             )
+            if baggage_note:
+                spoken = f"{spoken} {baggage_note}"
+            relevant_discounts = [d for d in discounts if d.get("eligible_highlight")]
+            if relevant_discounts:
+                spoken = f"{spoken} {format_discounts_spoken(relevant_discounts)}"
             if speak:
                 speak(spoken)
             return spoken
@@ -2351,7 +2704,8 @@ def flight_finder(
             )
             speak(speak_msg)
 
-        outbound, returning, page_url = scrape_flights_headless(
+        _LAST_PROVIDER_LOCAL.provider = None
+        outbound, returning, page_url, baggage_note = search_flights(
             origin=origin,
             destination=destination,
             date=date,
@@ -2363,6 +2717,11 @@ def flight_finder(
             airline=preferred_airline or None,
             trip_type=trip_type,
             currency=currency,
+            fetch_return_legs=True,
+            is_poll=False,
+        )
+        provider_name = getattr(_LAST_PROVIDER_LOCAL, "provider", None) or (
+            "serpapi" if get_serpapi_key() else "playwright"
         )
 
         if not outbound:
@@ -2376,6 +2735,9 @@ def flight_finder(
         priced = [f for f in pool if _price_str_to_int(f.get("price")) < 999999]
         best_card = min(priced, key=lambda x: _price_str_to_int(x["price"])) if priced else outbound[0]
 
+        airlines_seen = [f.get("airline", "") for f in (pool or outbound)]
+        discounts = match_flight_discounts(airlines_seen, discount_profile)
+
         _save_search_cache({
             "origin": origin,
             "destination": destination,
@@ -2386,23 +2748,52 @@ def flight_finder(
             "price": best_card.get("price", ""),
             "currency": best_card.get("currency", currency),
             "airline": best_card.get("airline", ""),
+            "stops": best_card.get("stops"),
+            "duration": best_card.get("duration", ""),
             "page_url": page_url,
+            "provider": provider_name,
+            "baggage_note": baggage_note,
+            "discounts": discounts,
         })
         if want_open_browser and page_url:
             _open_url_in_browser(page_url)
 
         spoken = _format_spoken(
-            outbound, returning, origin, destination, date, return_date, carry_on, checked_bags, trip_type=trip_type
+            outbound,
+            returning,
+            origin,
+            destination,
+            date,
+            return_date,
+            carry_on,
+            checked_bags,
+            trip_type=trip_type,
+            baggage_note=baggage_note,
         )
         if route_note:
             spoken = f"{route_note} {spoken}"
+        if baggage_note:
+            spoken = f"{spoken} {baggage_note}"
+        relevant_discounts = [d for d in discounts if d.get("eligible_highlight")]
+        if relevant_discounts:
+            spoken = f"{spoken} {format_discounts_spoken(relevant_discounts)}"
         if speak:
             speak(spoken)
 
         result = spoken
         if save and outbound:
             report = _format_text_report(
-                outbound, returning, origin, destination, date, return_date, page_url, carry_on, checked_bags
+                outbound,
+                returning,
+                origin,
+                destination,
+                date,
+                return_date,
+                page_url,
+                carry_on,
+                checked_bags,
+                baggage_note=baggage_note,
+                discounts=discounts,
             )
             saved_path = _save_to_desktop(report, origin, destination)
             result += f" Results saved to Desktop: {saved_path}"
@@ -2410,5 +2801,6 @@ def flight_finder(
         return result
 
     except Exception as e:
-        print(f"[FlightFinder] ❌ {e}")
-        return f"Flight search failed, sir: {e}"
+        err_msg = _format_exception(e)
+        print(f"[FlightFinder] ❌ {err_msg}")
+        return f"Flight search failed, sir: {err_msg}"

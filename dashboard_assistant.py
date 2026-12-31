@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from actions.flight_discounts import format_discounts_spoken, match_flight_discounts
 from actions.flight_finder import (
     DEFAULT_CURRENCY,
     _MONTH_MAP,
@@ -29,6 +30,7 @@ from actions.flight_finder import (
     _resolve_search_window,
     flight_finder_structured,
 )
+from actions.flight_providers import FlightQuotaExceededError, get_flight_quota_status
 from actions.flight_tracker import (
     add_flight_tracker,
     cancel_flight_tracker,
@@ -40,6 +42,7 @@ from actions.flight_tracker import (
 )
 from actions.stock_actions import fetch_stock_analysis_data, get_stock_analysis
 from actions.web_search import _ddg_search, _format_ddg
+from config import get_travel_prefs
 from core.noiro_tools import (
     _build_scraped_link_item,
     _build_stock_links,
@@ -78,7 +81,13 @@ _FLIGHT_OP_LOCK = threading.Lock()
 
 def get_poll_status() -> dict[str, Any]:
     """Reads flight poller daemon schedule and last poll state."""
-    state = {"date": "", "completed_slots": [], "last_poll_timestamp": None}
+    state: dict[str, Any] = {
+        "date": "",
+        "completed_slots": [],
+        "last_poll_timestamp": None,
+        "quota_paused": False,
+        "quota_pause_reason": None,
+    }
     if POLL_STATE_FILE.exists():
         try:
             import json
@@ -88,6 +97,18 @@ def get_poll_status() -> dict[str, Any]:
         except Exception:
             pass
     state["schedule"] = ["17:00", "20:30"]
+    quota = get_flight_quota_status()
+    state["quota"] = quota
+    if isinstance(quota, dict) and not state.get("quota_paused"):
+        poll_rem = quota.get("poll_remaining")
+        poll_exhausted = poll_rem is not None and int(poll_rem) <= 0
+        if quota.get("exhausted") or quota.get("poll_paused") or poll_exhausted:
+            state["quota_paused"] = True
+            state["quota_pause_reason"] = (
+                state.get("quota_pause_reason")
+                or quota.get("last_error")
+                or "Monthly SerpApi poll quota reached"
+            )
     return state
 
 
@@ -491,7 +512,12 @@ def _parse_route_text(text: str) -> tuple[str | None, str | None]:
                 flags=re.I,
             ).strip(" ,.-")
             dest = m.group(2).strip(" ,.-")
-            if orig and dest and orig.lower() != dest.lower():
+            if orig and dest:
+                if (
+                    orig.lower() == dest.lower()
+                    or _normalize_location(orig)[0].upper() == _normalize_location(dest)[0].upper()
+                ):
+                    return None, None
                 return orig, dest
     return None, None
 
@@ -633,7 +659,7 @@ def _regex_extract_intent(message: str, today: datetime | None = None) -> dict[s
     bag_slots = _parse_baggage_text(message)
 
     is_flight = is_track or bool(
-        re.search(r"\b(flight|flights|fly|flying|cheapest\s+trip|round[- ]?trip|one[- ]?way|airfare|ticket)\b", lower)
+        re.search(r"\b(flight|flights|fly|flying|cheapest\s+trip|round[- ]?trip|one[- ]?way|airfare|ticket|student\s+(?:discount|fare|flight)s?)\b", lower)
         or (orig and dest and (win_slots or dur_slots))
     )
 
@@ -646,6 +672,8 @@ def _regex_extract_intent(message: str, today: datetime | None = None) -> dict[s
         slots.update(win_slots)
         slots.update(dur_slots)
         slots.update(bag_slots)
+        if re.search(r"\bstudent\b", lower):
+            slots["student"] = True
         return {
             "intent": "flight_track_add" if is_track else "flight_search",
             "slots": slots,
@@ -681,11 +709,12 @@ def _llm_extract_intent(
         '{"intent": "...", "slots": {"origin": null, "destination": null, '
         '"date": null, "return_date": null, "search_month": null, "end_month": null, '
         '"trip_type": null, "trip_days": null, "carry_on": null, "checked_bags": null, '
-        '"airline": null, "cabin": null, "passengers": null, "end_date": null, "city": null, "query": null}}\n'
+        '"airline": null, "cabin": null, "passengers": null, "student": null, "end_date": null, "city": null, "query": null}}\n'
         "Rules:\n"
         "- Convert 'this month' to current Month Year; 'next month' to next Month Year.\n"
         "- Convert durations like '2 weeks' to trip_days: 14 and trip_type: 'round_trip'.\n"
         "- If user says 'one way', set trip_type: 'one_way' and trip_days: null.\n"
+        "- If user mentions student, student discount, student fare, or student flights, set student: true.\n"
         "- If user references 'this route' or 'track it', inherit slots from last_flight_context if provided.\n"
         "- Only include non-null fields when known; use null otherwise."
     )
@@ -738,6 +767,16 @@ def _normalize_relative_slots(slots: dict[str, Any], today: datetime) -> dict[st
         elif "next month" in low_sm:
             out["search_month"] = _add_months(today.replace(day=1), 1).strftime("%B %Y")
 
+    # Normalize student flag to bool when present
+    if "student" in out:
+        val = out["student"]
+        if isinstance(val, bool):
+            out["student"] = val
+        elif isinstance(val, str):
+            out["student"] = val.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            out["student"] = bool(val)
+
     return out
 
 
@@ -749,6 +788,10 @@ def _shift_slots_month(slots: dict[str, Any], delta_months: int, today: datetime
         if bounds:
             nxt = _add_months(bounds[0].replace(day=1), delta_months)
             out["search_month"] = nxt.strftime("%B %Y")
+            if out.get("end_month"):
+                end_bounds = _parse_month_bounds(str(out["end_month"]), today=today, min_dt=bounds[0])
+                if end_bounds:
+                    out["end_month"] = _add_months(end_bounds[0].replace(day=1), delta_months).strftime("%B %Y")
             out.pop("window_start", None)
             out.pop("window_end", None)
             out.pop("date", None)
@@ -783,7 +826,38 @@ def _shift_slots_month(slots: dict[str, Any], delta_months: int, today: datetime
     return out
 
 
-def _build_flight_followups(search_params: dict[str, Any]) -> list[dict[str, Any]]:
+def _extract_result_airlines(result: dict[str, Any] | None) -> list[str]:
+    """Extracts deduplicated carrier names from a structured flight search result."""
+    if not isinstance(result, dict):
+        return []
+    airlines: list[str] = []
+    seen: set[str] = set()
+
+    def _add(name: Any) -> None:
+        if isinstance(name, str):
+            cleaned = name.strip()
+            key = cleaned.lower()
+            if cleaned and key not in seen:
+                seen.add(key)
+                airlines.append(cleaned)
+
+    best_opt = result.get("best_option")
+    if isinstance(best_opt, dict):
+        _add(best_opt.get("airline"))
+
+    top_opts = result.get("top_options")
+    if isinstance(top_opts, list):
+        for opt in top_opts:
+            if isinstance(opt, dict):
+                _add(opt.get("airline"))
+
+    return airlines
+
+
+def _build_flight_followups(
+    search_params: dict[str, Any],
+    result: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Builds contextual one-tap follow-up chips for a completed flight search."""
     if not search_params or not search_params.get("origin") or not search_params.get("destination"):
         return _starter_chips()
@@ -812,6 +886,37 @@ def _build_flight_followups(search_params: dict[str, Any]) -> list[dict[str, Any
             },
         },
     ]
+
+    if not search_params.get("student") and isinstance(result, dict):
+        airlines_found = _extract_result_airlines(result)
+        raw_discounts = result.get("discounts")
+        student_offers = [
+            d for d in (raw_discounts if isinstance(raw_discounts, list) else [])
+            if isinstance(d, dict) and d.get("category") == "student"
+        ]
+        if not student_offers and airlines_found:
+            student_offers = [
+                d for d in match_flight_discounts(airlines_found, profile={"student": True})
+                if d.get("category") == "student"
+            ]
+        if student_offers:
+            matched_airlines = airlines_found or list(
+                dict.fromkeys(
+                    str(d.get("carrier")).strip()
+                    for d in student_offers
+                    if d.get("carrier")
+                )
+            )
+            chips.append({
+                "label": "Check student discounts",
+                "action": {
+                    "type": "check_student_discounts",
+                    "payload": {
+                        "airlines": matched_airlines,
+                        "search_params": search_params,
+                    },
+                },
+            })
 
     if trip_type == "one_way":
         chips.append({
@@ -860,16 +965,31 @@ def _ask_missing_slot(
     """Checks required slots for flight search/track and returns a follow-up prompt if incomplete."""
     orig = slots.get("origin")
     dest = slots.get("destination")
+    same_route = bool(
+        orig
+        and dest
+        and _normalize_location(str(orig))[0].upper() == _normalize_location(str(dest))[0].upper()
+    )
+    if same_route:
+        slots.pop("origin", None)
+        slots.pop("destination", None)
+        orig = None
+        dest = None
     if not orig or not dest:
         _SESSIONS.set_pending_flow(
             session_id,
             {"intent": intent, "slots": slots, "awaiting_field": "route", "created_at": time.time()},
         )
         verb = "track" if intent == "flight_track_add" else "search"
+        msg = (
+            "Your origin and destination are the same. Which city are you flying from, and where to?"
+            if same_route
+            else f"Which route would you like to {verb}? Type a city pair (for example, Ottawa to Dubai) or pick an example:"
+        )
         return {
             "status": "completed",
             "assistant_state": "awaiting_followup",
-            "message": f"Which route would you like to {verb}? Type a city pair (for example, Ottawa to Dubai) or pick an example:",
+            "message": msg,
             "followups": [
                 {"label": "Ottawa → Dubai", "action": {"type": "fill_slot", "payload": {"origin": "Ottawa", "destination": "Dubai"}}},
                 {"label": "Ottawa → London", "action": {"type": "fill_slot", "payload": {"origin": "Ottawa", "destination": "London"}}},
@@ -988,7 +1108,7 @@ def _execute_flight_search_async(session_id: str, slots: dict[str, Any], today: 
                 "assistant_state": "success",
                 "message": res["summary"],
                 "card": {"type": "flight_search", "data": res},
-                "followups": _build_flight_followups(res.get("search_params", {})),
+                "followups": _build_flight_followups(res.get("search_params", {}), result=res),
             }
         return {
             "status": "completed",
@@ -1104,16 +1224,30 @@ def start_poll_trackers_task(session_id: str = "default", tracker_id: str | None
 
     def _run(emit_progress: Callable[[str], None]) -> dict[str, Any]:
         alerts: list[dict[str, Any]] = []
-        if tracker_id:
-            target = next((t for t in get_active_trackers() if t.get("id") == tracker_id), None)
-            if target:
-                emit_progress(f"Checking {target.get('origin')} → {target.get('destination')}...")
-                alert = poll_tracker(target)
-                if alert:
-                    alerts.append(alert)
-        else:
-            emit_progress(f"Checking {len(active)} active flight tracker(s)...")
-            alerts = poll_all_active_trackers()
+        try:
+            if tracker_id:
+                target = next((t for t in get_active_trackers() if t.get("id") == tracker_id), None)
+                if target:
+                    emit_progress(f"Checking {target.get('origin')} → {target.get('destination')}...")
+                    alert = poll_tracker(target)
+                    if alert:
+                        alerts.append(alert)
+            else:
+                emit_progress(f"Checking {len(active)} active flight tracker(s)...")
+                alerts = poll_all_active_trackers()
+        except FlightQuotaExceededError as exc:
+            trackers = list_flight_trackers_structured(include_expired=False)
+            return {
+                "status": "completed",
+                "assistant_state": "error",
+                "message": f"Flight polling paused due to SerpApi quota limit: {exc}",
+                "card": {
+                    "type": "flight_trackers",
+                    "trackers": trackers,
+                    "poll_status": get_poll_status(),
+                },
+                "followups": _build_tracker_followups(trackers),
+            }
 
         trackers = list_flight_trackers_structured(include_expired=False)
         if alerts:
@@ -1267,7 +1401,7 @@ def _handle_action(
                 "assistant_state": "success",
                 "message": res["summary"],
                 "card": {"type": "flight_search", "data": res},
-                "followups": _build_flight_followups(res.get("search_params", {})),
+                "followups": _build_flight_followups(res.get("search_params", {}), result=res),
             }
         return {
             "status": "completed",
@@ -1275,6 +1409,82 @@ def _handle_action(
             "message": res.get("summary") or "No saved flight search yet.",
             "followups": _starter_chips(),
         }
+
+    if a_type == "check_student_discounts":
+        raw_airlines = payload.get("airlines")
+        airlines: list[str] = []
+        if isinstance(raw_airlines, list):
+            airlines = [str(a).strip() for a in raw_airlines if isinstance(a, str) and a.strip()]
+        elif isinstance(raw_airlines, str) and raw_airlines.strip():
+            airlines = [raw_airlines.strip()]
+
+        search_params = (
+            dict(payload["search_params"])
+            if isinstance(payload.get("search_params"), dict)
+            else dict(session.get("last_flight_context") or {})
+        )
+
+        if not airlines:
+            cached = flight_finder_structured({"mode": "open_browser"}, allow_open_browser=False)
+            if cached.get("status") == "cached":
+                airlines = _extract_result_airlines(cached)
+                if not search_params and isinstance(cached.get("search_params"), dict):
+                    search_params = dict(cached["search_params"])
+
+        profile = {**get_travel_prefs(), "student": True}
+        offers = match_flight_discounts(airlines, profile=profile)
+        spoken = format_discounts_spoken(offers)
+        next_followups = (
+            _build_flight_followups({**search_params, "student": True})
+            if search_params
+            else _starter_chips()
+        )
+
+        if not offers:
+            carrier_note = f" for {', '.join(airlines)}" if airlines else ""
+            return {
+                "status": "completed",
+                "assistant_state": "idle",
+                "message": f"No verified student discount programs matched{carrier_note}.",
+                "spoken": "",
+                "discounts": [],
+                "followups": next_followups,
+            }
+
+        lines = [spoken] if spoken else ["Verified student & airline discounts:"]
+        discount_links: list[dict[str, str]] = []
+        for offer in offers:
+            carrier = str(offer.get("carrier") or "").strip()
+            prog = str(offer.get("program_name") or "Student Offer").strip()
+            promo = offer.get("promo_code")
+            summary = str(offer.get("summary") or "").strip()
+            eligibility = str(offer.get("eligibility") or "").strip()
+            promo_part = f" (Promo code: {promo})" if promo else ""
+            elig_part = f" — Eligibility: {eligibility}" if eligibility else ""
+            lines.append(f"- {prog}{promo_part}: {summary}{elig_part}")
+
+            official_url = str(offer.get("official_url") or "").strip()
+            if official_url:
+                domain = urllib.parse.urlparse(official_url).netloc.replace("www.", "")
+                snippet = f"Promo code: {promo} · {summary}" if promo else summary
+                discount_links.append({
+                    "title": f"{carrier} — {prog}" if carrier and carrier.lower() not in prog.lower() else prog,
+                    "url": official_url,
+                    "domain": domain,
+                    "snippet": snippet,
+                })
+
+        resp: dict[str, Any] = {
+            "status": "completed",
+            "assistant_state": "success",
+            "message": "\n".join(lines),
+            "spoken": spoken,
+            "discounts": offers,
+            "followups": next_followups,
+        }
+        if discount_links:
+            resp["card"] = _build_web_links_card(discount_links, "Verified Student & Airline Discounts", False)
+        return resp
 
     if a_type == "start_flow":
         intent = str(payload.get("intent") or "flight_search")
@@ -1345,8 +1555,15 @@ def _handle_action(
             merged["trip_type"] = "one_way"
             merged.pop("trip_days", None)
             merged.pop("return_date", None)
-        elif payload.get("trip_type") == "round_trip" and not merged.get("trip_days") and not merged.get("return_date"):
-            merged["trip_days"] = 14
+        elif payload.get("trip_type") == "round_trip":
+            if merged.get("mode") == "exact" and payload.get("trip_days") and merged.get("date"):
+                try:
+                    dep_dt = datetime.strptime(_parse_date(str(merged["date"]), today=today), "%Y-%m-%d")
+                    merged["return_date"] = (dep_dt + timedelta(days=int(payload["trip_days"]))).strftime("%Y-%m-%d")
+                except Exception:
+                    pass
+            elif not merged.get("trip_days") and not merged.get("return_date"):
+                merged["trip_days"] = 14
         merged = _normalize_relative_slots(merged, today)
         prompt = _ask_missing_slot(session_id, "flight_search", merged, today)
         if prompt:
@@ -2223,6 +2440,8 @@ def handle_chat(
             slots.update(_parse_travel_window_text(clean_msg, today=now))
         if not slots.get("trip_days") and slots.get("trip_type") != "one_way":
             slots.update(_parse_trip_duration_text(clean_msg))
+        if "student" not in slots and re.search(r"\bstudent\b", lower):
+            slots["student"] = True
         slots = _normalize_relative_slots(slots, now)
 
         prompt = _ask_missing_slot(sid, intent, slots, now)

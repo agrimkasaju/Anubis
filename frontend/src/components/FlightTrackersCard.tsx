@@ -1,5 +1,5 @@
 import React from 'react';
-import { BellRing, ExternalLink, RefreshCw, Square, Clock, TrendingDown } from 'lucide-react';
+import { BellRing, ExternalLink, RefreshCw, Square, Clock, TrendingDown, AlertTriangle } from 'lucide-react';
 import { FlightPollStatus, FlightTrackerItem } from '../types/orion';
 
 interface FlightTrackersCardProps {
@@ -45,12 +45,19 @@ export const FlightTrackersCard: React.FC<FlightTrackersCardProps> = ({
     <div className="mt-2.5 rounded-xl bg-slate-950/90 border border-sky-700/35 p-3 space-y-2.5 text-xs font-mono">
       {/* Scheduled Poll Banner + Manual Poll Now Button */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
-        <div className="flex items-center space-x-1.5 text-[10px] text-slate-400">
-          <Clock className="w-3 h-3 text-cyan-400 flex-shrink-0" />
-          <span>
-            Daemon: {(pollStatus?.schedule || ['17:00', '20:30']).join(' & ')} · Last:{' '}
-            <span className="text-slate-200">{formatTimestamp(pollStatus?.last_poll_timestamp)}</span>
-          </span>
+        <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
+          <div className="flex items-center space-x-1.5">
+            <Clock className="w-3 h-3 text-cyan-400 flex-shrink-0" />
+            <span>
+              Daemon: {(pollStatus?.schedule || ['17:00', '20:30']).join(' & ')} · Last:{' '}
+              <span className="text-slate-200">{formatTimestamp(pollStatus?.last_poll_timestamp)}</span>
+            </span>
+          </div>
+          {pollStatus?.quota && (
+            <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">
+              API: {pollStatus.quota.used}/{pollStatus.quota.monthly_limit}
+            </span>
+          )}
         </div>
 
         {onPollNow && trackers.some((t) => t.status === 'ACTIVE') && (
@@ -65,6 +72,15 @@ export const FlightTrackersCard: React.FC<FlightTrackersCardProps> = ({
           </button>
         )}
       </div>
+
+      {pollStatus?.quota_paused && (
+        <div className="flex items-start space-x-1.5 px-2.5 py-1.5 rounded-lg bg-amber-950/40 border border-amber-700/40 text-amber-300 text-[10px]">
+          <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+          <span>
+            Background polling paused{pollStatus.quota_pause_reason ? `: ${pollStatus.quota_pause_reason}` : '.'}
+          </span>
+        </div>
+      )}
 
       {trackers.length === 0 ? (
         <div className="text-[11px] text-slate-400 py-1">
@@ -120,10 +136,21 @@ export const FlightTrackersCard: React.FC<FlightTrackersCardProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px] text-slate-400">
-                  <span className="truncate">
-                    {t.best_airline}
-                    {t.best_date ? ` · Best: ${t.best_date}` : ''}
-                    {t.carry_on || t.checked_bags ? ` · ${t.carry_on}CO/${t.checked_bags}CHK` : ''}
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    <span className="truncate">
+                      {t.best_airline}
+                      {t.best_date ? ` · Best: ${t.best_date}` : ''}
+                      {t.carry_on || t.checked_bags ? ` · ${t.carry_on}CO/${t.checked_bags}CHK` : ''}
+                    </span>
+                    {t.baggage_note && (
+                      <span
+                        className="inline-flex items-center space-x-0.5 px-1.5 py-0.5 rounded bg-amber-950/50 border border-amber-700/40 text-amber-300 text-[9px] flex-shrink-0"
+                        title={t.baggage_note}
+                      >
+                        <AlertTriangle className="w-2.5 h-2.5 flex-shrink-0" />
+                        <span className="truncate max-w-[160px]">{t.baggage_note}</span>
+                      </span>
+                    )}
                   </span>
 
                   <div className="flex items-center space-x-1.5">

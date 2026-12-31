@@ -613,3 +613,146 @@ def test_fetch_stock_analysis_data_and_get_stock_analysis_levels(monkeypatch: py
     monkeypatch.setattr(sa.requests, "get", lambda *a, **kw: (_ for _ in ()).throw(sa.requests.exceptions.ConnectionError()))
     d_ce, e_ce = sa.fetch_stock_analysis_data("AAPL", launch_browser=False)
     assert d_ce is None and "offline" in (e_ce or "").lower()
+
+
+def test_flight_search_card_includes_discounts_and_student_chip(monkeypatch: pytest.MonkeyPatch) -> None:
+    da.reset_session("s_disc_chip")
+    from actions.flight_discounts import match_flight_discounts
+
+    sample_discounts = match_flight_discounts(["Qatar Airways"], profile={"student": False})
+    sample_result = _sample_structured_flight(
+        discounts=sample_discounts,
+        search_params={
+            "origin": "YOW",
+            "destination": "DXB",
+            "mode": "range",
+            "trip_type": "round_trip",
+            "window_start": "2026-12-03",
+            "window_end": "2026-12-31",
+            "search_month": "December 2026",
+            "trip_days": 14,
+            "carry_on": 0,
+            "checked_bags": 0,
+            "currency": "CAD",
+            "student": False,
+        },
+    )
+
+    search_calls = {"count": 0}
+
+    def fake_search(params, on_progress=None, allow_open_browser=False):
+        search_calls["count"] += 1
+        return sample_result
+
+    monkeypatch.setattr(
+        da.client,
+        "chat_json",
+        lambda *a, **kw: {
+            "intent": "flight_search",
+            "slots": {
+                "origin": "Ottawa",
+                "destination": "Dubai",
+                "search_month": "December 2026",
+                "trip_type": "round_trip",
+                "trip_days": 14,
+            },
+        },
+    )
+    monkeypatch.setattr(da, "flight_finder_structured", fake_search)
+
+    res = da.handle_chat(
+        session_id="s_disc_chip",
+        message="find the cheapest trip from Ottawa to Dubai this month for 2 weeks",
+        today=FIXED_TODAY,
+    )
+    assert res["status"] == "running"
+    task = _wait_for_task(res["task_id"])
+    payload = task["result"]
+    assert payload["card"]["type"] == "flight_search"
+    assert any(d["program_name"] == "Qatar Airways Student Club" for d in payload["card"]["data"]["discounts"])
+
+    student_chip = next((c for c in payload["followups"] if c["label"] == "Check student discounts"), None)
+    assert student_chip is not None
+    assert student_chip["action"]["type"] == "check_student_discounts"
+
+    # Clicking the chip runs offline without re-invoking flight_finder_structured
+    disc_res = da.handle_chat("s_disc_chip", action=student_chip["action"], today=FIXED_TODAY)
+    assert disc_res["status"] == "completed"
+    assert search_calls["count"] == 1
+    assert "Qatar Airways Student Club" in disc_res["message"]
+
+
+def test_poll_status_exposes_quota_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from actions import flight_providers as fp
+
+    monkeypatch.setattr(da, "POLL_STATE_FILE", tmp_path / "flight_poll_state.json")
+    monkeypatch.setattr(fp, "DEFAULT_QUOTA_PATH", tmp_path / "flight_api_quota.json")
+    monkeypatch.setattr(fp, "DEFAULT_QUOTA_LOCK_PATH", tmp_path / ".flight_api_quota.lock")
+
+    status = da.get_poll_status()
+    assert status["quota_paused"] is False
+    assert status["quota_pause_reason"] is None
+    assert status["schedule"] == ["17:00", "20:30"]
+    quota = status["quota"]
+    assert quota["monthly_limit"] == 250
+    assert quota["poll_budget_limit"] == 150
+    assert quota["used"] == 0
+    assert quota["remaining"] == 250
+    assert quota["poll_remaining"] == 150
+    assert quota["exhausted"] is False
+
+
+def test_assistant_bug_fix_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from actions import flight_providers as fp
+
+    # 1. Alias same-airport rejection
+    assert da._parse_route_text("flights from Kathmandu to Nepal") == (None, None)
+
+    # 2. _shift_slots_month shifts end_month cleanly on multi-month ranges
+    shifted = da._shift_slots_month(
+        {"search_month": "May 2027", "end_month": "June 2027"},
+        delta_months=1,
+        today=FIXED_TODAY,
+    )
+    assert shifted["search_month"] == "June 2027"
+    assert shifted["end_month"] == "July 2027"
+
+    # 3. Exact-mode refine_flight duration chip recomputes return_date
+    da.reset_session("s_exact_refine")
+    seen_params: list[dict] = []
+    monkeypatch.setattr(
+        da,
+        "flight_finder_structured",
+        lambda p, on_progress=None, allow_open_browser=False: seen_params.append(dict(p)) or _sample_structured_flight(search_params=p),
+    )
+    res = da.handle_chat(
+        "s_exact_refine",
+        action={
+            "type": "refine_flight",
+            "payload": {
+                "origin": "YYC",
+                "destination": "KTM",
+                "mode": "exact",
+                "date": "2027-09-01",
+                "return_date": "2027-09-15",
+                "trip_type": "round_trip",
+                "trip_days": 7,
+            },
+        },
+        today=FIXED_TODAY,
+    )
+    _wait_for_task(res["task_id"])
+    assert seen_params[-1]["return_date"] == "2027-09-08"
+
+    # 4. get_poll_status reflects ledger exhaustion even before poller ticks
+    monkeypatch.setattr(da, "POLL_STATE_FILE", tmp_path / "flight_poll_state.json")
+    monkeypatch.setattr(fp, "DEFAULT_QUOTA_PATH", tmp_path / "flight_api_quota.json")
+    monkeypatch.setattr(fp, "DEFAULT_QUOTA_LOCK_PATH", tmp_path / ".flight_api_quota.lock")
+    ledger = fp.FlightQuotaLedger(
+        quota_path=tmp_path / "flight_api_quota.json",
+        lock_path=tmp_path / ".flight_api_quota.lock",
+    )
+    ledger.mark_exhausted("Monthly limit reached")
+    st = da.get_poll_status()
+    assert st["quota_paused"] is True
+    assert "limit" in (st["quota_pause_reason"] or "").lower()

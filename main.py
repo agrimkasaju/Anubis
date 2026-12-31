@@ -590,6 +590,7 @@ TOOL_DECLARATIONS = [
                 "carry_on":     {"type": "INTEGER", "description": "Number of carry-on bags requested (e.g. 1)"},
                 "checked_bags": {"type": "INTEGER", "description": "Number of checked bags requested (e.g. 1)"},
                 "airline":      {"type": "STRING",  "description": "Specific airline name if user asked (e.g. Air Canada, WestJet)"},
+                "student":      {"type": "BOOLEAN", "description": "Highlight verified airline student/youth discount programs for returned carriers"},
                 "currency":     {"type": "STRING",  "description": "Currency code: CAD (default) or USD"},
                 "open_browser": {"type": "BOOLEAN", "description": "Open the found or cached Google Flights link in desktop browser"},
                 "save":         {"type": "BOOLEAN", "description": "Save results to Desktop file"},

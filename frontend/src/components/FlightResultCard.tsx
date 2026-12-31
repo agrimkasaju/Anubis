@@ -7,11 +7,53 @@ import {
   ChevronUp,
   Luggage,
   Clock,
+  AlertTriangle,
+  Tag,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { FlightSearchCardData } from '../types/orion';
 
 interface FlightResultCardProps {
   data: FlightSearchCardData;
+}
+
+const ALLOWED_DISCOUNT_HOSTS = new Set<string>([
+  'www.qatarairways.com',
+  'qatarairways.com',
+  'www.emirates.com',
+  'emirates.com',
+  'www.turkishairlines.com',
+  'turkishairlines.com',
+  'www.aircanada.com',
+  'aircanada.com',
+  'www.lufthansa.com',
+  'lufthansa.com',
+  'www.swiss.com',
+  'swiss.com',
+  'www.austrian.com',
+  'austrian.com',
+  'www.etihad.com',
+  'etihad.com',
+  'www.britishairways.com',
+  'britishairways.com',
+  'simplycodes.com',
+  'www.simplycodes.com',
+]);
+
+function isSafeDiscountUrl(url?: string | null): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.protocol === 'https:' &&
+      !parsed.username &&
+      !parsed.password &&
+      ALLOWED_DISCOUNT_HOSTS.has(parsed.hostname.toLowerCase())
+    );
+  } catch {
+    return false;
+  }
 }
 
 function isSafeGoogleFlightsUrl(url?: string | null): url is string {
@@ -51,6 +93,8 @@ function buildGoogleFlightsDateUrl(
 
 export const FlightResultCard: React.FC<FlightResultCardProps> = ({ data }) => {
   const [expanded, setExpanded] = useState(false);
+  const [discountsExpanded, setDiscountsExpanded] = useState(false);
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
   const origin = data.route?.origin || String(data.search_params?.origin || 'Origin');
   const destination = data.route?.destination || String(data.search_params?.destination || 'Destination');
@@ -60,8 +104,24 @@ export const FlightResultCard: React.FC<FlightResultCardProps> = ({ data }) => {
   const validBookingUrl = isSafeGoogleFlightsUrl(bookingUrl) ? bookingUrl : null;
   const carryOn = Number(data.search_params?.carry_on || 0);
   const checkedBags = Number(data.search_params?.checked_bags || 0);
+  const baggageNote = data.route?.baggage_note;
   const tripType = String(data.search_params?.trip_type || 'round_trip');
   const tripDays = data.search_params?.trip_days ? Number(data.search_params.trip_days) : null;
+  const validDiscounts = (data.discounts || []).filter((d) => isSafeDiscountUrl(d.official_url));
+
+  const handleCopyPromo = async (code: string) => {
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(code);
+        setCopiedCode(code);
+        window.setTimeout(() => {
+          setCopiedCode((prev) => (prev === code ? null : prev));
+        }, 1800);
+      }
+    } catch {
+      // Clipboard API can reject on non-HTTPS LAN/Tailscale sessions.
+    }
+  };
 
   const stopsLabel = (stops?: number) => {
     if (stops === undefined || stops === null) return '';
@@ -127,6 +187,12 @@ export const FlightResultCard: React.FC<FlightResultCardProps> = ({ data }) => {
         {data.price_band && (
           <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-cyan-950/40 border border-cyan-800/40 text-cyan-200">
             Low band: ${data.price_band.min}–${data.price_band.low_ceiling} {currency}
+          </span>
+        )}
+        {baggageNote && (
+          <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-amber-950/50 border border-amber-700/40 text-amber-300">
+            <AlertTriangle className="w-2.5 h-2.5 flex-shrink-0" />
+            <span>{baggageNote}</span>
           </span>
         )}
       </div>
@@ -202,6 +268,90 @@ export const FlightResultCard: React.FC<FlightResultCardProps> = ({ data }) => {
                   </div>
                 </div>
               )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Collapsible Verified Airline Discounts */}
+      {validDiscounts.length > 0 && (
+        <div className="pt-1 border-t border-slate-800/70">
+          <button
+            type="button"
+            onClick={() => setDiscountsExpanded((prev) => !prev)}
+            className="flex items-center space-x-1.5 text-[11px] text-emerald-400 hover:text-emerald-300 transition"
+          >
+            {discountsExpanded ? (
+              <ChevronUp className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5" />
+            )}
+            <Tag className="w-3 h-3" />
+            <span>Verified Airline Discounts ({validDiscounts.length})</span>
+          </button>
+
+          {discountsExpanded && (
+            <div className="mt-2 space-y-1.5">
+              {validDiscounts.map((d, idx) => {
+                const safeWebLookupUrl = isSafeDiscountUrl(d.web_lookup_url) ? d.web_lookup_url : null;
+                return (
+                  <div
+                    key={`${d.carrier}-${d.program_name}-${idx}`}
+                    className="rounded-lg bg-slate-900/75 border border-slate-800/80 p-2 space-y-1 text-[11px]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex items-center space-x-1.5 min-w-0">
+                        <span className="font-bold text-slate-200 truncate">{d.program_name}</span>
+                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 uppercase">
+                          {d.category.replace('_', ' ')}
+                        </span>
+                      </div>
+
+                      {d.promo_code && (
+                        <button
+                          type="button"
+                          onClick={() => handleCopyPromo(d.promo_code!)}
+                          className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-700/40 text-emerald-300 text-[10px] font-bold transition"
+                          title={`Copy promo code ${d.promo_code}`}
+                        >
+                          <span>{d.promo_code}</span>
+                          {copiedCode === d.promo_code ? (
+                            <Check className="w-2.5 h-2.5" />
+                          ) : (
+                            <Copy className="w-2.5 h-2.5" />
+                          )}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="text-[10px] text-slate-300">{d.summary}</div>
+                    <div className="text-[10px] text-slate-500">{d.eligibility}</div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[10px]">
+                      <a
+                        href={d.official_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center space-x-1 text-cyan-300 hover:text-cyan-200 transition"
+                      >
+                        <span>Official page</span>
+                        <ExternalLink className="w-2.5 h-2.5" />
+                      </a>
+                      {safeWebLookupUrl && (
+                        <a
+                          href={safeWebLookupUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center space-x-1 text-slate-400 hover:text-slate-200 transition"
+                        >
+                          <span>SimplyCodes</span>
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

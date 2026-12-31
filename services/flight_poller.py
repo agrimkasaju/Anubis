@@ -10,6 +10,7 @@ Customized for evening availability (5:00 PM to 9:30 PM):
 """
 
 import asyncio
+import calendar
 from datetime import datetime
 import json
 from pathlib import Path
@@ -20,27 +21,84 @@ project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-from actions.flight_tracker import poll_all_active_trackers, get_active_trackers
+from actions.flight_providers import (
+    can_spend_poll_quota,
+    get_flight_quota_status,
+    write_json_atomic,
+)
+from actions.flight_tracker import get_active_trackers, poll_all_active_trackers
 
 POLL_STATE_FILE = project_root / "data" / "flight_poll_state.json"
+POLL_STATE_LOCK_FILE = project_root / "data" / ".flight_poll_state.lock"
+QUOTA_RECHECK_DEBOUNCE_SECONDS = 3600
+
+
+def _default_poll_state(date_str: str = "", last_poll_timestamp: str | None = None) -> dict:
+    return {
+        "date": date_str,
+        "completed_slots": [],
+        "last_poll_timestamp": last_poll_timestamp,
+        "quota_paused": False,
+        "quota_pause_reason": None,
+        "last_quota_check": None,
+    }
 
 
 def _load_poll_state() -> dict:
     POLL_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     if POLL_STATE_FILE.exists():
         try:
-            return json.loads(POLL_STATE_FILE.read_text(encoding="utf-8"))
+            raw = json.loads(POLL_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                state = _default_poll_state()
+                state.update(raw)
+                if not isinstance(state.get("completed_slots"), list):
+                    state["completed_slots"] = []
+                state["quota_paused"] = bool(state.get("quota_paused", False))
+                return state
         except Exception:
             pass
-    return {"date": "", "completed_slots": [], "last_poll_timestamp": None}
+    return _default_poll_state()
 
 
 def _save_poll_state(state: dict):
     try:
-        POLL_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        POLL_STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        write_json_atomic(POLL_STATE_FILE, state, lock_path=POLL_STATE_LOCK_FILE)
     except Exception as e:
         print(f"[FlightPoller] ⚠️ Error saving poll state: {e}")
+
+
+def _should_run_slot(
+    slot_str: str,
+    active_count: int,
+    state: dict,
+    now: datetime,
+) -> tuple[bool, str | None]:
+    """Evaluates quota and auto-throttling rules for a scheduled poll slot."""
+    if active_count <= 0:
+        return True, None
+
+    allowed, reason = can_spend_poll_quota(active_count)
+    if not allowed:
+        return False, reason or "Monthly SerpApi background poll budget exhausted"
+
+    if slot_str == "20:30":
+        days_in_month = calendar.monthrange(now.year, now.month)[1]
+        remaining_days_in_month = max(1, days_in_month - now.day + 1)
+        remaining_slots = max(1, remaining_days_in_month * 2 - 1)
+        quota_status = get_flight_quota_status()
+        poll_remaining = int(quota_status.get("poll_remaining", 0))
+        raw_remaining = quota_status.get("remaining")
+        total_remaining = int(raw_remaining) if raw_remaining is not None else poll_remaining
+        effective_remaining = min(poll_remaining, total_remaining)
+        needed_for_both_slots = active_count * remaining_slots
+        if effective_remaining < needed_for_both_slots:
+            return (
+                False,
+                f"Auto-throttled secondary 20:30 slot (effective_remaining={effective_remaining} < {needed_for_both_slots})",
+            )
+
+    return True, None
 
 
 class FlightPollerDaemon:
@@ -62,11 +120,11 @@ class FlightPollerDaemon:
 
                     state = _load_poll_state()
                     if state.get("date") != today_str:
-                        state = {
-                            "date": today_str,
-                            "completed_slots": [],
-                            "last_poll_timestamp": state.get("last_poll_timestamp"),
-                        }
+                        state = _default_poll_state(
+                            date_str=today_str,
+                            last_poll_timestamp=state.get("last_poll_timestamp"),
+                        )
+                        _save_poll_state(state)
 
                     # Evaluate if a poll is due
                     slot_to_run = None
@@ -99,6 +157,43 @@ class FlightPollerDaemon:
                     if slot_to_run:
                         active = get_active_trackers()
                         if active:
+                            # Debounce quota re-checks while paused (at most once per hour)
+                            skip_for_debounce = False
+                            if state.get("quota_paused") and state.get("last_quota_check"):
+                                try:
+                                    secs_since_check = (
+                                        now - datetime.fromisoformat(state["last_quota_check"])
+                                    ).total_seconds()
+                                    if secs_since_check < QUOTA_RECHECK_DEBOUNCE_SECONDS:
+                                        skip_for_debounce = True
+                                except Exception:
+                                    pass
+
+                            if skip_for_debounce:
+                                await asyncio.sleep(30)
+                                continue
+
+                            should_run, skip_reason = _should_run_slot(slot_to_run, len(active), state, now)
+                            if not should_run:
+                                if skip_reason and skip_reason.startswith("Auto-throttled"):
+                                    print(f"[FlightPoller] ⏸️ {skip_reason}; keeping 17:00 primary slot active.")
+                                    if slot_to_run not in state["completed_slots"]:
+                                        state["completed_slots"].append(slot_to_run)
+                                    _save_poll_state(state)
+                                else:
+                                    state["quota_paused"] = True
+                                    state["quota_pause_reason"] = skip_reason
+                                    state["last_quota_check"] = now.isoformat()
+                                    print(f"[FlightPoller] ⏸️ Pausing background flight polls: {skip_reason}")
+                                    _save_poll_state(state)
+                                await asyncio.sleep(30)
+                                continue
+
+                            # Quota available again: clear any stale pause flags
+                            state["quota_paused"] = False
+                            state["quota_pause_reason"] = None
+                            state["last_quota_check"] = None
+
                             print(f"[FlightPoller] ⏰ {poll_reason} for {len(active)} active tracker(s)...")
                             loop = asyncio.get_running_loop()
                             alerts = await loop.run_in_executor(None, poll_all_active_trackers)
@@ -110,16 +205,23 @@ class FlightPollerDaemon:
                                     except Exception as se:
                                         print(f"[FlightPoller] ⚠️ Speech alert failed: {se}")
 
-                        # Mark slot completed
-                        state["completed_slots"].append(slot_to_run)
-                        state["last_poll_timestamp"] = now.isoformat()
-                        # If computer first came online late (after 20:30), mark both slots completed
-                        if now.hour > 20 or (now.hour == 20 and now.minute >= 30):
-                            if "17:00" not in state["completed_slots"]:
-                                state["completed_slots"].append("17:00")
-                            if "20:30" not in state["completed_slots"]:
-                                state["completed_slots"].append("20:30")
-                        _save_poll_state(state)
+                            post_allowed, post_reason = can_spend_poll_quota(1)
+                            if not post_allowed:
+                                state["quota_paused"] = True
+                                state["quota_pause_reason"] = post_reason
+                                state["last_quota_check"] = now.isoformat()
+
+                            # Mark slot completed
+                            if slot_to_run not in state["completed_slots"]:
+                                state["completed_slots"].append(slot_to_run)
+                            state["last_poll_timestamp"] = now.isoformat()
+                            # If computer first came online late (after 20:30), mark both slots completed
+                            if now.hour > 20 or (now.hour == 20 and now.minute >= 30):
+                                if "17:00" not in state["completed_slots"]:
+                                    state["completed_slots"].append("17:00")
+                                if "20:30" not in state["completed_slots"]:
+                                    state["completed_slots"].append("20:30")
+                            _save_poll_state(state)
 
                     await asyncio.sleep(30)
 

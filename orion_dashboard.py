@@ -2610,67 +2610,6 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(e)}, status=500)
             return
 
-        # API: Guided Orion Assistant Chat & Reset & Flight Trackers (POST)
-        if path == "/api/assistant/chat":
-            session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
-            message = str(body.get("message") or "")[:MAX_MESSAGE_LEN]
-            action = body.get("action") if isinstance(body.get("action"), dict) else None
-            raw_persona = str(body.get("persona") or "").strip().lower()
-            persona = raw_persona if raw_persona in ("orion", "noiro") else None
-            if not message.strip() and not action:
-                self._send_json({"error": "Provide a message or action."}, status=400)
-                return
-            try:
-                res = handle_assistant_chat(session_id=session_id, message=message, action=action, persona=persona)
-                self._send_json(res)
-            except Exception as e:
-                self._send_json({"status": "error", "assistant_state": "error", "message": f"Assistant error: {e}"}, status=500)
-            return
-
-        if path == "/api/assistant/reset":
-            session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
-            reset_assistant_session(session_id)
-            self._send_json({"ok": True, "session_id": session_id})
-            return
-
-        if path == "/api/assistant/noiro/speak":
-            text = str(body.get("text") or "").strip()[:1500]
-            mood = str(body.get("mood") or "polite_cold").strip().lower()
-            if not text:
-                self._send_json({"error": "Missing text."}, status=400)
-                return
-            if not noiro_voice.is_available():
-                self._send_json({"error": "Noiro local voice engine unavailable."}, status=503)
-                return
-            try:
-                wav_bytes = noiro_voice.synthesize_wav(text, mood=mood)
-                self._send_bytes(wav_bytes, "audio/wav", status=200)
-            except Exception as e:
-                self._send_json({"error": f"Noiro voice error: {e}"}, status=500)
-            return
-
-        if path == "/api/flights/trackers/cancel":
-            tid = str(body.get("tracker_id") or "").strip()
-            if tid:
-                res = cancel_flight_tracker_by_id(tid)
-                self._send_json(res, status=200 if res.get("ok") else 404)
-                return
-            origin = str(body.get("origin") or "").strip()
-            destination = str(body.get("destination") or "").strip()
-            msg = cancel_flight_tracker(origin=origin, destination=destination)
-            self._send_json({"ok": "Stopped" in msg, "message": msg})
-            return
-
-        if path == "/api/flights/trackers/poll":
-            session_id = str(body.get("session_id") or "default").strip()[:64] or "default"
-            tid = str(body.get("tracker_id") or "").strip() or None
-            try:
-                res = start_poll_trackers_task(session_id=session_id, tracker_id=tid)
-                self._send_json(res)
-            except Exception as e:
-                self._send_json({"status": "error", "message": str(e)}, status=500)
-            return
-
         self._send_json({"error": "Not Found"}, status=404)
 
     def do_POST(self):

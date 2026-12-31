@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -57,3 +58,35 @@ def get_gemini_key() -> str | None:
 def is_configured() -> bool:
     key = get_gemini_key()
     return bool(key and len(key) > 15)
+
+
+def _parse_int_env(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    return val if val >= minimum else default
+
+
+def get_serpapi_key() -> str | None:
+    env_key = os.environ.get("SERPAPI_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    keys = load_api_keys()
+    if not isinstance(keys, dict):
+        return None
+    file_key = str(keys.get("serpapi_api_key") or "").strip()
+    return file_key or None
+
+
+def get_serpapi_settings() -> dict:
+    return {
+        "monthly_limit": _parse_int_env("SERPAPI_MONTHLY_LIMIT", 250, minimum=1),
+        "poll_budget_limit": _parse_int_env("SERPAPI_POLL_BUDGET_LIMIT", 150, minimum=0),
+        "allow_playwright_fallback": (
+            os.environ.get("FLIGHT_ALLOW_PLAYWRIGHT_FALLBACK", "0").strip() == "1"
+        ),
+    }

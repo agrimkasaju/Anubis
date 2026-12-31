@@ -122,3 +122,28 @@
 - [x] Phase 3a: Update Dashboard React UI (`types/orion.ts`, `api/client.ts`, crimson `OrionSphereAvatar.tsx`, `OrionAssistantPanel.tsx` ORION/NOIRO toggle) and rebuild `frontend/dist`.
 - [x] Phase 3b: Integrate Desktop Anubis persona toggle, crimson 3D visage shader (`orion_visage.py`), HUD theme swap (`ui.py`), and `switch_persona` tool / mic pause (`main.py`).
 - [x] Phase 3c: Add `tests/test_noiro_mode.py`, run full Anubis pytest suite + Vite build + live `<LOCAL_HOST>:8080` verification.
+
+---
+
+# Plan (Completed): Flight Pricing API Migration & Secure Flight Discount Integration (Epochs 26-28)
+
+## Long-Running Task Specification
+- **Task ID:** ANUBIS-FLIGHT-API-DISCOUNTS-2026
+- **Plan Source:** `.claudedocs/plan/20261230/flight_api_and_discounts_implementation_plan.md`
+- **Objective:** Replace headless Google Flights scraping (degraded by `Sec-CH-UA: "HeadlessChrome"` and `/sgsync`) with SerpApi (`google_flights` + `google_flights_calendar`, 250 recurring free searches/month), add cross-process quota budgeting, fix Google Calendar flight sync idempotency, harden opt-in Playwright fallback, and integrate zero-extension verified airline discount matching across backend, voice, and dashboard UI.
+
+## Execution Epochs
+
+### Epoch 26: Flight Pricing API Provider, Quota Ledger, Tracker & Calendar Sync Hardening
+- [x] Add `get_serpapi_key()` / `get_serpapi_settings()` in `memory/config_manager.py` and `actions/flight_providers.py` (`write_json_atomic`, `FlightQuotaLedger`, `SerpApiFlightProvider`, `_redact_secrets`).
+- [x] Add `_CITY_AIRPORT_MAP`, `_format_exception`, `_format_baggage_summary`, hardened `_wait_for_flight_cards` (`/sgsync` & empty landing page fast-fail), provider dispatch, and dead-helper removal in `actions/flight_finder.py`.
+- [x] Update `actions/flight_tracker.py` (legacy city normalization, 1-credit routine flexible polls, idempotent `calendar_event_id` + `get_target_calendar_id()` calendar sync, truthful `baggage_note`) and `services/flight_poller.py` (atomic state, quota throttling, non-spinning `quota_paused` debounce).
+
+### Epoch 27: Secure Zero-Extension Airline Discount Integration, Assistant & Frontend
+- [x] Add `actions/flight_discounts.py` (strict exact-host HTTPS allowlist + verified airline catalog) and `get_travel_prefs()` / `save_travel_prefs()` in `config/__init__.py`.
+- [x] Wire zero-credit `check_student_discounts`, `student` slot extraction, and `quota` status into `dashboard_assistant.py`, `main.py`, `core/prompt.txt`, `agent/planner.py`, and remove dead duplicated POST block in `orion_dashboard.py:do_GET`.
+- [x] Update `frontend/src/types/orion.ts`, `FlightResultCard.tsx`, and `FlightTrackersCard.tsx` and rebuild `frontend/dist`.
+
+### Epoch 28: Unit & Integration Tests, Live Smoke Verification & Secret Audit
+- [x] Add `tests/conftest.py`, `tests/test_flight_providers.py`, `tests/test_flight_discounts.py`, `tests/test_flight_integrations.py`, and update `tests/test_flight_finder_and_tracker.py` & `tests/test_dashboard_assistant.py`.
+- [x] Verify offline suite (140 passed, 1 skipped on headless `.venv`), Vite/TypeScript production build (`npm run build` exit 0), and live 2-credit SerpApi smoke test (`YYC -> KTM` `2027-09-01..2027-09-30` PASSED in 8.77s).

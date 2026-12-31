@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -31,15 +32,19 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from actions.flight_finder import (
+    _LAST_PROVIDER_LOCAL,
     _build_google_flights_url,
     _check_booking_horizon,
+    _format_baggage_summary,
     _normalize_location,
     _parse_date,
     _parse_trip_days,
     _resolve_search_window,
-    scan_flexible_range_headless,
-    scrape_flights_headless,
+    scan_flexible_range,
+    search_flights,
 )
+from actions.flight_providers import FlightQuotaExceededError, write_json_atomic
+from memory.config_manager import get_serpapi_key
 
 TRACKERS_FILE = project_root / "data" / "flight_trackers.json"
 TRACKERS_LOCK_FILE = project_root / "data" / ".flight_trackers.lock"
@@ -78,20 +83,24 @@ def _load_data() -> dict:
 
 
 def _save_data(data: dict):
-    with _trackers_file_lock(exclusive=True):
-        TRACKERS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = TRACKERS_FILE.with_suffix(".tmp")
-        payload = json.dumps(data, indent=2)
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, TRACKERS_FILE)
+    write_json_atomic(TRACKERS_FILE, data, lock_path=TRACKERS_LOCK_FILE)
 
 
 def _price_to_int(price_val: str | int | float | None) -> int:
-    digits = re.sub(r"[^\d]", "", str(price_val or ""))
-    return int(digits) if digits else 999999
+    if isinstance(price_val, bool) or price_val is None:
+        return 999999
+    if isinstance(price_val, (int, float)):
+        if math.isfinite(price_val) and price_val > 0:
+            return int(round(price_val))
+        return 999999
+    m = re.search(r"[\d,]+(?:\.\d+)?", str(price_val or ""))
+    if not m:
+        return 999999
+    try:
+        val = int(round(float(m.group(0).replace(",", ""))))
+    except (ValueError, TypeError):
+        return 999999
+    return val if val > 0 else 999999
 
 
 def _send_desktop_notification(title: str, message: str):
@@ -112,6 +121,52 @@ def _send_desktop_notification(title: str, message: str):
         print(f"[FlightTracker] ⚠️ Notification failed: {e}")
 
 
+def _resolve_calendar_id() -> str:
+    """Uses configured target calendar ID for service-account auth, or 'primary' for user OAuth."""
+    try:
+        from actions.google_auth import get_service_account_credentials, get_target_calendar_id
+        if get_service_account_credentials() is not None:
+            return get_target_calendar_id()
+    except Exception:
+        pass
+    return "primary"
+
+
+def _sanitize_calendar_text(text: str, max_len: int = 4000) -> str:
+    cleaned = re.sub(r"<[^>]+>", "", str(text or ""))
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", cleaned)
+    if len(cleaned) > max_len:
+        return cleaned[: max(0, max_len - 3)].rstrip() + "..."
+    return cleaned
+
+
+def _delete_tracker_calendar_event(tracker: dict) -> None:
+    """Removes the Google Calendar event associated with a specific tracker without affecting others."""
+    try:
+        from actions.google_auth import get_calendar_service
+        service = get_calendar_service(interactive=False)
+        if not service:
+            return
+        calendar_id = _resolve_calendar_id()
+        event_id = tracker.get("calendar_event_id")
+        if event_id:
+            try:
+                service.events().delete(calendarId=calendar_id, eventId=event_id).execute()
+                return
+            except Exception:
+                pass
+        tid = str(tracker.get("id") or "").strip()
+        if tid:
+            q_res = service.events().list(
+                calendarId=calendar_id,
+                privateExtendedProperty=f"anubis_tracker_id={tid}",
+            ).execute()
+            for old_item in q_res.get("items", []):
+                service.events().delete(calendarId=calendar_id, eventId=old_item["id"]).execute()
+    except Exception:
+        pass
+
+
 def _format_calendar_details(
     tracker: dict,
     price: int,
@@ -128,13 +183,19 @@ def _format_calendar_details(
     ret_date = tracker.get("best_return_date") or tracker.get("return_date")
     currency = tracker.get("currency", "CAD")
     best_airline = airline or tracker.get("best_airline", "Unknown")
+    baggage_note = tracker.get("baggage_note")
 
     bag_parts = []
     if tracker.get("carry_on", 0) > 0:
         bag_parts.append(f"{tracker['carry_on']} carry-on")
-    if tracker.get("checked_bags", 0) > 0:
+    if not baggage_note and tracker.get("checked_bags", 0) > 0:
         bag_parts.append(f"{tracker['checked_bags']} checked bag(s)")
-    bag_desc = f"Included Bags: {', '.join(bag_parts)}" if bag_parts else "Included Bags: Base fare (0 bags)"
+    if bag_parts:
+        bag_desc = f"Included Bags: {', '.join(bag_parts)}"
+    elif baggage_note:
+        bag_desc = "Included Bags: Carry-on filter only"
+    else:
+        bag_desc = "Included Bags: Base fare (0 bags)"
 
     dates_desc = f"{dep_date} to {ret_date}" if ret_date else f"{dep_date} (One-Way)"
     if tracker.get("mode") == "flexible":
@@ -163,8 +224,10 @@ def _format_calendar_details(
         f"• Lowest Fare: ${price} {currency}{saving_text}",
         f"• Airline: {best_airline}",
         f"• {bag_desc}",
-        f"• Detected: {now.strftime('%A, %b %d at %I:%M %p')}",
     ]
+    if baggage_note:
+        lines.append(f"• Baggage Note: {baggage_note}")
+    lines.append(f"• Detected: {now.strftime('%A, %b %d at %I:%M %p')}")
 
     if tracker.get("price_band_low") and tracker.get("price_band_high"):
         lines.append(f"• Window Low Price Band: ${tracker['price_band_low']} – ${tracker['price_band_high']} {currency}")
@@ -222,7 +285,7 @@ def _format_calendar_details(
     if link:
         lines.append(f"🔗 Google Flights Booking Link:\n{link}")
 
-    return cal_title, "\n".join(lines)
+    return _sanitize_calendar_text(cal_title, max_len=500), _sanitize_calendar_text("\n".join(lines), max_len=4000)
 
 
 def sync_price_drop_to_calendar(
@@ -234,19 +297,17 @@ def sync_price_drop_to_calendar(
     flight_options: Optional[list[dict]] = None,
     returning_options: Optional[list[dict]] = None,
 ) -> tuple[bool, str]:
-    """Adds a Google Calendar notification event for a detected low price flight deal."""
+    """Creates or idempotently patches a Google Calendar event for a tracked flight deal."""
     try:
         from actions.google_auth import get_calendar_service
         service = get_calendar_service(interactive=False)
         if not service:
             return False, "Google Calendar is not connected."
 
+        calendar_id = _resolve_calendar_id()
         now = datetime.now()
         today_str = now.strftime("%Y-%m-%d")
         tomorrow_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
-
-        origin = tracker.get("origin", "Origin")
-        destination = tracker.get("destination", "Destination")
 
         cal_title, cal_desc = _format_calendar_details(
             tracker=tracker,
@@ -258,20 +319,37 @@ def sync_price_drop_to_calendar(
             returning_options=returning_options,
         )
 
-        try:
-            q_res = service.events().list(calendarId="primary", q=f"Flight Deal: {origin} → {destination}").execute()
-            for old_item in q_res.get("items", []):
-                service.events().delete(calendarId="primary", eventId=old_item["id"]).execute()
-        except Exception:
-            pass
-
         body = {
             "summary": cal_title,
             "description": cal_desc,
             "start": {"date": today_str},
             "end": {"date": tomorrow_str},
+            "extendedProperties": {
+                "private": {
+                    "anubis_tracker_id": str(tracker.get("id") or ""),
+                }
+            },
         }
-        created = service.events().insert(calendarId="primary", body=body).execute()
+
+        existing_event_id = tracker.get("calendar_event_id")
+        if existing_event_id:
+            try:
+                updated = service.events().patch(
+                    calendarId=calendar_id,
+                    eventId=existing_event_id,
+                    body=body,
+                ).execute()
+                print(f"[FlightTracker] 📅 Patched flight deal (${price}) in Google Calendar on {today_str}: {cal_title}")
+                return True, updated.get("htmlLink", "")
+            except Exception as pe:
+                status = getattr(getattr(pe, "resp", None), "status", None)
+                err_str = str(pe)
+                if status not in (404, 410) and "404" not in err_str and "410" not in err_str:
+                    raise
+
+        created = service.events().insert(calendarId=calendar_id, body=body).execute()
+        if created.get("id"):
+            tracker["calendar_event_id"] = created["id"]
         print(f"[FlightTracker] 📅 Synced flight deal (${price}) to Google Calendar on {today_str}: {cal_title}")
         return True, created.get("htmlLink", "")
     except Exception as e:
@@ -326,6 +404,8 @@ def add_flight_tracker(
 
     norm_origin, _ = _normalize_location(origin)
     norm_dest, dest_note = _normalize_location(destination)
+    if norm_origin.upper() == norm_dest.upper():
+        return {"status": "error", "message": "Origin and destination cannot be the same airport."}
     curr = (currency or "CAD").strip().upper()
 
     is_flexible = bool(
@@ -335,131 +415,148 @@ def add_flight_tracker(
         or date_end
     )
 
-    if is_flexible:
-        resolved = _resolve_search_window({
-            "mode": "range",
-            "date": date,
-            "date_end": date_end,
-            "return_date": return_date,
-            "search_month": search_month,
-            "end_month": end_month,
-            "trip_type": trip_type,
-            "trip_days": trip_days,
-        })
-        if resolved["kind"] in ("clarification_needed", "error"):
-            return {"status": resolved["kind"], "message": resolved["message"]}
+    baggage_note: Optional[str] = None
+    provider_name: Optional[str] = None
 
-        win_start = resolved["window_start"]
-        win_end = resolved["window_end"]
-        eff_trip_type = resolved["trip_type"]
-        durations = resolved["durations"]
-        chosen_trip_days = durations[0] if durations else None
+    try:
+        if is_flexible:
+            resolved = _resolve_search_window({
+                "mode": "range",
+                "date": date,
+                "date_end": date_end,
+                "return_date": return_date,
+                "search_month": search_month,
+                "end_month": end_month,
+                "trip_type": trip_type,
+                "trip_days": trip_days,
+            })
+            if resolved["kind"] in ("clarification_needed", "error"):
+                return {"status": resolved["kind"], "message": resolved["message"]}
 
-        if on_progress:
-            on_progress(f"[FlightTracker] Scanning baseline fares for {norm_origin} → {norm_dest} ({win_start} to {win_end})...")
+            win_start = resolved["window_start"]
+            win_end = resolved["window_end"]
+            eff_trip_type = resolved["trip_type"]
+            durations = resolved["durations"]
+            chosen_trip_days = durations[0] if durations else None
 
-        scan_res = scan_flexible_range_headless(
-            origin=norm_origin,
-            destination=norm_dest,
-            window_start=win_start,
-            window_end=win_end,
-            durations=[chosen_trip_days],
-            trip_type=eff_trip_type,
-            passengers=passengers,
-            cabin=cabin,
-            carry_on=carry_on,
-            checked_bags=checked_bags,
-            airline=airline,
-            currency=curr,
-            on_progress=on_progress,
-        )
-        if not scan_res.get("durations"):
-            return {
-                "status": "error",
-                "message": f"Could not find priced flights from {norm_origin} to {norm_dest} in {win_start} to {win_end}.",
-            }
+            if on_progress:
+                on_progress(f"[FlightTracker] Scanning baseline fares for {norm_origin} → {norm_dest} ({win_start} to {win_end})...")
 
-        dur_entry = scan_res["durations"][0]
-        vb = dur_entry["verified_best"]
-        dep_date = vb["date"]
-        ret_date = vb.get("return_date")
-        outbound = vb.get("outbound", [])
-        returning = vb.get("returning", [])
-        page_url = vb.get("page_url", "")
-        baseline_price = vb["price_int"]
-        best_airline = vb["airline"]
-        price_band_low = dur_entry["price_min"]
-        price_band_high = dur_entry["price_low_ceiling"]
-        itinerary_desc = (
-            f"Best in window {win_start}..{win_end}: {dep_date}"
-            + (f" to {ret_date}" if ret_date else " (one-way)")
-            + f" on {best_airline} (${baseline_price} {curr})"
-        )
-        expires_at = f"{_parse_date(end_date)}T23:59:59" if end_date else f"{win_end}T23:59:59"
-        tracker_mode = "flexible"
-    else:
-        resolved = _resolve_search_window({
-            "mode": "exact",
-            "date": date,
-            "return_date": return_date,
-            "trip_type": trip_type,
-        })
-        if resolved["kind"] == "error":
-            return {"status": "error", "message": resolved["message"]}
+            scan_res = scan_flexible_range(
+                origin=norm_origin,
+                destination=norm_dest,
+                window_start=win_start,
+                window_end=win_end,
+                durations=[chosen_trip_days],
+                trip_type=eff_trip_type,
+                passengers=passengers,
+                cabin=cabin,
+                carry_on=carry_on,
+                checked_bags=checked_bags,
+                airline=airline,
+                currency=curr,
+                on_progress=on_progress,
+                verify_best=True,
+                is_poll=False,
+            )
+            provider_name = scan_res.get("provider") or ("serpapi" if get_serpapi_key() else "playwright")
+            baggage_note = scan_res.get("baggage_note")
 
-        dep_date = resolved["date"]
-        ret_date = resolved["return_date"]
-        eff_trip_type = resolved["trip_type"]
-        win_start = dep_date
-        win_end = ret_date or dep_date
-        chosen_trip_days = None
-        price_band_low = None
-        price_band_high = None
-        tracker_mode = "exact"
+            if not scan_res.get("durations"):
+                return {
+                    "status": "error",
+                    "message": f"Could not find priced flights from {norm_origin} to {norm_dest} in {win_start} to {win_end}.",
+                }
 
-        if end_date:
-            parsed_end = _parse_date(end_date)
-            expires_at = f"{parsed_end}T23:59:59"
-        elif ret_date:
-            expires_at = f"{ret_date}T23:59:59"
+            dur_entry = scan_res["durations"][0]
+            vb = dur_entry["verified_best"]
+            dep_date = vb["date"]
+            ret_date = vb.get("return_date")
+            outbound = vb.get("outbound", [])
+            returning = vb.get("returning", [])
+            page_url = vb.get("page_url", "")
+            baseline_price = vb["price_int"]
+            best_airline = vb["airline"]
+            price_band_low = dur_entry["price_min"]
+            price_band_high = dur_entry["price_low_ceiling"]
+            itinerary_desc = (
+                f"Best in window {win_start}..{win_end}: {dep_date}"
+                + (f" to {ret_date}" if ret_date else " (one-way)")
+                + f" on {best_airline} (${baseline_price} {curr})"
+            )
+            expires_at = f"{_parse_date(end_date)}T23:59:59" if end_date else f"{win_end}T23:59:59"
+            tracker_mode = "flexible"
         else:
-            expires_at = f"{dep_date}T23:59:59"
+            resolved = _resolve_search_window({
+                "mode": "exact",
+                "date": date,
+                "return_date": return_date,
+                "trip_type": trip_type,
+            })
+            if resolved["kind"] == "error":
+                return {"status": "error", "message": resolved["message"]}
 
-        if on_progress:
-            on_progress(
-                f"[FlightTracker] Checking baseline {eff_trip_type.replace('_', '-')} fare for "
-                f"{norm_origin} → {norm_dest} ({dep_date})..."
+            dep_date = resolved["date"]
+            ret_date = resolved["return_date"]
+            eff_trip_type = resolved["trip_type"]
+            win_start = dep_date
+            win_end = ret_date or dep_date
+            chosen_trip_days = None
+            price_band_low = None
+            price_band_high = None
+            tracker_mode = "exact"
+
+            if end_date:
+                parsed_end = _parse_date(end_date)
+                expires_at = f"{parsed_end}T23:59:59"
+            elif ret_date:
+                expires_at = f"{ret_date}T23:59:59"
+            else:
+                expires_at = f"{dep_date}T23:59:59"
+
+            if on_progress:
+                on_progress(
+                    f"[FlightTracker] Checking baseline {eff_trip_type.replace('_', '-')} fare for "
+                    f"{norm_origin} → {norm_dest} ({dep_date})..."
+                )
+
+            _LAST_PROVIDER_LOCAL.provider = None
+            outbound, returning, page_url, baggage_note = search_flights(
+                origin=norm_origin,
+                destination=norm_dest,
+                date=dep_date,
+                return_date=ret_date,
+                passengers=passengers,
+                cabin=cabin,
+                carry_on=carry_on,
+                checked_bags=checked_bags,
+                airline=airline,
+                trip_type=eff_trip_type,
+                currency=curr,
+                fetch_return_legs=False,
+                is_poll=False,
+            )
+            provider_name = getattr(_LAST_PROVIDER_LOCAL, "provider", None) or (
+                "serpapi" if get_serpapi_key() else "playwright"
             )
 
-        outbound, returning, page_url = scrape_flights_headless(
-            origin=norm_origin,
-            destination=norm_dest,
-            date=dep_date,
-            return_date=ret_date,
-            passengers=passengers,
-            cabin=cabin,
-            carry_on=carry_on,
-            checked_bags=checked_bags,
-            airline=airline,
-            trip_type=eff_trip_type,
-            currency=curr,
-        )
+            best_candidate, baseline_price, best_airline, best_nonstop = _select_best_candidate(
+                outbound, returning, eff_trip_type, airline
+            )
+            if baseline_price >= 999999:
+                return {
+                    "status": "error",
+                    "message": f"Could not retrieve a valid baseline fare for {norm_origin} to {norm_dest} on {dep_date}.",
+                }
 
-        best_candidate, baseline_price, best_airline, best_nonstop = _select_best_candidate(
-            outbound, returning, eff_trip_type, airline
-        )
-        if baseline_price >= 999999:
-            return {
-                "status": "error",
-                "message": f"Could not retrieve a valid baseline fare for {norm_origin} to {norm_dest} on {dep_date}.",
-            }
-
-        itinerary_desc = (
-            f"{best_airline} {best_candidate.get('departure', '')}-{best_candidate.get('arrival', '')} "
-            f"({best_candidate.get('duration', '')})"
-        )
-        if best_nonstop and best_nonstop != best_candidate:
-            itinerary_desc += f"; Nonstop: {best_nonstop.get('airline')} at {best_nonstop.get('price')}"
+            itinerary_desc = (
+                f"{best_airline} {best_candidate.get('departure', '')}-{best_candidate.get('arrival', '')} "
+                f"({best_candidate.get('duration', '')})"
+            )
+            if best_nonstop and best_nonstop != best_candidate:
+                itinerary_desc += f"; Nonstop: {best_nonstop.get('airline')} at {best_nonstop.get('price')}"
+    except FlightQuotaExceededError as qe:
+        return {"status": "error", "message": str(qe)}
 
     now = datetime.now()
     data = _load_data()
@@ -469,6 +566,8 @@ def add_flight_tracker(
         "status": "ACTIVE",
         "mode": tracker_mode,
         "trip_type": eff_trip_type,
+        "provider": provider_name,
+        "baggage_note": baggage_note,
         "created_at": now.isoformat(),
         "expires_at": expires_at,
         "poll_times": ["17:00", "20:30"],
@@ -507,13 +606,14 @@ def add_flight_tracker(
         ],
         "last_polled": now.isoformat(),
         "last_alerted": None,
+        "calendar_event_id": None,
     }
 
     data["trackers"].append(tracker)
     _save_data(data)
 
     try:
-        sync_price_drop_to_calendar(
+        ok_cal, _ = sync_price_drop_to_calendar(
             tracker=tracker,
             price=baseline_price,
             drop_amount=0,
@@ -522,18 +622,14 @@ def add_flight_tracker(
             flight_options=outbound,
             returning_options=returning,
         )
+        if ok_cal and tracker.get("calendar_event_id"):
+            _save_data(data)
     except Exception as ce:
         print(f"[FlightTracker] ⚠️ Calendar sync notice: {ce}")
 
-    bag_str = ""
-    if carry_on > 0 and checked_bags > 0:
-        bag_str = f" with {carry_on} carry-on and {checked_bags} checked bag(s)"
-    elif carry_on > 0:
-        bag_str = f" with {carry_on} carry-on bag(s)"
-    elif checked_bags > 0:
-        bag_str = f" with {checked_bags} checked bag(s)"
-
+    bag_str = _format_baggage_summary(carry_on, checked_bags, baggage_note=baggage_note)
     route_prefix = f"Using gateway {dest_note}. " if dest_note else ""
+    note_suffix = f" {baggage_note}" if baggage_note else ""
     if tracker_mode == "flexible":
         dur_desc = "one-way" if eff_trip_type == "one_way" else f"{chosen_trip_days}-day round-trip"
         best_span = f"{dep_date} to {ret_date}" if ret_date else dep_date
@@ -542,14 +638,14 @@ def add_flight_tracker(
             f"between {win_start} and {win_end}{bag_str}. Current lowest price band is "
             f"${price_band_low}–${price_band_high} {curr}, with the best verified fare at "
             f"${baseline_price} {curr} ({best_span} on {best_airline}). "
-            f"I'll poll at 5:00 PM and 8:30 PM until {expires_at[:10]} and alert you if prices drop."
+            f"I'll poll at 5:00 PM and 8:30 PM until {expires_at[:10]} and alert you if prices drop.{note_suffix}"
         )
     else:
         trip_desc = f"{dep_date} to {ret_date}" if ret_date else f"{dep_date} (one-way)"
         msg = (
             f"{route_prefix}Tracking {eff_trip_type.replace('_', '-')} flights from {norm_origin} to {norm_dest} "
             f"({trip_desc}){bag_str}. Baseline price is ${baseline_price} {curr} on {best_airline}. "
-            f"I'll poll at 5:00 PM and 8:30 PM until {expires_at[:10]} and alert you immediately if the price drops."
+            f"I'll poll at 5:00 PM and 8:30 PM until {expires_at[:10]} and alert you immediately if the price drops.{note_suffix}"
         )
 
     return {"status": "success", "tracker": tracker, "message": msg}
@@ -585,10 +681,11 @@ def get_active_trackers() -> list[dict]:
     return active
 
 
-def poll_tracker(tracker: dict) -> Optional[dict]:
+def poll_tracker(tracker: dict, is_poll: bool = True) -> Optional[dict]:
     """
-    Executes a single headless scrape (exact or flexible) for a given tracker.
+    Executes a single provider poll (exact or flexible) for a given tracker.
     Returns an alert dict if the price dropped below lowest_seen_price.
+    Lets FlightQuotaExceededError propagate cleanly to the caller.
     """
     now = datetime.now()
     today_dt = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -597,10 +694,20 @@ def poll_tracker(tracker: dict) -> Optional[dict]:
     eff_trip_type = tracker.get("trip_type") or ("round_trip" if tracker.get("return_date") else "one_way")
     curr = tracker.get("currency", "CAD")
 
+    norm_origin, _ = _normalize_location(tracker.get("origin", ""))
+    norm_dest, _ = _normalize_location(tracker.get("destination", ""))
+
     best_date = tracker.get("best_date") or tracker.get("date")
     best_ret_date = tracker.get("best_return_date") or tracker.get("return_date")
     price_band_low = tracker.get("price_band_low")
     price_band_high = tracker.get("price_band_high")
+    prev_lowest = tracker.get("lowest_seen_price", tracker.get("baseline_price", 999999))
+    baggage_note: Optional[str] = tracker.get("baggage_note")
+    provider_name: Optional[str] = tracker.get("provider")
+    outbound: list[dict] = []
+    returning: list[dict] = []
+    page_url = ""
+    verified_failed = False
 
     if tracker_mode == "flexible":
         win_start_dt = max(today_dt, datetime.strptime(tracker["window_start"], "%Y-%m-%d"))
@@ -613,9 +720,9 @@ def poll_tracker(tracker: dict) -> Optional[dict]:
         if clamped_end is not None:
             win_end_dt = clamped_end
 
-        scan_res = scan_flexible_range_headless(
-            origin=tracker["origin"],
-            destination=tracker["destination"],
+        scan_res = scan_flexible_range(
+            origin=norm_origin,
+            destination=norm_dest,
             window_start=win_start_dt.strftime("%Y-%m-%d"),
             window_end=win_end_dt.strftime("%Y-%m-%d"),
             durations=[tracker.get("trip_days")],
@@ -626,25 +733,68 @@ def poll_tracker(tracker: dict) -> Optional[dict]:
             checked_bags=tracker.get("checked_bags", 0),
             airline=tracker.get("airline"),
             currency=curr,
+            verify_best=False,
+            is_poll=is_poll,
         )
+        if scan_res.get("provider"):
+            provider_name = scan_res["provider"]
+        if scan_res.get("baggage_note") is not None:
+            baggage_note = scan_res["baggage_note"]
+
         if not scan_res.get("durations"):
             print(f"[FlightTracker] ⚠️ Flexible poll returned no priced dates for {t_id}")
             return None
+
         d_entry = scan_res["durations"][0]
         vb = d_entry["verified_best"]
-        outbound = vb.get("outbound", [])
-        returning = vb.get("returning", [])
-        page_url = vb.get("page_url", "")
-        current_price = vb["price_int"]
-        current_airline = vb["airline"]
-        best_date = vb["date"]
-        best_ret_date = vb.get("return_date")
         price_band_low = d_entry["price_min"]
         price_band_high = d_entry["price_low_ceiling"]
+        best_date = vb["date"]
+        best_ret_date = vb.get("return_date")
+        grid_min = d_entry["price_min"]
+
+        if grid_min < prev_lowest:
+            v_out, v_ret, v_url, v_bag_note = search_flights(
+                origin=norm_origin,
+                destination=norm_dest,
+                date=best_date,
+                return_date=best_ret_date,
+                passengers=tracker.get("passengers", 1),
+                cabin=tracker.get("cabin", "economy"),
+                carry_on=tracker.get("carry_on", 0),
+                checked_bags=tracker.get("checked_bags", 0),
+                airline=tracker.get("airline"),
+                trip_type=eff_trip_type,
+                currency=curr,
+                fetch_return_legs=False,
+                is_poll=is_poll,
+            )
+            if v_bag_note is not None:
+                baggage_note = v_bag_note
+            outbound = v_out
+            returning = v_ret
+            page_url = v_url or vb.get("page_url", "")
+            _, verified_price, verified_airline, _ = _select_best_candidate(
+                outbound, returning, eff_trip_type, tracker.get("airline")
+            )
+            if verified_price < 999999:
+                current_price = verified_price
+                current_airline = verified_airline
+            else:
+                verified_failed = True
+                current_price = verified_price
+                current_airline = tracker.get("best_airline") or vb.get("airline") or "Unknown"
+        else:
+            current_price = grid_min
+            current_airline = tracker.get("best_airline") or vb.get("airline") or "Unknown"
+            outbound = []
+            returning = []
+            page_url = ""
     else:
-        outbound, returning, page_url = scrape_flights_headless(
-            origin=tracker["origin"],
-            destination=tracker["destination"],
+        _LAST_PROVIDER_LOCAL.provider = None
+        outbound, returning, page_url, exact_bag_note = search_flights(
+            origin=norm_origin,
+            destination=norm_dest,
             date=tracker["date"],
             return_date=tracker.get("return_date"),
             passengers=tracker.get("passengers", 1),
@@ -654,17 +804,59 @@ def poll_tracker(tracker: dict) -> Optional[dict]:
             airline=tracker.get("airline"),
             trip_type=eff_trip_type,
             currency=curr,
+            fetch_return_legs=False,
+            is_poll=is_poll,
         )
+        if getattr(_LAST_PROVIDER_LOCAL, "provider", None):
+            provider_name = _LAST_PROVIDER_LOCAL.provider
+        if exact_bag_note is not None:
+            baggage_note = exact_bag_note
+
         _, current_price, current_airline, _ = _select_best_candidate(
             outbound, returning, eff_trip_type, tracker.get("airline")
         )
+
+        # On a real drop for round-trip flights, optionally fetch return legs if departure_token is present
+        if (
+            current_price < prev_lowest
+            and eff_trip_type == "round_trip"
+            and tracker.get("return_date")
+            and not returning
+            and any(c.get("departure_token") for c in outbound)
+        ):
+            try:
+                rt_out, rt_ret, rt_url, _ = search_flights(
+                    origin=norm_origin,
+                    destination=norm_dest,
+                    date=tracker["date"],
+                    return_date=tracker.get("return_date"),
+                    passengers=tracker.get("passengers", 1),
+                    cabin=tracker.get("cabin", "economy"),
+                    carry_on=tracker.get("carry_on", 0),
+                    checked_bags=tracker.get("checked_bags", 0),
+                    airline=tracker.get("airline"),
+                    trip_type=eff_trip_type,
+                    currency=curr,
+                    fetch_return_legs=True,
+                    is_poll=is_poll,
+                )
+                if rt_out:
+                    outbound = rt_out
+                if rt_ret:
+                    returning = rt_ret
+                    _, current_price, current_airline, _ = _select_best_candidate(
+                        outbound, returning, eff_trip_type, tracker.get("airline")
+                    )
+                if rt_url:
+                    page_url = rt_url
+            except FlightQuotaExceededError:
+                pass
 
     if current_price >= 999999:
         print(f"[FlightTracker] ⚠️ Could not extract valid price for tracker {t_id}")
         return None
 
-    prev_lowest = tracker.get("lowest_seen_price", tracker.get("baseline_price", 999999))
-    price_dropped = current_price < prev_lowest
+    price_dropped = (not verified_failed) and (current_price < prev_lowest)
     drop_amount = prev_lowest - current_price if price_dropped else 0
 
     data = _load_data()
@@ -673,15 +865,20 @@ def poll_tracker(tracker: dict) -> Optional[dict]:
     for t in data.get("trackers", []):
         if t["id"] == t_id:
             t["last_polled"] = now.isoformat()
+            if provider_name:
+                t["provider"] = provider_name
+            if baggage_note is not None:
+                t["baggage_note"] = baggage_note
             if outbound:
                 t["top_options"] = outbound[:5]
             if page_url:
                 t["best_page_url"] = page_url
             if tracker_mode == "flexible":
-                t["date"] = best_date
-                t["return_date"] = best_ret_date
-                t["best_date"] = best_date
-                t["best_return_date"] = best_ret_date
+                if price_dropped or not t.get("best_date"):
+                    t["date"] = best_date
+                    t["return_date"] = best_ret_date
+                    t["best_date"] = best_date
+                    t["best_return_date"] = best_ret_date
                 t["price_band_low"] = price_band_low
                 t["price_band_high"] = price_band_high
 
@@ -700,22 +897,24 @@ def poll_tracker(tracker: dict) -> Optional[dict]:
                 t["best_airline"] = current_airline
                 t["last_alerted"] = now.isoformat()
 
+                eff_bag_note = t.get("baggage_note")
                 bag_parts = []
                 if t.get("carry_on", 0) > 0:
                     bag_parts.append(f"{t['carry_on']} carry-on")
-                if t.get("checked_bags", 0) > 0:
+                if not eff_bag_note and t.get("checked_bags", 0) > 0:
                     bag_parts.append(f"{t['checked_bags']} checked bag(s)")
-                bag_note = f" (includes {' and '.join(bag_parts)})" if bag_parts else ""
+                bag_str = f" (includes {' and '.join(bag_parts)})" if bag_parts else ""
+                bag_suffix = f" {eff_bag_note}" if eff_bag_note else ""
                 date_note = f" for {best_date}" + (f" to {best_ret_date}" if best_ret_date else "")
 
                 alert_title = f"✈️ Flight Price Drop: ${current_price} {curr}"
                 alert_body = (
                     f"{t['origin']} → {t['destination']}{date_note} on {current_airline} dropped by ${drop_amount}!\n"
-                    f"New price: ${current_price} {curr}{bag_note}."
+                    f"New price: ${current_price} {curr}{bag_str}.{bag_suffix}"
                 )
                 spoken_alert = (
                     f"Flight price alert: Fares from {t['origin']} to {t['destination']}{date_note} "
-                    f"dropped by ${drop_amount} down to ${current_price} {curr} on {current_airline}{bag_note}."
+                    f"dropped by ${drop_amount} down to ${current_price} {curr} on {current_airline}{bag_str}.{bag_suffix}"
                 )
 
                 _send_desktop_notification(alert_title, alert_body)
@@ -734,13 +933,15 @@ def poll_tracker(tracker: dict) -> Optional[dict]:
                 }
 
             try:
+                cal_price = current_price if price_dropped else t.get("lowest_seen_price", current_price)
+                cal_airline = current_airline if price_dropped else t.get("best_airline", current_airline)
                 sync_price_drop_to_calendar(
                     tracker=t,
-                    price=current_price,
+                    price=cal_price,
                     drop_amount=drop_amount if price_dropped else 0,
-                    airline=current_airline,
-                    page_url=page_url,
-                    flight_options=outbound,
+                    airline=cal_airline,
+                    page_url=page_url or t.get("best_page_url"),
+                    flight_options=outbound or t.get("top_options"),
                     returning_options=returning,
                 )
             except Exception as ce:
@@ -752,7 +953,7 @@ def poll_tracker(tracker: dict) -> Optional[dict]:
     return alert_info
 
 
-def poll_all_active_trackers() -> list[dict]:
+def poll_all_active_trackers(is_poll: bool = True) -> list[dict]:
     """Polls all active trackers and returns a list of price drop alerts."""
     active = get_active_trackers()
     if not active:
@@ -762,9 +963,12 @@ def poll_all_active_trackers() -> list[dict]:
     alerts = []
     for t in active:
         try:
-            alert = poll_tracker(t)
+            alert = poll_tracker(t, is_poll=is_poll)
             if alert:
                 alerts.append(alert)
+        except FlightQuotaExceededError as qe:
+            print(f"[FlightTracker] ⏸️ Poll stopped due to quota: {qe}")
+            break
         except Exception as e:
             print(f"[FlightTracker] ❌ Error polling tracker {t.get('id')}: {e}")
 
@@ -808,6 +1012,8 @@ def serialize_tracker(t: dict) -> dict:
         "status": t.get("status", "ACTIVE"),
         "mode": t.get("mode", "exact"),
         "trip_type": trip_type,
+        "provider": t.get("provider"),
+        "baggage_note": t.get("baggage_note"),
         "origin": origin,
         "destination": destination,
         "date": t.get("date", ""),
@@ -864,15 +1070,7 @@ def cancel_flight_tracker_by_id(tracker_id: str) -> dict:
         if t.get("id") == tid and t.get("status") == "ACTIVE":
             t["status"] = "CANCELLED"
             route = f"{t.get('origin', '')} → {t.get('destination', '')}".strip()
-            try:
-                from actions.google_auth import get_calendar_service
-                service = get_calendar_service(interactive=False)
-                if service:
-                    q_res = service.events().list(calendarId="primary", q=f"Flight Deal: {t.get('origin')} → {t.get('destination')}").execute()
-                    for old_item in q_res.get("items", []):
-                        service.events().delete(calendarId="primary", eventId=old_item["id"]).execute()
-            except Exception:
-                pass
+            _delete_tracker_calendar_event(t)
             _save_data(data)
             return {
                 "ok": True,
@@ -886,6 +1084,7 @@ def cancel_flight_tracker_by_id(tracker_id: str) -> dict:
 
 def list_flight_trackers(include_expired: bool = False) -> str:
     """Returns human-readable text listing all tracked flights."""
+    get_active_trackers()
     data = _load_data()
     trackers = data.get("trackers", [])
     if not include_expired:
@@ -933,37 +1132,42 @@ def cancel_flight_tracker(origin: str = "", destination: str = "") -> str:
     if not active_trackers:
         return "You have no active flight price trackers running, sir."
 
-    origin_clean = origin.strip().lower()
-    dest_clean = destination.strip().lower()
+    origin_clean = (origin or "").strip().lower()
+    dest_clean = (destination or "").strip().lower()
+    norm_origin_clean = _normalize_location(origin)[0].lower() if origin else ""
     norm_dest_clean = _normalize_location(destination)[0].lower() if destination else ""
 
     cancelled_routes = []
     for t in active_trackers:
-        t_orig = t.get("origin", "").lower()
-        t_dest = t.get("destination", "").lower()
+        t_orig_raw = t.get("origin", "")
+        t_dest_raw = t.get("destination", "")
+        t_orig = t_orig_raw.lower()
+        t_dest = t_dest_raw.lower()
+        t_orig_norm = _normalize_location(t_orig_raw)[0].lower() if t_orig_raw else ""
+        t_dest_norm = _normalize_location(t_dest_raw)[0].lower() if t_dest_raw else ""
+
+        def _loc_matches(raw_q: str, norm_q: str, raw_t: str, norm_t: str) -> bool:
+            return (
+                (raw_q and (raw_q in raw_t or raw_q == norm_t))
+                or (norm_q and (norm_q in raw_t or norm_q == norm_t))
+            )
 
         match = False
         if not origin_clean and not dest_clean:
             match = True
         elif origin_clean and dest_clean:
-            match = origin_clean in t_orig and (dest_clean in t_dest or (norm_dest_clean and norm_dest_clean in t_dest))
+            match = _loc_matches(origin_clean, norm_origin_clean, t_orig, t_orig_norm) and _loc_matches(
+                dest_clean, norm_dest_clean, t_dest, t_dest_norm
+            )
         elif origin_clean:
-            match = origin_clean in t_orig
+            match = _loc_matches(origin_clean, norm_origin_clean, t_orig, t_orig_norm)
         elif dest_clean:
-            match = dest_clean in t_dest or (norm_dest_clean and norm_dest_clean in t_dest)
+            match = _loc_matches(dest_clean, norm_dest_clean, t_dest, t_dest_norm)
 
         if match:
             t["status"] = "CANCELLED"
             cancelled_routes.append(f"{t.get('origin')} to {t.get('destination')}")
-            try:
-                from actions.google_auth import get_calendar_service
-                service = get_calendar_service(interactive=False)
-                if service:
-                    q_res = service.events().list(calendarId="primary", q=f"Flight Deal: {t.get('origin')} → {t.get('destination')}").execute()
-                    for old_item in q_res.get("items", []):
-                        service.events().delete(calendarId="primary", eventId=old_item["id"]).execute()
-            except Exception:
-                pass
+            _delete_tracker_calendar_event(t)
 
     if cancelled_routes:
         _save_data(data)
@@ -976,15 +1180,20 @@ def cancel_flight_tracker(origin: str = "", destination: str = "") -> str:
 
 def sync_active_trackers_to_calendar() -> str:
     """Syncs the current best flight deals for all active trackers to Google Calendar."""
-    active = get_active_trackers()
-    if not active:
+    active_ids = {t.get("id") for t in get_active_trackers()}
+    if not active_ids:
         return "You have no active flight price trackers to sync to Google Calendar."
 
+    data = _load_data()
     synced = []
-    for t in active:
+    modified = False
+    for t in data.get("trackers", []):
+        if t.get("id") not in active_ids or t.get("status") != "ACTIVE":
+            continue
         price = t.get("lowest_seen_price", t.get("baseline_price", 0))
         airline = t.get("best_airline", "Unknown")
         curr = t.get("currency", "CAD")
+        prev_event_id = t.get("calendar_event_id")
         ok, _ = sync_price_drop_to_calendar(
             tracker=t,
             price=price,
@@ -993,8 +1202,13 @@ def sync_active_trackers_to_calendar() -> str:
             page_url=t.get("best_page_url"),
             flight_options=t.get("top_options"),
         )
+        if t.get("calendar_event_id") != prev_event_id:
+            modified = True
         if ok:
             synced.append(f"{t['origin']} → {t['destination']} (${price} {curr} on {airline})")
+
+    if modified:
+        _save_data(data)
 
     if synced:
         return f"Added low price flight deal notification to Google Calendar for: {', '.join(synced)}."

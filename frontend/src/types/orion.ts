@@ -205,6 +205,35 @@ export interface FlightPollStatus {
   completed_slots?: string[];
   last_poll_timestamp?: string | null;
   schedule?: string[];
+  quota_paused?: boolean;
+  quota_pause_reason?: string | null;
+  quota?: FlightQuotaStatus;
+}
+
+export interface FlightDiscountItem {
+  carrier: string;
+  program_name: string;
+  category: string;
+  promo_code?: string | null;
+  summary: string;
+  eligibility: string;
+  official_url: string;
+  web_lookup_url?: string | null;
+  eligible_highlight?: boolean;
+}
+
+export interface FlightQuotaStatus {
+  month: string;
+  monthly_limit: number;
+  poll_budget_limit: number;
+  used: number;
+  poll_used: number;
+  interactive_used: number;
+  remaining: number;
+  poll_remaining: number;
+  exhausted: boolean;
+  poll_paused?: boolean;
+  last_error?: string | null;
 }
 
 export type AssistantPersona = 'orion' | 'noiro';
@@ -244,12 +273,14 @@ export interface FlightOptionCard {
 export interface FlightSearchCardData {
   status: string;
   mode: 'exact' | 'range' | 'cached' | string;
+  provider?: string;
   summary: string;
   route?: {
     origin?: string;
     destination?: string;
     route_note?: string | null;
     horizon_note?: string | null;
+    baggage_note?: string | null;
   };
   search_params?: Record<string, unknown>;
   price_band?: {
@@ -272,6 +303,7 @@ export interface FlightSearchCardData {
   } | null;
   top_dates?: FlightTopDate[];
   top_options?: FlightOptionCard[];
+  discounts?: FlightDiscountItem[];
   page_url?: string;
 }
 
@@ -280,6 +312,7 @@ export interface FlightTrackerItem {
   status: string;
   mode: 'exact' | 'flexible' | string;
   trip_type: 'one_way' | 'round_trip' | string;
+  provider?: string;
   origin: string;
   destination: string;
   date: string;
@@ -299,6 +332,7 @@ export interface FlightTrackerItem {
   best_page_url?: string | null;
   carry_on: number;
   checked_bags: number;
+  baggage_note?: string | null;
   last_polled?: string | null;
   expires_at: string;
   history_count: number;

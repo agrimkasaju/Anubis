@@ -1,10 +1,10 @@
 # State: O.R.I.O.N Minimalist 3D Visage & Interactive Glassmorphic HUD
 
 ## Current Status
-- **Active Epoch:** Epoch 23 Complete (Noiro Low-Latency CUDA GPU + Streaming LLM-to-TTS Pipeline)
-- **Current Objective:** Eliminated multi-second voice latency in Noiro (`onnxruntime-gpu` + `kokoro-v1.0.fp16-gpu.onnx` on RTX 3050 CUDA: `295 ms` first-sentence synthesis vs `3,527 ms` CPU before), SSE sentence streaming (`noiro_client.chat_multi_turn_stream`: `1,163 ms` TTFS), pipelined playback (`noiro_voice.speak_sentence_stream`), and tightened VAD hangover (`8` frames / `~512 ms`), cutting Time To First Audio to `~1.46s`.
-- **Current Blockers:** None.
-- **Runtime Environment:** Pop!_OS Linux (COSMIC Desktop, Wayland), Python 3.11, PyQt6, PyOpenGL 3.1.9, React 18 + Vite 5 + Tailwind 3.
+- **Active Epoch:** Epochs 26-28 Complete (SerpApi Flight Pricing API Migration, Quota Ledger, Idempotent Calendar Sync & Zero-Extension Airline Discounts)
+- **Current Objective:** Replaced degraded headless Google Flights scraping with `SerpApiFlightProvider` (`google_flights` + `google_flights_calendar`, 250 free recurring searches/mo), added cross-process `FlightQuotaLedger` (`150` poll budget / `100` interactive reserve), fixed Google Calendar sync (`get_target_calendar_id()`, idempotent `calendar_event_id` patch, truthful `baggage_note`), added zero-extension verified airline discount matching (`actions/flight_discounts.py`, `FlightResultCard.tsx`, zero-credit `check_student_discounts`), removed dead legacy parsers and duplicated `do_GET` POST block, and verified live `YYC -> KTM` (`2027-09-01..2027-09-30`) via SerpApi (`PASSED` in 8.77s).
+- **Current Blockers:** None. (Note: 9 desktop PyQt6/numpy/cv2/psutil test files require the desktop Python 3.11 environment and were not run in this headless dashboard `.venv`.)
+- **Runtime Environment:** Pop!_OS Linux (headless dashboard `.venv` Python 3.12 + `uv`, React 18 + Vite 5 + Tailwind 3).
 
 ## Component States
 - `config/__init__.py`: Completed & Verified (Configured DEFAULT_GEMINI_MODEL and DEFAULT_GEMINI_LITE_MODEL to `gemini-4-neon` with low thinking level; provided `get_gemini_config` helper to inject ThinkingConfig(thinking_level="low"); preserved existing api_keys.json untouched).

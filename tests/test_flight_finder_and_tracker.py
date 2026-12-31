@@ -7,7 +7,6 @@ import pytest
 
 from actions import flight_finder as ff
 from actions import flight_tracker as ft
-from main import JarvisLive
 
 
 def test_build_google_flights_url_explicit_one_way_vs_round_trip():
@@ -270,7 +269,7 @@ def test_flight_finder_range_mocked_formats_price_band_and_caches(tmp_path, monk
         ],
     }
 
-    monkeypatch.setattr(ff, "scan_flexible_range_headless", lambda **kwargs: fake_scan)
+    monkeypatch.setattr(ff, "scan_flexible_range", lambda **kwargs: fake_scan)
     stages = []
     out = ff.flight_finder(
         {
@@ -297,6 +296,7 @@ def test_flight_finder_range_mocked_formats_price_band_and_caches(tmp_path, monk
 def test_flexible_and_legacy_flight_tracker_lifecycle(tmp_path, monkeypatch):
     trackers_path = tmp_path / "flight_trackers.json"
     monkeypatch.setattr(ft, "TRACKERS_FILE", trackers_path)
+    monkeypatch.setattr(ft, "TRACKERS_LOCK_FILE", tmp_path / ".flight_trackers.lock")
     monkeypatch.setattr(ft, "sync_price_drop_to_calendar", lambda **kwargs: (True, "http://cal"))
     monkeypatch.setattr(ft, "_send_desktop_notification", lambda title, body: None)
 
@@ -328,11 +328,23 @@ def test_flexible_and_legacy_flight_tracker_lifecycle(tmp_path, monkeypatch):
     # Poll legacy one-way tracker -> verifies trip_type="one_way" is passed
     called_types = []
 
-    def fake_scrape(**kwargs):
+    def fake_search(**kwargs):
         called_types.append(kwargs.get("trip_type"))
-        return ([{"airline": "Porter", "price": "$390", "stops": 0}], [], "https://www.google.com/travel/flights?q=One+way")
+        if kwargs.get("destination") == "DEL":
+            return (
+                [{"airline": "United", "price": "$1120", "stops": 1}],
+                [],
+                "https://www.google.com/travel/flights?q=flex",
+                None,
+            )
+        return (
+            [{"airline": "Porter", "price": "$390", "stops": 0}],
+            [],
+            "https://www.google.com/travel/flights?q=One+way",
+            None,
+        )
 
-    monkeypatch.setattr(ft, "scrape_flights_headless", fake_scrape)
+    monkeypatch.setattr(ft, "search_flights", fake_search)
     alert = ft.poll_tracker(ft.get_active_trackers()[0])
     assert called_types == ["one_way"]
     assert alert is not None and alert["new_price"] == 390
@@ -372,7 +384,7 @@ def test_flexible_and_legacy_flight_tracker_lifecycle(tmp_path, monkeypatch):
             }],
         }
 
-    monkeypatch.setattr(ft, "scan_flexible_range_headless", fake_scan)
+    monkeypatch.setattr(ft, "scan_flexible_range", fake_scan)
     created = ft.add_flight_tracker(
         origin="YOW",
         destination="India",
@@ -395,6 +407,11 @@ def test_flexible_and_legacy_flight_tracker_lifecycle(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_jarvis_live_progress_feedback_runs_and_cleans_up():
+    try:
+        from main import JarvisLive
+    except ImportError as exc:
+        pytest.skip(f"Desktop main.py runtime dependency unavailable in this venv: {exc}")
+
     logs = []
     ui = MagicMock()
     ui.muted = False
@@ -546,8 +563,8 @@ def test_flight_finder_structured_never_opens_host_browser_and_tracks_by_id(tmp_
             }
         ],
     }
-    monkeypatch.setattr(ff, "scan_flexible_range_headless", lambda **kw: fake_scan)
-    monkeypatch.setattr(ft, "scan_flexible_range_headless", lambda **kw: fake_scan)
+    monkeypatch.setattr(ff, "scan_flexible_range", lambda **kw: fake_scan)
+    monkeypatch.setattr(ft, "scan_flexible_range", lambda **kw: fake_scan)
     monkeypatch.setattr(ft, "sync_price_drop_to_calendar", lambda **kw: (True, ""))
 
     res = ff.flight_finder_structured(
@@ -594,3 +611,260 @@ def test_flight_finder_structured_never_opens_host_browser_and_tracks_by_id(tmp_
     cancel_res = ft.cancel_flight_tracker_by_id(tid)
     assert cancel_res["ok"] is True
     assert ft.list_flight_trackers_structured() == []
+
+
+def test_city_airport_map_and_country_gateway_precedence():
+    assert ff._normalize_location("Calgary") == ("YYC", None)
+    assert ff._normalize_location("Ottawa") == ("YOW", None)
+    code, note = ff._normalize_location("Nepal")
+    assert code == "KTM"
+    assert note is not None and "KTM" in note
+    assert ff._normalize_location("YYC") == ("YYC", None)
+    assert ff._normalize_location("yyc") == ("YYC", None)
+
+
+def test_format_exception_never_blank_for_timeouts():
+    import concurrent.futures
+
+    for err in (TimeoutError(), concurrent.futures.TimeoutError(), asyncio.TimeoutError()):
+        formatted = ff._format_exception(err)
+        assert formatted.strip() != ""
+        assert "timed out" in formatted.lower()
+
+    redacted = ff._format_exception(RuntimeError("failed api_key=test-serpapi-key-xyz Bearer test-serpapi-key-xyz"))
+    assert "test-serpapi-key-xyz" not in redacted
+    assert "[REDACTED]" in redacted
+
+
+@pytest.mark.asyncio
+async def test_wait_for_flight_cards_fast_fails_on_sgsync_and_empty_landing(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    async def _fast_sleep(_secs):
+        return None
+
+    monkeypatch.setattr(ff.asyncio, "sleep", _fast_sleep)
+
+    # 1. /sgsync gate URL fast-fails immediately
+    page_gate = MagicMock()
+    page_gate.url = "https://www.google.com/sgsync?foo=1"
+    page_gate.query_selector = AsyncMock(return_value=None)
+    page_gate.query_selector_all = AsyncMock(return_value=[])
+    with pytest.raises(RuntimeError, match="verification gate"):
+        await ff._wait_for_flight_cards(page_gate, timeout=10, label="test gate")
+
+    # 2. Bare landing page without q= or tfs= fast-fails after initial retries
+    page_empty = MagicMock()
+    page_empty.url = "https://www.google.ca/travel/flights"
+    page_empty.query_selector = AsyncMock(return_value=None)
+    page_empty.query_selector_all = AsyncMock(return_value=[])
+    page_empty.inner_text = AsyncMock(return_value="Explore\nWhere to?\nFlights")
+    with pytest.raises(RuntimeError, match="empty landing page"):
+        await ff._wait_for_flight_cards(page_empty, timeout=10, label="test empty landing")
+
+
+def test_provider_dispatch_primary_and_opt_in_playwright_fallback(monkeypatch):
+    from actions.flight_providers import FlightAuthError, FlightQuotaExceededError
+
+    monkeypatch.setattr(ff, "get_serpapi_key", lambda: "test-serpapi-key-xyz")
+
+    # Primary SerpApi dispatch succeeds
+    class _SuccessProvider:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+        def search_exact(self, **kw):
+            return (
+                [{"airline": "Qatar Airways", "price": "$1200", "stops": 1}],
+                [],
+                "https://www.google.com/travel/flights?tfs=ok",
+                None,
+            )
+
+        def scan_range(self, **kw):
+            return {"status": "success", "durations": [], "origin": kw["origin"], "destination": kw["destination"]}
+
+    monkeypatch.setattr(ff, "SerpApiFlightProvider", _SuccessProvider)
+    monkeypatch.setattr(ff, "get_serpapi_settings", lambda: {"allow_playwright_fallback": False})
+    monkeypatch.setattr(ff, "scrape_flights_headless", lambda **kw: (_ for _ in ()).throw(AssertionError("Should not fallback")))
+
+    out, _, _, _ = ff.search_flights("Calgary", "Nepal", "2027-09-01", trip_type="one_way")
+    assert out[0]["airline"] == "Qatar Airways"
+    scan_res = ff.scan_flexible_range("Calgary", "Nepal", "2027-09-01", "2027-09-30", [14])
+    assert scan_res["provider"] == "serpapi"
+
+    # Quota/Auth errors re-raise when allow_playwright_fallback is False
+    class _FailingProvider(_SuccessProvider):
+        def search_exact(self, **kw):
+            raise FlightQuotaExceededError("Monthly quota reached")
+
+        def scan_range(self, **kw):
+            raise FlightAuthError("Invalid key")
+
+    monkeypatch.setattr(ff, "SerpApiFlightProvider", _FailingProvider)
+    with pytest.raises(FlightQuotaExceededError):
+        ff.search_flights("Calgary", "Nepal", "2027-09-01", trip_type="one_way")
+    with pytest.raises(FlightAuthError):
+        ff.scan_flexible_range("Calgary", "Nepal", "2027-09-01", "2027-09-30", [14])
+
+    # Opt-in allow_playwright_fallback=True falls back to Playwright
+    monkeypatch.setattr(ff, "get_serpapi_settings", lambda: {"allow_playwright_fallback": True})
+    monkeypatch.setattr(
+        ff,
+        "scrape_flights_headless",
+        lambda **kw: ([{"airline": "PlaywrightAir", "price": "$1300", "stops": 1}], [], "https://www.google.ca/travel/flights?q=pw"),
+    )
+    monkeypatch.setattr(
+        ff,
+        "scan_flexible_range_headless",
+        lambda **kw: {"status": "success", "durations": [], "origin": kw["origin"], "destination": kw["destination"]},
+    )
+
+    out_fb, _, _, _ = ff.search_flights("Calgary", "Nepal", "2027-09-01", trip_type="one_way")
+    assert out_fb[0]["airline"] == "PlaywrightAir"
+    scan_fb = ff.scan_flexible_range("Calgary", "Nepal", "2027-09-01", "2027-09-30", [14])
+    assert scan_fb["provider"] == "playwright"
+
+
+def test_cancel_flight_tracker_matches_legacy_city_and_iata(tmp_path, monkeypatch):
+    trackers_path = tmp_path / "flight_trackers.json"
+    monkeypatch.setattr(ft, "TRACKERS_FILE", trackers_path)
+    monkeypatch.setattr(ft, "TRACKERS_LOCK_FILE", tmp_path / ".flight_trackers.lock")
+    monkeypatch.setattr(ft, "_delete_tracker_calendar_event", lambda t: None)
+
+    future_exp = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%dT23:59:59")
+    trackers_path.write_text(
+        json.dumps({
+            "trackers": [
+                {
+                    "id": "ft_leg_city",
+                    "status": "ACTIVE",
+                    "created_at": "2026-12-01T10:00:00",
+                    "expires_at": future_exp,
+                    "origin": "Calgary",
+                    "destination": "Nepal",
+                    "date": "2027-09-01",
+                    "baseline_price": 1500,
+                    "lowest_seen_price": 1500,
+                    "history": [],
+                },
+                {
+                    "id": "ft_iata",
+                    "status": "ACTIVE",
+                    "created_at": "2026-12-02T10:00:00",
+                    "expires_at": future_exp,
+                    "origin": "YOW",
+                    "destination": "DXB",
+                    "date": "2027-09-10",
+                    "baseline_price": 1400,
+                    "lowest_seen_price": 1400,
+                    "history": [],
+                },
+            ]
+        })
+    )
+
+    msg1 = ft.cancel_flight_tracker(origin="YYC", destination="KTM")
+    assert "Calgary to Nepal" in msg1
+    remaining = ft.list_flight_trackers_structured()
+    assert [t["id"] for t in remaining] == ["ft_iata"]
+
+    msg2 = ft.cancel_flight_tracker(origin="Ottawa", destination="Dubai")
+    assert "YOW to DXB" in msg2
+    assert ft.list_flight_trackers_structured() == []
+
+
+def test_finder_and_tracker_bug_fix_regressions(tmp_path, monkeypatch):
+    # 1. _price_to_int handles floats and decimal strings cleanly
+    assert ft._price_to_int(450.0) == 450
+    assert ft._price_to_int("$1,234.50") == 1234
+
+    # 2. Option parsing handles non-numeric strings, "false" booleans, and cabin aliases
+    opts = ff._parse_common_flight_options({
+        "passengers": "2 adults",
+        "carry_on": "invalid",
+        "checked_bags": "-3",
+        "cabin": "premium economy",
+        "save": "false",
+    })
+    assert opts["passengers"] == 1
+    assert opts["carry_on"] == 0
+    assert opts["checked_bags"] == 0
+    assert opts["cabin"] == "premium"
+    assert opts["save"] is False
+
+    # 3. Same-airport rejection across normalized country/city aliases
+    same_res = ff.flight_finder_structured({
+        "origin": "Nepal",
+        "destination": "Kathmandu",
+        "date": "2027-09-01",
+    })
+    assert same_res["status"] == "error"
+    assert "same airport" in same_res["summary"].lower()
+
+    # 4. Flexible non-drop poll preserves best_date and failed verification skips alert
+    trackers_file = tmp_path / "flight_trackers.json"
+    monkeypatch.setattr(ft, "TRACKERS_FILE", trackers_file)
+    monkeypatch.setattr(ft, "TRACKERS_LOCK_FILE", tmp_path / ".flight_trackers.lock")
+    monkeypatch.setattr(ft, "sync_price_drop_to_calendar", lambda **kw: (True, ""))
+    monkeypatch.setattr(ft, "_send_desktop_notification", lambda *a: None)
+
+    future_exp = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%dT23:59:59")
+    trackers_file.write_text(json.dumps({
+        "trackers": [{
+            "id": "ft_flex_keep",
+            "status": "ACTIVE",
+            "mode": "flexible",
+            "trip_type": "round_trip",
+            "created_at": "2026-12-01T10:00:00",
+            "expires_at": future_exp,
+            "origin": "YYC",
+            "destination": "KTM",
+            "date": "2027-09-05",
+            "return_date": "2027-09-19",
+            "window_start": "2027-09-01",
+            "window_end": "2027-09-30",
+            "trip_days": 14,
+            "best_date": "2027-09-05",
+            "best_return_date": "2027-09-19",
+            "baseline_price": 1500,
+            "lowest_seen_price": 1500,
+            "currency": "CAD",
+            "best_airline": "Qatar Airways",
+            "history": [],
+        }]
+    }))
+
+    monkeypatch.setattr(ft, "scan_flexible_range", lambda **kw: {
+        "status": "success",
+        "durations": [{
+            "price_min": 1650,
+            "price_low_ceiling": 1800,
+            "verified_best": {"date": "2027-09-12", "return_date": "2027-09-26", "price_int": 1650, "airline": ""},
+        }],
+    })
+    assert ft.poll_tracker(ft.get_active_trackers()[0]) is None
+    kept = ft.get_active_trackers()[0]
+    assert kept["best_date"] == "2027-09-05"
+    assert kept["lowest_seen_price"] == 1500
+
+    # Verification returning empty flights on grid dip does not trigger false alert
+    monkeypatch.setattr(ft, "scan_flexible_range", lambda **kw: {
+        "status": "success",
+        "durations": [{
+            "price_min": 1200,
+            "price_low_ceiling": 1400,
+            "verified_best": {"date": "2027-09-10", "return_date": "2027-09-24", "price_int": 1200, "airline": ""},
+        }],
+    })
+    monkeypatch.setattr(ft, "search_flights", lambda **kw: ([], [], "", None))
+    assert ft.poll_tracker(ft.get_active_trackers()[0]) is None
+
+    # 5. cancel_flight_tracker handles None safely without AttributeError
+    assert "Stopped flight tracking" in ft.cancel_flight_tracker(origin=None, destination="KTM")
