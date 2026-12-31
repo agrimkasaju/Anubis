@@ -210,6 +210,20 @@ export interface FlightPollStatus {
   quota?: FlightQuotaStatus;
 }
 
+export type PreferredWindowBucket = 'beginning' | 'mid' | 'end';
+
+export interface FlightPriceRangeBucket {
+  bucket: PreferredWindowBucket;
+  label: string;
+  start_date: string;
+  end_date: string;
+  min_price: number | null;
+  max_price: number | null;
+  best_date: string | null;
+  best_return_date: string | null;
+  selected: boolean;
+}
+
 export interface FlightDiscountItem {
   carrier: string;
   program_name: string;
@@ -217,8 +231,9 @@ export interface FlightDiscountItem {
   promo_code?: string | null;
   summary: string;
   eligibility: string;
-  official_url: string;
+  official_url?: string | null;
   web_lookup_url?: string | null;
+  coupon_lookup_url?: string | null;
   eligible_highlight?: boolean;
 }
 
@@ -301,6 +316,8 @@ export interface FlightSearchCardData {
     separate_tickets?: boolean;
     page_url?: string;
   } | null;
+  preferred_window?: PreferredWindowBucket | null;
+  price_ranges?: FlightPriceRangeBucket[];
   top_dates?: FlightTopDate[];
   top_options?: FlightOptionCard[];
   discounts?: FlightDiscountItem[];
@@ -336,6 +353,9 @@ export interface FlightTrackerItem {
   last_polled?: string | null;
   expires_at: string;
   history_count: number;
+  preferred_window?: PreferredWindowBucket | null;
+  price_ranges?: FlightPriceRangeBucket[];
+  discounts?: FlightDiscountItem[];
 }
 
 export interface WebLinkItem {
