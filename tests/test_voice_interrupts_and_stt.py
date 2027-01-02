@@ -316,3 +316,153 @@ async def test_shutdown_orion_blocked_on_stop_interrupt_but_allowed_on_explicit_
     resp3 = await live._execute_tool(fc)
     assert live._is_shutting_down is True
     assert resp3.response["result"] == "Shutting down..."
+
+
+@pytest.mark.asyncio
+async def test_local_barge_in_suppresses_stale_audio_and_preserves_out_queue(monkeypatch):
+    import main as anubis_main
+    import core.live_response_guard as lrg
+
+    live = object.__new__(anubis_main.JarvisLive)
+    live._speaking_lock = threading.Lock()
+    live._is_speaking = True
+    live._is_thinking = False
+    live._is_playing_chunk = False
+    live._turn_complete = False
+    live._spoke_before_tool_call = True
+    live._memory_tool_used_this_turn = False
+    live._mic_unmute_after = 0.0
+    live._orion_playback_abort = threading.Event()
+    live._orion_playback_rms = 0.4
+    live._last_orion_interrupt_ts = 0.0
+    live._orion_suppress_stale_audio = False
+    live._orion_suppress_last_ts = 0.0
+    live._last_orion_user_transcript = ""
+    live._active_persona = "orion"
+    live._out_stream = None
+    live.audio_in_queue = asyncio.Queue()
+    live.out_queue = asyncio.Queue()
+    live._noiro_vad = SimpleNamespace(begin_playback_barge_in=lambda: None)
+    live.ui = SimpleNamespace(
+        muted=False,
+        set_state=lambda s: None,
+        set_audio_level=lambda *a: None,
+        write_log=lambda *a: None,
+    )
+    live.session = object()
+
+    # Simulate local VAD barge-in mid-turn: aborts playback, arms suppression, queues user "yes" audio
+    live.interrupt_orion(cancel_dangerous=False, suppress_stale_audio=True)
+    live.out_queue.put_nowait({"data": b"yes-audio", "mime_type": "audio/pcm;rate=16000"})
+    assert live._orion_suppress_stale_audio is True
+    assert live._orion_playback_abort.is_set()
+
+    def _msg(data=None, interrupted=False, out_text=None, in_text=None, turn_complete=False):
+        sc = SimpleNamespace(
+            interrupted=interrupted,
+            model_turn=None,
+            output_transcription=SimpleNamespace(text=out_text) if out_text else None,
+            input_transcription=SimpleNamespace(text=in_text) if in_text else None,
+            turn_complete=turn_complete,
+        )
+        return SimpleNamespace(data=data, server_content=sc, tool_call=None)
+
+    # Batch 1: stale in-flight audio & output_transcription arrive before server sc.interrupted;
+    # input_transcription ("yes") must still be recorded, and out_queue must NOT be flushed.
+    batch1 = [
+        _msg(data=b"stale-tail-1"),
+        _msg(out_text="to shut down the computer?"),
+        _msg(in_text="yes"),
+        _msg(interrupted=True),
+    ]
+    batch2 = [
+        _msg(data=b"new-turn-audio"),
+        _msg(turn_complete=True),
+    ]
+    calls = 0
+
+    async def _fake_guard(session):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            for item in batch1:
+                yield item
+        elif calls == 2:
+            # Verify before new-turn audio starts that stale packets did NOT flush user's "yes"
+            assert not live.out_queue.empty()
+            assert live.out_queue.get_nowait()["data"] == b"yes-audio"
+            assert live.audio_in_queue.empty()
+            for item in batch2:
+                yield item
+        else:
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr(lrg, "live_response_guard", _fake_guard)
+
+    with pytest.raises(asyncio.CancelledError):
+        await live._receive_audio()
+
+    # Stale tail was dropped, and new-turn audio after sc.interrupted was played
+    queued_in = []
+    while not live.audio_in_queue.empty():
+        queued_in.append(live.audio_in_queue.get_nowait())
+    assert queued_in == [b"new-turn-audio"]
+    assert live._last_orion_user_transcript == "yes"
+    assert live._orion_suppress_stale_audio is False
+
+
+def test_interrupt_orion_when_turn_already_complete_does_not_arm_suppression():
+    import main as anubis_main
+
+    live = object.__new__(anubis_main.JarvisLive)
+    live._speaking_lock = threading.Lock()
+    live._is_speaking = True
+    live._is_thinking = False
+    live._turn_complete = True
+    live._mic_unmute_after = 0.0
+    live._orion_playback_abort = threading.Event()
+    live._orion_playback_rms = 0.2
+    live._last_orion_interrupt_ts = 0.0
+    live._orion_suppress_stale_audio = False
+    live._orion_suppress_last_ts = 0.0
+    live._out_stream = None
+    live.audio_in_queue = asyncio.Queue()
+    live.ui = SimpleNamespace(muted=False, set_state=lambda s: None, set_audio_level=lambda *a: None)
+
+    live.interrupt_orion(cancel_dangerous=False, suppress_stale_audio=True)
+    assert live._orion_suppress_stale_audio is False
+
+
+def test_voice_barge_in_preserves_pending_dangerous_action_but_ui_interrupt_cancels():
+    import main as anubis_main
+    from actions import computer_settings as cs
+
+    cs._PENDING_CONFIRMATION.clear()
+    cs._PENDING_CONFIRMATION["shutdown"] = 100.0
+
+    live = object.__new__(anubis_main.JarvisLive)
+    live._speaking_lock = threading.Lock()
+    live._is_speaking = True
+    live._is_thinking = False
+    live._turn_complete = False
+    live._mic_unmute_after = 0.0
+    live._orion_playback_abort = threading.Event()
+    live._orion_playback_rms = 0.0
+    live._last_orion_interrupt_ts = 0.0
+    live._orion_suppress_stale_audio = False
+    live._orion_suppress_last_ts = 0.0
+    live._out_stream = None
+    live._active_persona = "orion"
+    live.audio_in_queue = asyncio.Queue()
+    live.ui = SimpleNamespace(muted=False, set_state=lambda s: None, set_audio_level=lambda *a: None)
+
+    try:
+        # Voice barge-in preserves pending confirmation
+        live.interrupt_orion(cancel_dangerous=False, suppress_stale_audio=True)
+        assert "shutdown" in cs._PENDING_CONFIRMATION
+
+        # Explicit UI / stop interrupt cancels pending confirmation
+        live.interrupt_active()
+        assert cs._PENDING_CONFIRMATION == {}
+    finally:
+        cs._PENDING_CONFIRMATION.clear()

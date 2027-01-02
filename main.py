@@ -360,7 +360,7 @@ TOOL_DECLARATIONS = [
         "name": "computer_settings",
         "description": (
             "Controls the computer: volume, brightness, window management, keyboard shortcuts, "
-            "typing text on screen, closing apps, fullscreen, dark mode, WiFi, restart, shutdown, "
+            "typing text on screen, closing apps, fullscreen, dark mode, WiFi, restart, shutdown, suspend/sleep, "
             "scrolling, tab management, zoom, screenshots, lock screen, refresh/reload page. "
             "Use for ANY single computer control command. NEVER route to agent_task."
         ),
@@ -370,7 +370,7 @@ TOOL_DECLARATIONS = [
                 "action":      {"type": "STRING", "description": "The action to perform"},
                 "description": {"type": "STRING", "description": "Natural language description of what to do"},
                 "value":       {"type": "STRING", "description": "Optional value: volume level, text to type, etc."},
-                "confirmed":   {"type": "BOOLEAN", "description": "Set to true ONLY when the human user has verbally confirmed a pending dangerous action (shutdown/restart) in a subsequent turn."}
+                "confirmed":   {"type": "BOOLEAN", "description": "Set to true ONLY when the human user has verbally confirmed a pending dangerous action (shutdown/restart/suspend) in a subsequent turn."}
             },
             "required": []
         }
@@ -874,6 +874,41 @@ TOOL_DECLARATIONS = [
             "required": ["persona"]
         }
     },
+    {
+        "name": "github_sync",
+        "description": (
+            "Inspects and syncs active GitHub repositories in ~/Downloads across both this Host PC and the remote Server "
+            "(when the server is online). Reports unpushed commits and uncommitted changes on both sides, fast-forward pulls "
+            "clean behind repos, blocks pushes if both sides have different changes, and requires explicit verbal confirmation "
+            "after previewing the exact branch (main vs non-main) and changes before pushing."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {
+                    "type": "STRING",
+                    "description": "list | status | sync | push | restart_service | cancel (default: sync)"
+                },
+                "repo": {
+                    "type": "STRING",
+                    "description": "Optional specific project folder name in ~/Downloads (e.g. Anubis, stock-analyzer)."
+                },
+                "include_all": {
+                    "type": "BOOLEAN",
+                    "description": "Set true to include third-party repos in ~/Downloads instead of only user-owned repos."
+                },
+                "confirmed": {
+                    "type": "BOOLEAN",
+                    "description": "Set to true ONLY when the user has verbally confirmed a pending push preview or remote service restart in a subsequent turn."
+                },
+                "token": {
+                    "type": "STRING",
+                    "description": "Optional confirmation token returned by the HALTED push preview."
+                }
+            },
+            "required": []
+        }
+    },
 ]
 
 
@@ -966,6 +1001,8 @@ class JarvisLive:
         self._orion_playback_abort = threading.Event()
         self._orion_playback_rms: float = 0.0
         self._last_orion_interrupt_ts: float = 0.0
+        self._orion_suppress_stale_audio: bool = False
+        self._orion_suppress_last_ts: float = 0.0
         self._last_orion_user_transcript: str = ""
         noiro_voice.set_audio_level_callback(self._emit_audio_level)
         from core.loop_guard import ToolLoopGuard
@@ -1186,6 +1223,9 @@ class JarvisLive:
             return "Switched to Noiro mode. Gemini Live isolated; local voice active. Stay completely silent now."
 
         self.interrupt_noiro(preserve_vad=False)
+        self._clear_orion_stale_audio_suppression()
+        self._turn_complete = True
+        self._orion_playback_abort.clear()
         self._active_persona = "orion"
         if hasattr(self.ui, "set_persona"):
             self.ui.set_persona("orion")
@@ -1710,10 +1750,45 @@ class JarvisLive:
         finally:
             self._orion_playback_rms = 0.0
 
-    def interrupt_orion(self) -> None:
+    def _clear_orion_stale_audio_suppression(self) -> None:
+        with self._speaking_lock:
+            self._orion_suppress_stale_audio = False
+            self._orion_suppress_last_ts = 0.0
+
+    def _is_orion_audio_suppressed(self) -> bool:
+        with self._speaking_lock:
+            if not getattr(self, "_orion_suppress_stale_audio", False):
+                return False
+            now = time.monotonic()
+            last_ts = getattr(self, "_orion_suppress_last_ts", 0.0)
+            interrupt_ts = getattr(self, "_last_orion_interrupt_ts", 0.0)
+            if (now - last_ts) > 2.5 or (now - interrupt_ts) > 8.0:
+                self._orion_suppress_stale_audio = False
+                self._orion_suppress_last_ts = 0.0
+                return False
+            return True
+
+    def interrupt_orion(
+        self,
+        *,
+        cancel_dangerous: bool = True,
+        suppress_stale_audio: bool = True,
+    ) -> None:
         """Immediately halts Orion audio playback and un-gates the mic for user barge-in."""
-        self._last_orion_interrupt_ts = time.monotonic()
-        self._orion_playback_abort.set()
+        now = time.monotonic()
+        self._last_orion_interrupt_ts = now
+        with self._speaking_lock:
+            self._orion_playback_abort.set()
+            turn_complete = getattr(self, "_turn_complete", True)
+            if suppress_stale_audio and not turn_complete:
+                self._orion_suppress_stale_audio = True
+                self._orion_suppress_last_ts = now
+            elif not suppress_stale_audio:
+                self._orion_suppress_stale_audio = False
+                self._orion_suppress_last_ts = 0.0
+            self._is_speaking = False
+            self._is_thinking = False
+            self._mic_unmute_after = 0.0
         if self.audio_in_queue:
             while not self.audio_in_queue.empty():
                 try:
@@ -1730,15 +1805,20 @@ class JarvisLive:
             except Exception:
                 pass
         self._orion_playback_rms = 0.0
-        self._mic_unmute_after = 0.0
         self._emit_audio_level(0.0, 0.0, 0.0, 0.0)
-        self.set_speaking(False)
-        self.set_thinking(False)
-        try:
-            from actions.computer_settings import cancel_pending_dangerous_action
-            cancel_pending_dangerous_action()
-        except Exception:
-            pass
+        if not self.ui.muted:
+            self.ui.set_state("LISTENING")
+        if cancel_dangerous:
+            try:
+                from actions.computer_settings import cancel_pending_dangerous_action
+                cancel_pending_dangerous_action()
+            except Exception:
+                pass
+            try:
+                from actions.github_sync import cancel_pending_git_confirmations
+                cancel_pending_git_confirmations()
+            except Exception:
+                pass
 
     def interrupt_active(self) -> None:
         """Interrupts whichever persona (Noiro or Orion) is currently speaking."""
@@ -2222,6 +2302,13 @@ class JarvisLive:
                     lambda: ai_job_search_action(parameters=args, player=self.ui, speak=None)
                 )
                 result = r or "Done."
+            elif name == "github_sync":
+                from actions.github_sync import github_sync
+                r = await loop.run_in_executor(
+                    None,
+                    lambda: github_sync(parameters=args, player=self.ui)
+                )
+                result = r or "Done."
             elif name == "change_voice":
                 resolved = resolve_voice_and_accent(
                     voice=args.get("voice"),
@@ -2291,7 +2378,7 @@ class JarvisLive:
                 )
                 if is_noiro_stop_command(last_txt) or (recent_interrupt and not explicit_exit):
                     print(f"[ORION] 🛡️ Blocked shutdown_orion on speech interrupt ({last_txt!r})")
-                    self.interrupt_orion()
+                    self.interrupt_orion(cancel_dangerous=True, suppress_stale_audio=False)
                     return types.FunctionResponse(
                         id=fc.id,
                         name=name,
@@ -2401,7 +2488,8 @@ class JarvisLive:
                 if hp_zi is None:
                     hp_zi = dsp.lfilter_zi(hp_b, hp_a) * float(np.mean(chunk_f))
                 filtered, hp_zi = dsp.lfilter(hp_b, hp_a, chunk_f, zi=hp_zi)
-                boosted = _boost_and_soft_limit_mic(filtered, gain=1.25)
+                mic_gain = 1.25 if is_noiro else 2.2
+                boosted = _boost_and_soft_limit_mic(filtered, gain=mic_gain)
                 if is_noiro:
                     if is_speaking:
                         if self._noiro_vad.process_playback_frame(
@@ -2425,7 +2513,7 @@ class JarvisLive:
                         aec_active=self._aec_active,
                     ):
                         barge_chunks = self._noiro_vad.pop_active_chunks()
-                        self.interrupt_orion()
+                        self.interrupt_orion(cancel_dangerous=False, suppress_stale_audio=True)
                         for b_chunk in barge_chunks:
                             loop.call_soon_threadsafe(
                                 _enqueue,
@@ -2562,37 +2650,50 @@ class JarvisLive:
                         in_buf.clear()
                         continue
                     self._last_active_time = time.time()
+                    suppressed = self._is_orion_audio_suppressed()
 
                     if response.data:
-                        was_speaking = self._is_speaking
-                        self._orion_playback_abort.clear()
-                        self._spoke_before_tool_call = True
-                        self._turn_complete = False
-                        self.set_speaking(True)
-                        self.set_thinking(False)
-                        if not was_speaking:
-                            self._noiro_vad.begin_playback_barge_in()
-                        self.audio_in_queue.put_nowait(response.data)
+                        if suppressed:
+                            with self._speaking_lock:
+                                self._orion_suppress_last_ts = time.monotonic()
+                        else:
+                            was_speaking = self._is_speaking
+                            self._orion_playback_abort.clear()
+                            self._spoke_before_tool_call = True
+                            self._turn_complete = False
+                            self.set_speaking(True)
+                            self.set_thinking(False)
+                            if not was_speaking:
+                                self._noiro_vad.begin_playback_barge_in()
+                            self.audio_in_queue.put_nowait(response.data)
 
                     if response.server_content:
                         sc = response.server_content
 
                         if getattr(sc, 'interrupted', False):
                             print("[ORION] ⚡ Speech interrupted by server VAD")
-                            self.interrupt_orion()
+                            self._clear_orion_stale_audio_suppression()
+                            self._turn_complete = True
+                            out_buf.clear()
+                            self.interrupt_orion(cancel_dangerous=False, suppress_stale_audio=False)
+                            suppressed = False
 
                         model_turn = getattr(sc, 'model_turn', None)
-                        if model_turn and getattr(model_turn, 'parts', None) and not response.data:
+                        if model_turn and getattr(model_turn, 'parts', None) and not response.data and not suppressed:
                             if any(getattr(p, 'thought', False) for p in model_turn.parts):
                                 self.set_thinking(True)
 
                         if sc.output_transcription and sc.output_transcription.text:
-                            self._spoke_before_tool_call = True
-                            self.set_speaking(True)
-                            self.set_thinking(False)
-                            txt = sc.output_transcription.text.strip()
-                            if txt:
-                                out_buf.append(txt)
+                            if suppressed:
+                                with self._speaking_lock:
+                                    self._orion_suppress_last_ts = time.monotonic()
+                            else:
+                                self._spoke_before_tool_call = True
+                                self.set_speaking(True)
+                                self.set_thinking(False)
+                                txt = sc.output_transcription.text.strip()
+                                if txt:
+                                    out_buf.append(txt)
 
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = sc.input_transcription.text.strip()
@@ -2601,6 +2702,7 @@ class JarvisLive:
                                 self._last_orion_user_transcript = " ".join(in_buf).strip()
 
                         if sc.turn_complete:
+                            self._clear_orion_stale_audio_suppression()
                             self._turn_complete = True
                             self._spoke_before_tool_call = False
                             if self.audio_in_queue.empty() and not self._is_playing_chunk:
@@ -2634,6 +2736,7 @@ class JarvisLive:
                                 ).start()
 
                     if response.tool_call:
+                        self._clear_orion_stale_audio_suppression()
                         self.set_thinking(True)
                         try:
                             fn_responses = []
@@ -2706,9 +2809,12 @@ class JarvisLive:
                             dtype="int16",
                             blocksize=CHUNK_SIZE,
                         )
-                if self._orion_playback_abort.is_set():
-                    continue
-                self.set_speaking(True)
+                with self._speaking_lock:
+                    if self._orion_playback_abort.is_set():
+                        continue
+                    need_set_speaking = not self._is_speaking
+                if need_set_speaking:
+                    self.set_speaking(True)
                 self._is_playing_chunk = True
                 try:
                     if not self._out_stream.active:
@@ -2726,6 +2832,8 @@ class JarvisLive:
                     continue
                 finally:
                     self._is_playing_chunk = False
+                    if self._orion_playback_abort.is_set() and self._is_speaking:
+                        self.set_speaking(False)
 
                 if self.audio_in_queue.empty() and self._turn_complete and not self._orion_playback_abort.is_set():
                     self._mic_unmute_after = time.monotonic() + (0.0 if self._aec_active else 0.35)
@@ -2795,6 +2903,9 @@ class JarvisLive:
                         self.session = session
                         self._last_active_time = time.time()
                         self._intentional_refresh = False
+                        self._clear_orion_stale_audio_suppression()
+                        self._turn_complete = True
+                        self._orion_playback_abort.clear()
                         self._flush_out_queue()
                         self._session_ready.set()
 

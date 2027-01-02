@@ -390,3 +390,62 @@ def save_travel_prefs(
             return _apply_and_write()
         finally:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def get_git_sync_local_root() -> Path:
+    raw = os.getenv("GIT_SYNC_LOCAL_ROOT") or get_config().get("git_sync_local_root") or ""
+    if str(raw).strip():
+        return Path(str(raw).strip()).expanduser()
+    return Path.home() / "Downloads"
+
+
+def get_git_sync_server_ssh() -> str:
+    explicit = os.getenv("GIT_SYNC_SERVER_SSH") or get_config().get("git_sync_server_ssh") or ""
+    if str(explicit).strip():
+        return str(explicit).strip()
+    cfg = get_config()
+    raw_host = str(os.getenv("REMOTE_LLM_HOST") or cfg.get("remote_llm_host") or "").strip()
+    if not raw_host:
+        return ""
+    host = raw_host
+    if "://" in host:
+        host = host.split("://", 1)[1]
+    host = host.split("/", 1)[0].split(":", 1)[0].strip()
+    if not host:
+        return ""
+    user = str(
+        os.getenv("REMOTE_LLM_USER")
+        or cfg.get("remote_llm_user")
+        or os.getenv("USER")
+        or ""
+    ).strip()
+    return f"{user}@{host}" if user else host
+
+
+def get_git_sync_server_root() -> str:
+    raw = os.getenv("GIT_SYNC_SERVER_ROOT") or get_config().get("git_sync_server_root") or ""
+    return str(raw).strip() or "~/Downloads"
+
+
+def get_git_sync_owner() -> str:
+    raw = os.getenv("GIT_SYNC_OWNER") or get_config().get("git_sync_owner") or ""
+    return str(raw).strip() or "agrimkasaju"
+
+
+def get_git_sync_repos() -> list[str]:
+    env_val = os.getenv("GIT_SYNC_REPOS")
+    raw = env_val if env_val is not None else get_config().get("git_sync_repos")
+    if isinstance(raw, list):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    return []
+
+
+def get_git_sync_ssh_timeout() -> int:
+    raw = os.getenv("GIT_SYNC_SSH_TIMEOUT") or get_config().get("git_sync_ssh_timeout")
+    try:
+        val = int(raw) if raw is not None and str(raw).strip() != "" else 3
+        return max(1, min(val, 30))
+    except (TypeError, ValueError):
+        return 3

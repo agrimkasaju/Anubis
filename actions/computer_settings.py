@@ -526,6 +526,14 @@ def shutdown_computer():
     else:
         subprocess.run(["systemctl", "poweroff"], capture_output=True)
 
+def suspend_computer():
+    if _OS == "Windows":
+        subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], capture_output=True)
+    elif _OS == "Darwin":
+        subprocess.run(["pmset", "sleepnow"], capture_output=True)
+    else:
+        subprocess.run(["systemctl", "suspend"], capture_output=True)
+
 ACTION_MAP: dict[str, callable] = {
     "volume_up":           volume_up,
     "volume_down":         volume_down,
@@ -592,18 +600,37 @@ ACTION_MAP: dict[str, callable] = {
     "toggle_wifi":         toggle_wifi,
     "restart":             restart_computer,
     "shutdown":            shutdown_computer,
+    "suspend":             suspend_computer,
+    "sleep":               suspend_computer,
+    "suspend_computer":    suspend_computer,
+    "sleep_computer":      suspend_computer,
 }
 
-_DANGEROUS_ACTIONS = {"restart", "shutdown"}
+_DANGEROUS_ACTION_ALIASES: dict[str, str] = {
+    "suspend": "suspend",
+    "sleep": "suspend",
+    "suspend_computer": "suspend",
+    "sleep_computer": "suspend",
+    "restart": "restart",
+    "restart_computer": "restart",
+    "reboot": "restart",
+    "shutdown": "shutdown",
+    "shut_down": "shutdown",
+    "shutdown_computer": "shutdown",
+    "power_off": "shutdown",
+    "poweroff": "shutdown",
+}
+
+_DANGEROUS_ACTIONS = {"restart", "shutdown", "suspend"}
 _PENDING_CONFIRMATION: dict[str, float] = {}
 _LAST_DANGEROUS_CALL_TIME: float = 0.0
-_MIN_CONFIRMATION_DELAY: float = 1.5   # Human needs at least 1.5s to listen and verbally respond
+_MIN_CONFIRMATION_DELAY: float = 0.5   # Human needs at least 0.5s to listen/barge-in and verbally respond
 _MAX_CONFIRMATION_WINDOW: float = 30.0 # Confirmation expires after 30s
-_DEBOUNCE_INTERVAL: float = 1.5        # Drop rapid burst calls (< 1.5s)
+_DEBOUNCE_INTERVAL: float = 1.5        # Drop rapid burst unconfirmed calls (< 1.5s)
 
 
 def cancel_pending_dangerous_action() -> str:
-    """Cancels any pending dangerous actions (shutdown/restart)."""
+    """Cancels any pending dangerous actions (shutdown/restart/suspend)."""
     global _PENDING_CONFIRMATION
     if _PENDING_CONFIRMATION:
         actions = list(_PENDING_CONFIRMATION.keys())
@@ -628,7 +655,7 @@ Rules:
 - For type_text: value is the exact text to type.
 - For press_key: value is the key name (e.g. "f5", "tab", "enter").
 - For reload_n: value is an integer.
-- NEVER map partial or ambiguous phrases ('turn', 'turn off', 'stop', 'shut') to 'shutdown' or 'restart'. Shutdown and restart require explicit intent to power off or reboot the entire machine.
+- NEVER map partial or ambiguous phrases ('turn', 'turn off', 'stop', 'shut') to 'shutdown', 'restart', or 'suspend'. Shutdown, restart, and suspend require explicit intent to power off, reboot, or sleep the entire machine (use 'sleep_display' for turning off only the monitor).
 - Return ONLY the JSON, no explanation, no markdown."""
 
     try:
@@ -661,6 +688,7 @@ def computer_settings(
             value = detected.get("value")
 
     action = raw_action.lower().strip().replace(" ", "_").replace("-", "_")
+    action = _DANGEROUS_ACTION_ALIASES.get(action, action)
 
     if not action:
         return "No action could be determined."
@@ -669,19 +697,14 @@ def computer_settings(
     if player:
         player.write_log(f"[Settings] {action}")
 
-    if action in ("cancel", "stop", "abort", "cancel_shutdown", "cancel_restart"):
+    if action in ("cancel", "stop", "abort", "cancel_shutdown", "cancel_restart", "cancel_suspend", "cancel_sleep"):
         return cancel_pending_dangerous_action()
 
     if action in _DANGEROUS_ACTIONS:
         now = time.time()
 
-        # 1. Throttle / Debounce rapid-fire duplicate calls
-        if (now - _LAST_DANGEROUS_CALL_TIME) < _DEBOUNCE_INTERVAL:
-            print(f"[Settings] Debounced rapid duplicate call for {action}")
-            return f"Ignored: duplicate {action} request throttled. Please wait."
-        _LAST_DANGEROUS_CALL_TIME = now
-
-        # 2. Check confirmation argument
+        # 1. Check confirmation argument and pending state first so fast human confirmations
+        # are not throttled by the unconfirmed-call debounce window.
         raw_confirmed = params.get("confirmed")
         val_str = str(value or "").lower()
         is_confirmed_arg = (
@@ -691,6 +714,13 @@ def computer_settings(
         )
 
         pending_time = _PENDING_CONFIRMATION.get(action)
+
+        # 2. Throttle / Debounce rapid-fire duplicate unconfirmed calls
+        if not (is_confirmed_arg and pending_time is not None):
+            if (now - _LAST_DANGEROUS_CALL_TIME) < _DEBOUNCE_INTERVAL:
+                print(f"[Settings] Debounced rapid duplicate call for {action}")
+                return f"Ignored: duplicate {action} request throttled. Please wait."
+            _LAST_DANGEROUS_CALL_TIME = now
 
         # 3. Not confirmed or initial call: halt and require verbal user confirmation
         if not is_confirmed_arg or pending_time is None:
@@ -713,6 +743,7 @@ def computer_settings(
 
         if elapsed > _MAX_CONFIRMATION_WINDOW:
             _PENDING_CONFIRMATION.pop(action, None)
+            _LAST_DANGEROUS_CALL_TIME = now
             print(f"[Settings] Confirmation window expired for {action} (elapsed: {elapsed:.2f}s)")
             return (
                 f"Confirmation window for {action} expired ({int(elapsed)}s elapsed). "
@@ -721,6 +752,7 @@ def computer_settings(
 
         # 5. Verbal confirmation verified! Clear pending state and proceed to execute.
         _PENDING_CONFIRMATION.pop(action, None)
+        _LAST_DANGEROUS_CALL_TIME = now
         print(f"[Settings] Verbal user confirmation verified for {action} ({elapsed:.2f}s elapsed). Proceeding with execution.")
 
     if action == "volume_set":
